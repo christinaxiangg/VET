@@ -447,4 +447,5 @@ quarantine/     default quarantine root (contents gitignored)
 
 - [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md)
 - [`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md)
+- [`docs/系统设计与使用指南.md`](docs/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) (detailed design and usage guide in Chinese)
 - [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)
