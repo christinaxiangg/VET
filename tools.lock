@@ -1,0 +1,43 @@
+# vet tools.lock
+#
+# Every external scanner that may influence a verdict must be pinned here.
+# A pin is valid only while all of these still match the installed file:
+# path, SHA-256, version, Authenticode status, signer subject and thumbprint,
+# version-resource company, a complete review checklist, and a human approval.
+#
+# Scanner updates change the file, so an update makes the tool pending until a
+# human re-verifies it and updates this file. That is intentional.
+#
+# Hand-verification record: docs/tool-verification/microsoft-defender.md
+
+version = 1
+
+[[tool]]
+name = "microsoft-defender-mpcmdrun"
+kind = "scanner"
+pinned_version = "4.18.26110.10"
+sha256 = "0763c6dcf576282126fca1e305361abe094a418cfd3e58fed050279b6db1e0a6"
+path = '%ProgramData%\Microsoft\Windows Defender\Platform\4.18.26110.10-0\MpCmdRun.exe'
+publisher = "Microsoft Corporation"
+signer_subject = "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+signer_thumbprint = "5B01FA2CA9C64F22D51B4A714D1C3C758DAAB07F"
+signature_type = "Authenticode"
+approved_at = "2026-12-19T21:00:00Z"
+approved_by = "frank"
+evidence = [
+  "Verified on 2026-12-19 on a Windows machine as a non-admin user (Medium integrity; Administrators group deny-only).",
+  "Get-MpComputerStatus reported AMProductVersion 4.18.26110.10, matching the pinned platform folder 4.18.26110.10-0; AMEngineVersion 1.1.26110.10; AntivirusSignatureVersion 1.467.74.0 (2026-12-19).",
+  "SHA-256 computed with Get-FileHash -Algorithm SHA256: 0763c6dcf576282126fca1e305361abe094a418cfd3e58fed050279b6db1e0a6; file size 2,076,680 bytes.",
+  "Get-AuthenticodeSignature reported Status Valid, SignatureType Authenticode; signer CN=Microsoft Windows, O=Microsoft Corporation; issuer CN=Windows Production PCA 2023, O=Microsoft Corporation, C=US; certificate valid until 2027-03-11; countersigned by Microsoft Time-Stamp Service.",
+  "Official documentation: https://learn.microsoft.com/en-us/defender-endpoint/command-line-arguments-microsoft-defender-antivirus (updated 2026-12-05) documents MpCmdRun.exe, its ProgramData Platform location and the -Scan -ScanType 3 -File options vet will use.",
+  "Installed engine 1.1.26110.10 is newer than the 1.1.26040.8 build that fixes CVE-2026-41091 (Defender EoP, exploited in the wild), per the MSRC Security Update Guide.",
+]
+
+[tool.checklist]
+official_source = "Microsoft Corporation; MpCmdRun.exe ships with Windows in %ProgramFiles%\\Windows Defender and %ProgramData%\\Microsoft\\Windows Defender\\Platform\\<version>. Official documentation: https://learn.microsoft.com/en-us/defender-endpoint/microsoft-defender-antivirus-windows"
+maintainers = "Microsoft Corporation. Delivered through Windows Update and Defender platform / security intelligence updates; no public source repository (proprietary Windows component)."
+active_maintenance = "Yes. On 2026-12-19 platform 4.18.26110.10 and security intelligence 1.467.74.0 were current, with real-time protection enabled and automatic updates configured."
+security_policy = "Microsoft Security Response Center (MSRC): https://www.microsoft.com/msrc - report vulnerabilities at https://msrc.microsoft.com/report/vulnerability. Microsoft Defender Bounty Program: https://www.microsoft.com/en-us/msrc/bounty-defender"
+known_vulnerabilities = "CVE-2026-41091 (Microsoft Defender EoP, CVSS 7.8, exploited in the wild) affects engine builds before 1.1.26040.8; the installed engine 1.1.26110.10 is newer. Historical example: CVE-2023-36422 affected Windows Defender platform builds before 4.18.23100.2009. MSRC advisories are monitored before each re-pin."
+permissions_required = "Custom on-demand scans with MpCmdRun.exe -Scan -ScanType 3 -File run as the current non-admin user; vet never elevates. The Defender service itself runs as SYSTEM and is installed and serviced by Windows."
+network_behaviour = "MpCmdRun may contact Microsoft cloud protection (MAPS) and update services when updating or when cloud-delivered protection is enabled. vet only requests a local custom scan, does not change Defender settings, and never disables real-time protection."

@@ -1,0 +1,49 @@
+# vet default configuration.
+#
+# Relative paths are resolved against the directory that contains this file.
+# Environment variables override values below:
+#   VET_VIRUSTOTAL_API_KEY   VirusTotal API key (preferred over putting it in this file)
+#   VET_VIRUSTOTAL_ENABLED   "true" / "false"
+#   VET_DB_PATH              SQLite database location
+#   VET_QUARANTINE_DIR       Quarantine directory
+#   VET_TOOLS_LOCK           Path to tools.lock
+#   VET_LOG_LEVEL            DEBUG / INFO / WARNING / ERROR
+#   VET_LOG_FILE             Log file path ("none" disables file logging)
+
+storage:
+  # SQLite database holding scans, findings, approvals, caches and tool checks.
+  db_path: ../.vet/vet.db
+
+quarantine:
+  # Downloaded files are stored here, read-only, named by their SHA-256.
+  # Permissions are restricted to the current user when the directory is created.
+  path: ../quarantine
+
+logging:
+  level: INFO
+  file: ../.vet/logs/vet.log
+
+download:
+  max_size_mb: 512      # refuse downloads larger than this
+  max_redirects: 10     # redirect hops allowed; every hop must stay on HTTPS
+  timeout_seconds: 30   # network timeout per request
+  user_agent: "vet/0.1.0"
+
+virustotal:
+  enabled: true
+  # Prefer the VET_VIRUSTOTAL_API_KEY environment variable over storing the key here.
+  api_key: ""
+  base_url: "https://www.virustotal.com/api/v3"
+  timeout_seconds: 20
+  cache_ttl_seconds: 86400            # cache a found report for 24 hours
+  not_found_cache_ttl_seconds: 3600   # cache "no record" for 1 hour
+  # The free public API allows 4 requests per minute, so vet spaces requests
+  # at least this many seconds apart. Set to 0 to disable local throttling.
+  min_interval_seconds: 15
+
+tools:
+  # Pinned scanners and their verification evidence. Every scanner must be
+  # verified here before it may contribute to a PASS.
+  lockfile: ../tools.lock
+  powershell: powershell.exe
+  inspect_timeout_seconds: 30

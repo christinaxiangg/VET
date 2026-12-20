@@ -1,0 +1,424 @@
+# vet
+
+Layered verification of software downloaded from the internet: provenance,
+reputation, scanning, tool trust and an explained verdict.
+
+> **A PASS means `vet` found no known problems. It never means the software is
+> safe.** Approval is a separate human decision tied to the exact SHA-256 of a
+> file. `vet` never executes, installs or uploads the files it inspects.
+
+`vet` is Windows-first (Windows 10/11) with a cross-platform core. It runs as a
+normal user, never requests administrator rights, and leaves Microsoft
+Defender's real-time protection enabled.
+
+## Project status
+
+This repository contains the first sprint and the foundations it needs.
+
+**Working now**
+
+- Typer CLI: `scan`, `download`, `report`, `history`, `approve`,
+  `tools list`, `tools verify`
+- Immutable data model (`Artifact`, `Finding`, `Report`, ...), SQLite storage
+  for scans, findings, approvals, reputation cache, tool verification history
+  and key/value state
+- HTTPS-only download with manual redirect recording, size limits, streaming
+  hashes and a read-only, hash-addressed quarantine with provenance sidecars
+- Local file intake: SHA-256/SHA-1/MD5, magic-byte file type detection and
+  extension-mismatch flags
+- Tool trust: `tools.lock`, Authenticode + version-resource inspection through
+  Windows PowerShell, `vet tools list` / `vet tools verify`, and fail-closed
+  gating of any plugin that declares a required tool
+- Microsoft Defender (`MpCmdRun.exe`) hand-verified and pinned in `tools.lock`
+- VirusTotal hash-only reputation lookup with local caching, rate limiting and
+  fail-closed handling of every error path
+- Risk engine with PASS / REVIEW / REJECT, separate `complete` state and
+  human-readable reasons
+- Terminal, JSON and self-contained escaped HTML reports
+- Approvals tied to an exact SHA-256
+
+**Not built yet** (later phases of the plan)
+
+- Defender, ClamAV, YARA, MalwareBazaar, OSV and other scanner plugins
+- `vet package` / `vet repo` commands
+- Archive unpacking, artifact Authenticode/checksum/GPG/cosign verification
+- Weighted scoring, hash allowlist/blocklist, downloads-folder monitor,
+  dynamic analysis, GUI
+- OS-level sandboxing of plugins (the plugin API withholds database access and
+  verdict control, but plugins run in-process)
+
+See [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)
+for the full roadmap.
+
+## Requirements
+
+- Windows 10/11 (primary); the core is cross-platform, but tool verification
+  needs Windows PowerShell and Authenticode, so pinned tools fail closed on
+  other platforms
+- Python 3.11 or newer (developed and tested with CPython 3.12.10)
+- No administrator rights required
+
+## Install
+
+From the repository root:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+This installs the `vet` command into `.venv\Scripts\vet.exe`. Add
+`.\.venv\Scripts` to `PATH` or call the executable by path.
+
+## Quick start
+
+```powershell
+# Self-check that needs no network or API key: PASS, exit code 0
+vet scan .\tests\fixtures\hello.txt --plugin dummy
+
+# Default scan (VirusTotal). Without an API key the lookup is INCOMPLETE -> REVIEW
+vet scan .\Downloads\tool-setup.exe
+
+# With a VirusTotal API key (hash-only lookup, the file is never uploaded)
+$env:VET_VIRUSTOTAL_API_KEY = "<your key>"
+vet scan .\Downloads\tool-setup.exe --format html --output .\report.html
+
+# Download over HTTPS into quarantine, record redirects, then scan
+vet download https://example.com/tool-setup.exe --plugin dummy
+
+# Download only
+vet download https://example.com/tool-setup.exe --no-scan
+
+# History and stored reports
+vet history
+vet report <scan-id-or-unique-prefix> --format json
+
+# Human approval, tied to the exact SHA-256 and a required note
+vet approve <full-sha256> --note "Verified against the official release page"
+
+# Verify the scanners vet depends on
+vet tools list
+vet tools verify
+```
+
+## Commands
+
+### `vet scan <file> [--plugin NAME] [--format terminal|json|html] [--output FILE]`
+
+Inspects a local file **read-only**: the file is hashed and classified in place,
+never copied, moved, modified or executed. Runs the default-enabled plugins
+(currently `virustotal`) unless `--plugin` is given. `--plugin` is repeatable
+and accepts comma-separated names; `dummy` is the opt-in self-check. Reports
+are always stored in SQLite.
+
+Exit code is the verdict code (0 PASS, 1 REVIEW, 2 REJECT) or 3 on an
+operational error.
+
+### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [--format ...] [--output FILE]`
+
+Downloads an HTTPS URL into quarantine, hashing while streaming, then scans the
+quarantined artifact with the same pipeline as `vet scan`. `--no-scan` only
+downloads and prints a provenance summary (exit 0 on success).
+
+Download policy:
+
+- Only `https://` URLs, including every redirect target. HTTP, other schemes,
+  embedded credentials and redirect downgrades are refused before a request is
+  made to the offending URL.
+- Redirects are followed manually and every hop is recorded (URL, HTTP status,
+  target).
+- The size limit is enforced on both `Content-Length` and the actual streamed
+  bytes; partial downloads are always removed.
+- The final file is stored at `quarantine/files/<sha256>`, made read-only, and
+  gets a provenance sidecar at `quarantine/meta/<sha256>.json`. If the same
+  bytes are downloaded again, the existing file and first provenance record
+  are kept.
+
+### `vet history [--limit N] [--json]`
+
+Lists stored scans newest first with scan ID, UTC time, verdict, artifact,
+source and short SHA-256. `--json` prints the same as JSON.
+
+### `vet report <scan-id-or-prefix> [--format terminal|json|html] [--output FILE]`
+
+Re-renders a stored scan. An exact scan ID or a unique prefix is accepted; an
+unknown or ambiguous prefix exits 3. `--output` is only valid with `json` or
+`html`. JSON and HTML output written to stdout contain only the report, so they
+can be redirected safely; logs go to the log file, never stdout.
+
+### `vet approve <sha256> --note "..." [--force]`
+
+Records a human approval for an exact, full 64-character SHA-256 that `vet` has
+already scanned. The note is required. Approvals are never matched by filename.
+
+- A `REVIEW` scan may be approved, with a warning that the verdict was not PASS.
+- A `REJECT` scan is refused unless `--force` is given; even then a warning is
+  printed and the approval records your own judgement, not a clean result.
+- The latest approval is shown on the terminal/JSON/HTML report for that hash.
+
+### `vet tools list [--json]` and `vet tools verify [TOOL] [--json]`
+
+`tools list` verifies every pin and shows a compact table (it warns about
+untrusted tools). `tools verify` shows every check for one or all pins and
+exits 0 only if all requested tools are trusted, 1 otherwise. `--json` prints
+the verification records, which are also stored in SQLite as an audit trail.
+
+## Verdicts and exit codes
+
+The risk engine applies fixed hard rules; there is no configurable numeric
+score that could be tuned to let something through.
+
+| Condition | Verdict | `complete` |
+| --- | --- | --- |
+| Any CRITICAL or HIGH finding | `REJECT` | true (unless an INCOMPLETE finding is also present) |
+| Any LOW or MEDIUM finding | `REVIEW` | true |
+| Any INCOMPLETE finding (no key, no record, rate limit, network error, scanner untrusted/unavailable, plugin failure, plugin returned nothing) | `REVIEW` | false |
+| No findings at all | `REVIEW` | false |
+| Only INFO findings and every check completed | `PASS` | true |
+
+`complete = false` means at least one required check did not produce a reliable
+result. An incomplete scan is always at least `REVIEW`, never `PASS`, and the
+terminal report labels it `REVIEW (incomplete)`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | PASS (or successful non-scan command such as `history`, `report`, `approve`, `download --no-scan`, `tools verify` when trusted) |
+| `1` | REVIEW, or `tools verify` found an untrusted/pending tool |
+| `2` | REJECT |
+| `3` | Operational error: bad arguments/options, invalid or missing config, missing file, unknown plugin, network/download failure, unknown/ambiguous report, refused approval, bad lockfile |
+
+Command-line usage errors also exit 3 so they can never be confused with a
+REJECT verdict.
+
+## How it works
+
+```text
+artifact ──► plugins (run(artifact) -> list[Finding]) ──► risk engine ──► SQLite report
+                  ▲
+                  └── core verifies any required tool against tools.lock first
+```
+
+1. **Intake** produces an immutable `Artifact` (path, name, size, SHA-256,
+   SHA-1, MD5, magic-byte file type, provenance).
+2. **Plugins** receive only the `Artifact` and a namespaced expiring
+   `PluginCache`. They cannot decide verdicts or write reports. If a plugin
+   declares `requires_tool`, the pipeline verifies that tool first and skips
+   the plugin as INCOMPLETE unless it is trusted.
+3. **Risk engine** normalizes findings to INFO / LOW / MEDIUM / HIGH / CRITICAL
+   and applies the rules above, producing reasons that explain the verdict.
+4. **Reporting** stores the report in SQLite and renders terminal, JSON or
+   HTML.
+
+A plugin exception or an empty result is converted to an INCOMPLETE finding
+("fail closed"), never silently treated as clean.
+
+### Adding a plugin
+
+Implement `ScannerPlugin` in `src/vet/scanners/<name>.py` with a
+`PluginMetadata`, then register its metadata and builder in
+`src/vet/scanners/registry.py`. Set `default_enabled=False` for opt-in checks.
+If the plugin shells out to an external tool, set `requires_tool` to the tool
+name in `tools.lock`; the core will not run it until that tool verifies as
+trusted.
+
+## VirusTotal hash-only lookup
+
+- Endpoint: `GET https://www.virustotal.com/api/v3/files/{sha256}` with the
+  `x-apikey` header. Only the SHA-256 hash is sent. File bytes are **never**
+  uploaded and there is no upload code path.
+- Configure the key with `VET_VIRUSTOTAL_API_KEY` (preferred) or
+  `virustotal.api_key`. The key is redacted from logs/config dumps and never
+  stored in findings or the cache.
+- Free public API limits are 4 requests/minute and 500/day. `vet` spaces
+  requests by `virustotal.min_interval_seconds` (default 15s), caches found
+  reports for `cache_ttl_seconds` (default 24h) and "no record" for
+  `not_found_cache_ttl_seconds` (default 1h) in SQLite.
+- Privacy: hashes sent to VirusTotal may enter its dataset. Disable the lookup
+  with `virustotal.enabled: false` / `VET_VIRUSTOTAL_ENABLED=false`, or choose
+  plugins explicitly (for example `--plugin dummy`) to skip external lookups
+  for confidential files.
+
+| VirusTotal result | Severity | Status | Effect |
+| --- | --- | --- | --- |
+| `malicious >= 3` | CRITICAL | complete | REJECT |
+| `malicious` 1-2 | MEDIUM | complete | REVIEW (weak signal, possible false positives) |
+| no malicious, `suspicious >= 1` | LOW | complete | REVIEW |
+| no detections | INFO | complete | neutral |
+| no record (HTTP 404) | LOW | incomplete | REVIEW, incomplete |
+| missing key / disabled / local throttle / 401 / 403 / 429 / 5xx / network error / malformed response | LOW | incomplete | REVIEW, incomplete |
+
+## Tool trust
+
+Every external scanner that may influence a verdict must be pinned in
+[`tools.lock`](tools.lock). A pin records the tool name and kind, pinned
+version, SHA-256, path, publisher, signer subject and thumbprint, signature
+type, approval date/author, the seven-question review checklist and evidence.
+
+`vet tools verify` checks all of the following on the live file and marks the
+tool trusted only if **every** check passes:
+
+1. `file` - pinned path exists
+2. `sha256` - file hash equals the pin (constant-time comparison)
+3. `inspection` - PowerShell could read signature and version metadata
+4. `signature` - Authenticode status `Valid` and expected signature type
+5. `version` - version resource equals the pinned version
+6. `signer` - certificate subject and thumbprint equal the pin
+7. `publisher` - version-resource company equals the pin
+8. `checklist` - all seven review answers are present
+9. `approval` - a human approval date is recorded
+
+An unpinned tool is `pending`; a mismatched or missing file is
+`hash_mismatch` / `version_mismatch` / `signer_mismatch` / `file_missing` /
+`signature_invalid` / `inspection_failed` / `checklist_incomplete`. None of
+these can contribute to a PASS. When a scanner updates itself, its binary no
+longer matches the pin, so it automatically becomes untrusted until a human
+re-verifies it and updates `tools.lock`. That is intentional.
+
+The first pinned scanner is Microsoft Defender's `MpCmdRun.exe`. The hand
+verification record, environment, commands and re-pinning procedure are in
+[`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md).
+
+## Configuration
+
+`vet` looks for a config file in this order:
+
+1. `--config` / `-c`
+2. `VET_CONFIG`
+3. `./config/default.yaml` if it exists
+4. built-in defaults
+
+Relative paths in a config file are resolved against the directory containing
+that file, so the repository's `config/default.yaml` works from any working
+directory. Relative paths from environment variables resolve against the
+current directory.
+
+[`config/default.yaml`](config/default.yaml) documents every option:
+
+| Section | Options |
+| --- | --- |
+| `storage` | `db_path` - SQLite database |
+| `quarantine` | `path` - quarantine root |
+| `logging` | `level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`), `file` (empty/`null` disables) |
+| `download` | `max_size_mb`, `max_redirects`, `timeout_seconds`, `user_agent` |
+| `virustotal` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds` |
+| `tools` | `lockfile`, `powershell`, `inspect_timeout_seconds` |
+
+Environment overrides (later wins over the file):
+
+| Variable | Effect |
+| --- | --- |
+| `VET_CONFIG` | Config file path |
+| `VET_VIRUSTOTAL_API_KEY` | VirusTotal API key (preferred over the file) |
+| `VET_VIRUSTOTAL_ENABLED` | `true`/`false` to enable or disable the lookup |
+| `VET_DB_PATH` | SQLite database location |
+| `VET_QUARANTINE_DIR` | Quarantine root |
+| `VET_TOOLS_LOCK` | Path to `tools.lock` |
+| `VET_LOG_LEVEL` | Log level |
+| `VET_LOG_FILE` | Log file path; `none`/`off`/`disabled` disables file logging |
+
+Unknown sections, unknown keys, wrong types and invalid values are rejected
+with a clear error (exit 3) rather than ignored. Logs go to a rotating file
+(never stdout) so JSON/HTML reports on stdout stay clean.
+
+## Quarantine and provenance
+
+```text
+quarantine/
+  files/<sha256>          downloaded artifact, read-only
+  meta/<sha256>.json      provenance sidecar
+  .incoming/              partial downloads, always cleaned up
+```
+
+The root is restricted to the current user: on Windows, inherited ACLs are
+removed with `icacls` and only the current user is granted full control
+(children inherit that single entry); on POSIX directories are `0700` and
+files `0444`. The sidecar records SHA-256, SHA-1, MD5, size, original
+filename, original URL, the full redirect chain, final URL, final domain,
+content type, download time and quarantine time. `vet scan` on a local file
+never copies it into quarantine.
+
+## Reports
+
+- **Terminal** - artifact identity and provenance, verdict with reasons,
+  findings, redirect chain, checks run with plugin/tool versions, approval
+  status and the PASS disclaimer.
+- **JSON** - the complete report plus the latest `approval`, suitable for
+  scripting.
+- **HTML** - one self-contained file with inline CSS, no scripts or external
+  resources, every dynamic value HTML-escaped.
+
+Reports include scan ID, timestamps, vet version, plugin versions, tool name
+and verified version where applicable, and the reason for the verdict. The
+schema also carries `signature_db_version` for scanners that report signature
+database versions (the Defender plugin will populate it).
+
+## Development
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\ruff.exe check .
+```
+
+The suite covers unit tests (models, risk rules, hashing, file type, config,
+quarantine, download, VirusTotal, storage, lockfile, trust verifier, pipeline,
+reporting) and integration tests (CLI scan/download/report/history/approve/
+tools, mocked VirusTotal transport, Windows Authenticode and live Defender pin
+verification). Windows-only tests are skipped on other platforms.
+
+Layout:
+
+```text
+src/vet/
+  cli/          Typer app and commands
+  core/         models, config, logging, errors, risk engine, scan pipeline
+  intake/       hashing, file type, local files, download, quarantine
+  scanners/     plugin interface, registry, dummy check, VirusTotal
+  reporting/    terminal, JSON, HTML
+  storage/      SQLite repository and plugin cache
+  trust/        Authenticode inspection, tools.lock parser, trust verifier
+config/default.yaml
+tools.lock
+docs/           trusted computing base and tool verification records
+tests/          unit/, integration/, fixtures/
+quarantine/     default quarantine root (contents gitignored)
+```
+
+## Safety notes and limitations
+
+- **PASS is not proof of safety.** It means the checks that ran found no known
+  problems. New malware can be unsigned, unknown to VirusTotal and undetected.
+- **Never trust popularity.** Tools are trusted only through the evidence
+  recorded in `tools.lock`.
+- **The file is never run.** Keep it that way: scan first, approve only after
+  checking the official source and hash, and run unvetted software in a VM or
+  as a non-admin user.
+- **Signed is not safe.** A valid signature shows who signed a file and that it
+  was not modified afterwards; it does not show the software is harmless.
+- **Plugin isolation is not an OS sandbox.** Plugins are first-party,
+  in-process Python; the API denies database and verdict access, but a
+  malicious plugin would run with your user's rights.
+- **Local state is not tamper-evident.** A local user with your rights can edit
+  `.vet/vet.db`, `tools.lock` or `.venv`. See
+  [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md) for the
+  full list of assumptions and gaps.
+
+### If something slips through
+
+1. Stop using the file and disconnect the machine from untrusted networks if
+   you already executed it; do not run it again.
+2. Preserve evidence: the quarantined file is at
+   `quarantine/files/<sha256>` with its provenance sidecar; export the report
+   with `vet report <scan-id> --format json --output incident.json` and keep
+   `vet history --json`.
+3. Re-check the hash on VirusTotal and review the verdict reasons; an
+   INCOMPLETE finding or a missing record is not a clean result.
+4. If the file was executed, treat credentials and sessions on that machine as
+   exposed, rotate them from a different device, and run a full Microsoft
+   Defender scan (real-time protection stays on). A PASS from `vet` never
+   justified skipping that step.
+
+## Further reading
+
+- [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md)
+- [`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md)
+- [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)

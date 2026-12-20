@@ -1,0 +1,487 @@
+"""SQLite storage for scans, findings, approvals, caches and tool checks.
+
+Only vet's core writes here. Plugins never receive a Database instance; the
+only storage access a plugin gets is a PluginCache scoped to its own
+provider name (see SqlitePluginCache).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from vet.core.errors import StorageError
+from vet.core.models import (
+    Approval,
+    Artifact,
+    CheckStatus,
+    Finding,
+    PluginRun,
+    Report,
+    ScanSummary,
+    Severity,
+    Verdict,
+    from_iso,
+    to_iso,
+    utc_now,
+)
+from vet.trust.models import CheckResult, ToolVerification
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scans (
+    id            TEXT PRIMARY KEY,
+    created_at    TEXT NOT NULL,
+    vet_version   TEXT NOT NULL,
+    verdict       TEXT NOT NULL,
+    complete      INTEGER NOT NULL,
+    target_name   TEXT NOT NULL,
+    artifact_sha256 TEXT NOT NULL,
+    artifact_json TEXT NOT NULL,
+    reasons_json  TEXT NOT NULL,
+    plugins_json  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scans_sha256 ON scans(artifact_sha256);
+CREATE INDEX IF NOT EXISTS idx_scans_created ON scans(created_at);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    scan_id      TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    check_name   TEXT NOT NULL,
+    severity     TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    evidence     TEXT NOT NULL,
+    details_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_findings_scan ON findings(scan_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256      TEXT NOT NULL,
+    note        TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    scan_id     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_sha256 ON approvals(sha256);
+
+CREATE TABLE IF NOT EXISTS reputation_cache (
+    provider     TEXT NOT NULL,
+    cache_key    TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    fetched_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    PRIMARY KEY (provider, cache_key)
+);
+
+CREATE TABLE IF NOT EXISTS tool_verifications (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool_name        TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    trusted          INTEGER NOT NULL,
+    pinned_version   TEXT,
+    observed_version TEXT,
+    expected_sha256  TEXT,
+    observed_sha256  TEXT,
+    path             TEXT,
+    checks_json      TEXT NOT NULL,
+    reasons_json     TEXT NOT NULL,
+    verified_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_verifications_tool ON tool_verifications(tool_name);
+
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    """Thin SQLite repository. One short-lived connection per operation."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.initialize()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def initialize(self) -> None:
+        """Create the schema if needed and record the schema version."""
+        try:
+            with self._connect() as connection:
+                connection.executescript(_SCHEMA)
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Cannot initialize database {self.path}: {exc}") from exc
+
+    # ------------------------------------------------------------------ scans
+    def save_report(self, report: Report) -> None:
+        """Persist a report and its findings in a single transaction."""
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO scans (
+                        id, created_at, vet_version, verdict, complete, target_name,
+                        artifact_sha256, artifact_json, reasons_json, plugins_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        report.scan_id,
+                        to_iso(report.created_at),
+                        report.vet_version,
+                        report.verdict.value,
+                        1 if report.complete else 0,
+                        report.artifact.name,
+                        report.artifact.sha256,
+                        json.dumps(report.artifact.to_dict(), ensure_ascii=False),
+                        json.dumps(list(report.reasons), ensure_ascii=False),
+                        json.dumps([plugin.to_dict() for plugin in report.plugins], ensure_ascii=False),
+                    ),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO findings (
+                        scan_id, position, check_name, severity, status, title, evidence, details_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            report.scan_id,
+                            position,
+                            finding.check,
+                            finding.severity.value,
+                            finding.status.value,
+                            finding.title,
+                            finding.evidence,
+                            json.dumps(finding.details, ensure_ascii=False),
+                        )
+                        for position, finding in enumerate(report.findings)
+                    ],
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not save scan {report.scan_id}: {exc}") from exc
+
+    def _report_from_rows(
+        self, scan_row: sqlite3.Row, finding_rows: list[sqlite3.Row]
+    ) -> Report:
+        findings = tuple(
+            Finding(
+                check=row["check_name"],
+                severity=Severity(row["severity"]),
+                status=CheckStatus(row["status"]),
+                title=row["title"],
+                evidence=row["evidence"],
+                details=json.loads(row["details_json"]),
+            )
+            for row in finding_rows
+        )
+        plugins = tuple(PluginRun.from_dict(item) for item in json.loads(scan_row["plugins_json"]))
+        return Report(
+            scan_id=scan_row["id"],
+            created_at=from_iso(scan_row["created_at"]),
+            vet_version=scan_row["vet_version"],
+            artifact=Artifact.from_dict(json.loads(scan_row["artifact_json"])),
+            findings=findings,
+            verdict=Verdict(scan_row["verdict"]),
+            complete=bool(scan_row["complete"]),
+            reasons=tuple(json.loads(scan_row["reasons_json"])),
+            plugins=plugins,
+        )
+
+    def get_report(self, scan_id: str) -> Report | None:
+        """Fetch one report by exact scan id."""
+        with self._connect() as connection:
+            scan_row = connection.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
+            if scan_row is None:
+                return None
+            finding_rows = connection.execute(
+                "SELECT * FROM findings WHERE scan_id = ? ORDER BY position", (scan_id,)
+            ).fetchall()
+        return self._report_from_rows(scan_row, finding_rows)
+
+    def find_scan_ids(self, prefix: str) -> list[str]:
+        """Return scan ids starting with ``prefix``, newest first."""
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id FROM scans WHERE id LIKE ? ESCAPE '\\' ORDER BY created_at DESC, rowid DESC",
+                (escaped + "%",),
+            ).fetchall()
+        return [row["id"] for row in rows]
+
+    def latest_scan_for_hash(self, sha256: str) -> Report | None:
+        """Return the most recent scan of an artifact with this SHA-256."""
+        with self._connect() as connection:
+            scan_row = connection.execute(
+                "SELECT * FROM scans WHERE artifact_sha256 = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (sha256.lower(),),
+            ).fetchone()
+            if scan_row is None:
+                return None
+            finding_rows = connection.execute(
+                "SELECT * FROM findings WHERE scan_id = ? ORDER BY position", (scan_row["id"],)
+            ).fetchall()
+        return self._report_from_rows(scan_row, finding_rows)
+
+    def list_scans(self, limit: int = 20) -> list[ScanSummary]:
+        """Return recent scans, newest first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM scans ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        summaries: list[ScanSummary] = []
+        for row in rows:
+            artifact = Artifact.from_dict(json.loads(row["artifact_json"]))
+            summaries.append(
+                ScanSummary(
+                    scan_id=row["id"],
+                    created_at=from_iso(row["created_at"]),
+                    verdict=Verdict(row["verdict"]),
+                    complete=bool(row["complete"]),
+                    name=artifact.name,
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                    origin=artifact.source.display_origin,
+                )
+            )
+        return summaries
+
+    # -------------------------------------------------------------- approvals
+    def add_approval(
+        self,
+        sha256: str,
+        note: str,
+        *,
+        scan_id: str | None = None,
+        approved_at: datetime | None = None,
+    ) -> Approval:
+        digest = sha256.strip().lower()
+        timestamp = approved_at or utc_now()
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT INTO approvals (sha256, note, approved_at, scan_id) VALUES (?, ?, ?, ?)",
+                    (digest, note, to_iso(timestamp), scan_id),
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not record approval: {exc}") from exc
+        return Approval(sha256=digest, note=note, approved_at=timestamp, scan_id=scan_id)
+
+    def get_latest_approval(self, sha256: str) -> Approval | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM approvals WHERE sha256 = ? ORDER BY approved_at DESC, id DESC LIMIT 1",
+                (sha256.lower(),),
+            ).fetchone()
+        if row is None:
+            return None
+        return Approval(
+            sha256=row["sha256"],
+            note=row["note"],
+            approved_at=from_iso(row["approved_at"]),
+            scan_id=row["scan_id"],
+        )
+
+    def list_approvals(self, limit: int = 50) -> list[Approval]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM approvals ORDER BY approved_at DESC, id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [
+            Approval(
+                sha256=row["sha256"],
+                note=row["note"],
+                approved_at=from_iso(row["approved_at"]),
+                scan_id=row["scan_id"],
+            )
+            for row in rows
+        ]
+
+    # --------------------------------------------------------- reputation cache
+    def cache_get(self, provider: str, key: str, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """Return a cached payload if it exists and has not expired."""
+        current = now or utc_now()
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json, expires_at FROM reputation_cache WHERE provider = ? AND cache_key = ?",
+                (provider, key),
+            ).fetchone()
+            if row is None:
+                return None
+            if from_iso(row["expires_at"]) <= current:
+                connection.execute(
+                    "DELETE FROM reputation_cache WHERE provider = ? AND cache_key = ?",
+                    (provider, key),
+                )
+                return None
+        payload = json.loads(row["payload_json"])
+        return payload if isinstance(payload, dict) else None
+
+    def cache_set(
+        self,
+        provider: str,
+        key: str,
+        payload: dict[str, Any],
+        ttl_seconds: int,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Store a payload until now + ttl_seconds (non-positive TTL skips caching)."""
+        if ttl_seconds <= 0:
+            return
+        current = now or utc_now()
+        expires = current + timedelta(seconds=ttl_seconds)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO reputation_cache (provider, cache_key, payload_json, fetched_at, expires_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(provider, cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    provider,
+                    key,
+                    json.dumps(payload, ensure_ascii=False),
+                    to_iso(current),
+                    to_iso(expires),
+                ),
+            )
+
+    # -------------------------------------------------------- tool verifications
+    def record_tool_verification(self, result: ToolVerification) -> None:
+        """Append a tool verification event to the audit trail."""
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO tool_verifications (
+                        tool_name, status, trusted, pinned_version, observed_version,
+                        expected_sha256, observed_sha256, path, checks_json, reasons_json, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        result.tool,
+                        result.status,
+                        1 if result.trusted else 0,
+                        result.pinned_version,
+                        result.observed_version,
+                        result.expected_sha256,
+                        result.observed_sha256,
+                        result.path,
+                        json.dumps([check.to_dict() for check in result.checks], ensure_ascii=False),
+                        json.dumps(list(result.reasons), ensure_ascii=False),
+                        to_iso(result.verified_at),
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not record tool verification: {exc}") from exc
+
+    @staticmethod
+    def _verification_from_row(row: sqlite3.Row) -> ToolVerification:
+        checks = tuple(
+            CheckResult(name=item["name"], passed=bool(item["passed"]), detail=item["detail"])
+            for item in json.loads(row["checks_json"])
+        )
+        return ToolVerification(
+            tool=row["tool_name"],
+            status=row["status"],
+            trusted=bool(row["trusted"]),
+            pinned_version=row["pinned_version"],
+            observed_version=row["observed_version"],
+            expected_sha256=row["expected_sha256"],
+            observed_sha256=row["observed_sha256"],
+            path=row["path"],
+            checks=checks,
+            reasons=tuple(json.loads(row["reasons_json"])),
+            verified_at=from_iso(row["verified_at"]),
+        )
+
+    def latest_tool_verification(self, tool_name: str) -> ToolVerification | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_verifications WHERE tool_name = ? ORDER BY verified_at DESC, id DESC LIMIT 1",
+                (tool_name,),
+            ).fetchone()
+        return self._verification_from_row(row) if row is not None else None
+
+    def list_tool_verifications(
+        self, tool_name: str | None = None, limit: int = 50
+    ) -> list[ToolVerification]:
+        with self._connect() as connection:
+            if tool_name is None:
+                rows = connection.execute(
+                    "SELECT * FROM tool_verifications ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM tool_verifications WHERE tool_name = ? ORDER BY id DESC LIMIT ?",
+                    (tool_name, limit),
+                ).fetchall()
+        return [self._verification_from_row(row) for row in rows]
+
+    # ---------------------------------------------------------------- key/value
+    def kv_get(self, key: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row is not None else None
+
+    def kv_set(self, key: str, value: str, *, now: datetime | None = None) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, to_iso(now or utc_now())),
+            )
+
+
+class SqlitePluginCache:
+    """The only storage handle a plugin receives: a namespaced, expiring cache.
+
+    A plugin cannot read or write scans, findings, approvals or tool pins.
+    """
+
+    def __init__(self, db: Database, provider: str) -> None:
+        self._db = db
+        self._provider = provider
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        return self._db.cache_get(self._provider, key)
+
+    def set(self, key: str, payload: dict[str, Any], ttl_seconds: int) -> None:
+        self._db.cache_set(self._provider, key, payload, ttl_seconds)
