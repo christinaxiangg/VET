@@ -165,3 +165,38 @@ def test_missing_approval_is_allowed_but_pending(tmp_path):
     text = BASE.replace('approved_at = "2026-12-19T00:00:00Z"\n', "")
     lockfile = load_lockfile(write_lock(tmp_path, text))
     assert lockfile.tools["tool-a"].approved_at is None
+
+
+def test_invalid_approval_date_is_rejected(tmp_path):
+    text = BASE.replace('approved_at = "2026-12-19T00:00:00Z"', 'approved_at = "not-a-date"')
+    with pytest.raises(LockfileError, match="approved_at"):
+        load_lockfile(write_lock(tmp_path, text))
+
+
+def test_empty_signature_type_is_rejected(tmp_path):
+    text = BASE.replace(
+        'approved_by = "tester"', 'approved_by = "tester"\nsignature_type = "   "'
+    )
+    with pytest.raises(LockfileError, match="signature_type"):
+        load_lockfile(write_lock(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "",
+        'evidence = []\n',
+        'evidence = ["   "]\n',
+    ],
+)
+def test_missing_or_blank_evidence_is_rejected(tmp_path, replacement):
+    text = BASE.replace('evidence = ["checked by hand"]\n', replacement)
+    with pytest.raises(LockfileError, match="evidence"):
+        load_lockfile(write_lock(tmp_path, text))
+
+
+def test_invalid_utf8_lockfile_is_rejected(tmp_path):
+    path = tmp_path / "tools.lock"
+    path.write_bytes(b"version = 1\n\xff\xfe")
+    with pytest.raises(LockfileError, match="UTF-8"):
+        load_lockfile(path)

@@ -185,7 +185,12 @@ class TrustManager:
             checks.append(CheckResult("signature", False, "File is not available to inspect."))
         else:
             expected_type = pin.signature_type.strip().casefold()
-            type_ok = not expected_type or info.signature_type.casefold() == expected_type
+            # Fail closed: an empty expected signature type must never act as
+            # a wildcard that accepts any valid Authenticode signature.
+            type_ok = (
+                bool(expected_type)
+                and str(info.signature_type or "").strip().casefold() == expected_type
+            )
             sig_ok = info.status == "Valid" and type_ok
             if sig_ok:
                 detail = f"Authenticode signature is Valid ({info.signature_type})"

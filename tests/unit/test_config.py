@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from helpers import write_config
-from vet.core.config import Config, VirusTotalConfig, load_config
+from vet.core.config import Config, VirusTotalConfig, find_config_path, load_config
 from vet.core.errors import ConfigError
 
 
@@ -134,3 +134,40 @@ def test_redacted_hides_api_key():
 def test_download_max_bytes():
     cfg = Config()
     assert cfg.download.max_bytes == 512 * 1024 * 1024
+
+
+def test_partial_config_uses_builtin_path_defaults(tmp_path):
+    path = tmp_path / "minimal.yaml"
+    path.write_text("virustotal:\n  enabled: false\n", encoding="utf-8")
+    cfg = load_config(path)
+    defaults = Config()
+    assert cfg.storage.db_path == (tmp_path / defaults.storage.db_path).resolve()
+    assert cfg.quarantine.path == (tmp_path / defaults.quarantine.path).resolve()
+    assert cfg.tools.lockfile == (tmp_path / defaults.tools.lockfile).resolve()
+    assert cfg.virustotal.enabled is False
+
+
+def test_env_path_values_are_stripped(tmp_path, monkeypatch):
+    cfg_path = write_config(tmp_path)
+    db_path = tmp_path / "trimmed.db"
+    quarantine = tmp_path / "trimmed-quarantine"
+    lock = tmp_path / "trimmed.lock"
+    monkeypatch.setenv("VET_DB_PATH", f"  {db_path}  ")
+    monkeypatch.setenv("VET_QUARANTINE_DIR", f"\t{quarantine} ")
+    monkeypatch.setenv("VET_TOOLS_LOCK", f" {lock}  ")
+    cfg = load_config(cfg_path)
+    assert cfg.storage.db_path == db_path.resolve()
+    assert cfg.quarantine.path == quarantine.resolve()
+    assert cfg.tools.lockfile == lock.resolve()
+
+
+def test_explicit_config_path_is_stripped(tmp_path):
+    cfg_path = write_config(tmp_path)
+    assert find_config_path(f"  {cfg_path}  ") == cfg_path.resolve()
+
+
+def test_invalid_utf8_config_is_rejected(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_bytes(b"storage:\n  db_path: \xff\xfe\n")
+    with pytest.raises(ConfigError, match="UTF-8"):
+        load_config(path)

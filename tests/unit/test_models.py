@@ -81,6 +81,26 @@ def test_artifact_roundtrip_with_provenance():
 
 def test_source_display_origin_for_local_file():
     assert SourceInfo(local_path="C:/tmp/a.txt").display_origin == "local file"
+
+
+def test_finding_coerces_string_severity_and_status():
+    finding = Finding(
+        check="scanner",
+        severity="low",
+        status="incomplete",
+        title="tool unavailable",
+    )
+    assert finding.severity is Severity.LOW
+    assert finding.status is CheckStatus.INCOMPLETE
+    assert finding.to_dict()["status"] == "incomplete"
+    assert finding.to_dict()["severity"] == "low"
+
+
+def test_finding_copies_details_at_creation():
+    details = {"nested": {"items": [1]}}
+    finding = make_finding(details=details)
+    details["nested"]["items"].append(2)
+    assert finding.details == {"nested": {"items": [1]}}
     assert SourceInfo().display_origin == "unknown"
 
 

@@ -7,13 +7,14 @@ provider name (see SqlitePluginCache).
 
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from vet.core.errors import StorageError
 from vet.core.models import (
@@ -33,6 +34,37 @@ from vet.core.models import (
 from vet.trust.models import CheckResult, ToolVerification
 
 SCHEMA_VERSION = 1
+_BUSY_TIMEOUT_MS = 5000
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# Failures that mean "the database could not be read or written cleanly".
+_STORAGE_FAILURES = (
+    sqlite3.Error,
+    OSError,
+    json.JSONDecodeError,
+    ValueError,
+    TypeError,
+    KeyError,
+)
+
+
+def _translate_storage_errors(action: str) -> Callable[[_F], _F]:
+    """Map low-level storage and deserialization failures to StorageError."""
+
+    def decorator(func: _F) -> _F:
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return func(*args, **kwargs)
+            except StorageError:
+                raise
+            except _STORAGE_FAILURES as exc:
+                raise StorageError(f"Storage failure while trying to {action}: {exc}") from exc
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorator
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -120,9 +152,10 @@ class Database:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_MS / 1000)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         try:
             yield connection
             connection.commit()
@@ -132,6 +165,7 @@ class Database:
         finally:
             connection.close()
 
+    @_translate_storage_errors("initialize the database")
     def initialize(self) -> None:
         """Create the schema if needed and record the schema version."""
         try:
@@ -145,6 +179,7 @@ class Database:
             raise StorageError(f"Cannot initialize database {self.path}: {exc}") from exc
 
     # ------------------------------------------------------------------ scans
+    @_translate_storage_errors("save a scan")
     def save_report(self, report: Report) -> None:
         """Persist a report and its findings in a single transaction."""
         try:
@@ -219,6 +254,7 @@ class Database:
             plugins=plugins,
         )
 
+    @_translate_storage_errors("load a scan")
     def get_report(self, scan_id: str) -> Report | None:
         """Fetch one report by exact scan id."""
         with self._connect() as connection:
@@ -230,6 +266,7 @@ class Database:
             ).fetchall()
         return self._report_from_rows(scan_row, finding_rows)
 
+    @_translate_storage_errors("find scans")
     def find_scan_ids(self, prefix: str) -> list[str]:
         """Return scan ids starting with ``prefix``, newest first."""
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -240,6 +277,7 @@ class Database:
             ).fetchall()
         return [row["id"] for row in rows]
 
+    @_translate_storage_errors("load the latest scan")
     def latest_scan_for_hash(self, sha256: str) -> Report | None:
         """Return the most recent scan of an artifact with this SHA-256."""
         with self._connect() as connection:
@@ -254,6 +292,7 @@ class Database:
             ).fetchall()
         return self._report_from_rows(scan_row, finding_rows)
 
+    @_translate_storage_errors("list scans")
     def list_scans(self, limit: int = 20) -> list[ScanSummary]:
         """Return recent scans, newest first."""
         with self._connect() as connection:
@@ -278,6 +317,7 @@ class Database:
         return summaries
 
     # -------------------------------------------------------------- approvals
+    @_translate_storage_errors("record an approval")
     def add_approval(
         self,
         sha256: str,
@@ -298,6 +338,7 @@ class Database:
             raise StorageError(f"Could not record approval: {exc}") from exc
         return Approval(sha256=digest, note=note, approved_at=timestamp, scan_id=scan_id)
 
+    @_translate_storage_errors("load the latest approval")
     def get_latest_approval(self, sha256: str) -> Approval | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -313,6 +354,7 @@ class Database:
             scan_id=row["scan_id"],
         )
 
+    @_translate_storage_errors("list approvals")
     def list_approvals(self, limit: int = 50) -> list[Approval]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -329,6 +371,7 @@ class Database:
         ]
 
     # --------------------------------------------------------- reputation cache
+    @_translate_storage_errors("read the reputation cache")
     def cache_get(self, provider: str, key: str, *, now: datetime | None = None) -> dict[str, Any] | None:
         """Return a cached payload if it exists and has not expired."""
         current = now or utc_now()
@@ -348,6 +391,7 @@ class Database:
         payload = json.loads(row["payload_json"])
         return payload if isinstance(payload, dict) else None
 
+    @_translate_storage_errors("write the reputation cache")
     def cache_set(
         self,
         provider: str,
@@ -382,6 +426,7 @@ class Database:
             )
 
     # -------------------------------------------------------- tool verifications
+    @_translate_storage_errors("record a tool verification")
     def record_tool_verification(self, result: ToolVerification) -> None:
         """Append a tool verification event to the audit trail."""
         try:
@@ -430,6 +475,7 @@ class Database:
             verified_at=from_iso(row["verified_at"]),
         )
 
+    @_translate_storage_errors("load the latest tool verification")
     def latest_tool_verification(self, tool_name: str) -> ToolVerification | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -438,6 +484,7 @@ class Database:
             ).fetchone()
         return self._verification_from_row(row) if row is not None else None
 
+    @_translate_storage_errors("list tool verifications")
     def list_tool_verifications(
         self, tool_name: str | None = None, limit: int = 50
     ) -> list[ToolVerification]:
@@ -454,11 +501,13 @@ class Database:
         return [self._verification_from_row(row) for row in rows]
 
     # ---------------------------------------------------------------- key/value
+    @_translate_storage_errors("read a key/value entry")
     def kv_get(self, key: str) -> str | None:
         with self._connect() as connection:
             row = connection.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return row["value"] if row is not None else None
 
+    @_translate_storage_errors("write a key/value entry")
     def kv_set(self, key: str, value: str, *, now: datetime | None = None) -> None:
         with self._connect() as connection:
             connection.execute(

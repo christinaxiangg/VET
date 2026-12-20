@@ -60,6 +60,14 @@ problems were found by these checks"; it never means the software is safe.
   access and verdict control, but Python in-process isolation is not an OS
   security boundary. Loading third-party plugins is not supported, and
   OS-level sandboxing of plugins is future work.
+- **Server-side request forgery protection for downloads.** `vet download`
+  validates that a URL is HTTPS, has a host and carries no embedded
+  credentials, and re-validates every redirect target. It does not block
+  loopback, private, link-local or cloud-metadata addresses: the URL is chosen
+  by the same local user who runs the command, so there is no cross-privilege
+  boundary to protect. This is a deliberate limitation, not an oversight; do
+  not expose `vet download` as a service that fetches untrusted URLs on behalf
+  of other users.
 
 ## Assumptions and threat model
 

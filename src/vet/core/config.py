@@ -126,6 +126,8 @@ class Config:
 def find_config_path(explicit: str | Path | None = None, cwd: Path | None = None) -> Path | None:
     """Locate the config file to use, or None if vet should use defaults."""
     cwd = Path(cwd) if cwd is not None else Path.cwd()
+    if isinstance(explicit, str):
+        explicit = explicit.strip() or None
     if explicit is not None:
         candidate = Path(explicit).expanduser()
         if not candidate.is_file():
@@ -160,6 +162,8 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"Cannot read config file {path}: {exc}") from exc
+    except UnicodeError as exc:
+        raise ConfigError(f"Config file {path} is not valid UTF-8: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {path}: {exc}") from exc
     if raw is None:
@@ -187,6 +191,24 @@ def _as_str(value: Any, where: str) -> str:
     if not isinstance(value, str):
         raise ConfigError(f"{where} must be a string, got {type(value).__name__}.")
     return value
+
+
+def _as_path(value: Any, where: str) -> str | Path:
+    if not isinstance(value, (str, os.PathLike)):
+        raise ConfigError(f"{where} must be a path string, got {type(value).__name__}.")
+    return value
+
+
+def _resolve_setting(mapping: dict[str, Any], key: str, default: Path, where: str, base_dir: Path) -> Path:
+    """Resolve a path setting, falling back to ``default`` when absent or empty.
+
+    The default is a :class:`~pathlib.Path`, so it is passed to ``_resolve``
+    directly instead of through the string validator.
+    """
+    raw = mapping.get(key)
+    if raw is None or raw == "":
+        raw = default
+    return _resolve(_as_path(raw, where), base_dir)
 
 
 def _as_int(value: Any, where: str, minimum: int | None = None) -> int:
@@ -231,13 +253,13 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
     defaults = Config()
 
     storage = _section(raw, "storage", {"db_path"})
-    db_path = _resolve(
-        _as_str(storage.get("db_path") or defaults.storage.db_path, "storage.db_path"), base_dir
+    db_path = _resolve_setting(
+        storage, "db_path", defaults.storage.db_path, "storage.db_path", base_dir
     )
 
     quarantine = _section(raw, "quarantine", {"path"})
-    quarantine_path = _resolve(
-        _as_str(quarantine.get("path") or defaults.quarantine.path, "quarantine.path"), base_dir
+    quarantine_path = _resolve_setting(
+        quarantine, "path", defaults.quarantine.path, "quarantine.path", base_dir
     )
 
     logging_cfg = _section(raw, "logging", {"level", "file"})
@@ -315,8 +337,8 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
     tools = _section(raw, "tools", {"lockfile", "powershell", "inspect_timeout_seconds"})
     tools_defaults = defaults.tools
     tools_cfg = ToolsConfig(
-        lockfile=_resolve(
-            _as_str(tools.get("lockfile") or tools_defaults.lockfile, "tools.lockfile"), base_dir
+        lockfile=_resolve_setting(
+            tools, "lockfile", tools_defaults.lockfile, "tools.lockfile", base_dir
         ),
         powershell=_as_str(tools.get("powershell", tools_defaults.powershell), "tools.powershell"),
         inspect_timeout_seconds=_as_float(
@@ -353,13 +375,21 @@ def _apply_env(cfg: Config, cwd: Path) -> Config:
     env = os.environ
 
     if env.get(_ENV_DB_PATH, "").strip():
-        cfg = replace(cfg, storage=replace(cfg.storage, db_path=_env_path(cwd, env[_ENV_DB_PATH])))
+        cfg = replace(
+            cfg, storage=replace(cfg.storage, db_path=_env_path(cwd, env[_ENV_DB_PATH].strip()))
+        )
     if env.get(_ENV_QUARANTINE, "").strip():
         cfg = replace(
-            cfg, quarantine=replace(cfg.quarantine, path=_env_path(cwd, env[_ENV_QUARANTINE]))
+            cfg,
+            quarantine=replace(
+                cfg.quarantine, path=_env_path(cwd, env[_ENV_QUARANTINE].strip())
+            ),
         )
     if env.get(_ENV_LOCKFILE, "").strip():
-        cfg = replace(cfg, tools=replace(cfg.tools, lockfile=_env_path(cwd, env[_ENV_LOCKFILE])))
+        cfg = replace(
+            cfg,
+            tools=replace(cfg.tools, lockfile=_env_path(cwd, env[_ENV_LOCKFILE].strip())),
+        )
     if env.get(_ENV_LOG_LEVEL, "").strip():
         level = env[_ENV_LOG_LEVEL].strip().upper()
         if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:

@@ -6,6 +6,7 @@ from pathlib import Path
 from helpers import write_config
 from vet.cli.main import app
 from vet.core.config import load_config
+from vet.core.errors import StorageError
 from vet.intake.hashing import hash_file
 from vet.storage.db import Database
 from vet.trust.authenticode import FileSignatureInfo
@@ -318,3 +319,17 @@ def test_tools_invalid_lockfile_is_an_operational_error(runner, tmp_path):
     result = invoke(runner, config, "tools", "verify")
     assert result.exit_code == 3, result.output
     assert "Invalid TOML" in result.output
+
+
+def test_tools_verify_storage_failure_is_an_operational_error(runner, tmp_path, monkeypatch):
+    _, _, config = setup_tool(tmp_path, monkeypatch)
+
+    class BrokenDatabase:
+        def __init__(self, path):
+            raise StorageError("database is locked")
+
+    monkeypatch.setattr("vet.cli.context.Database", BrokenDatabase)
+    result = invoke(runner, config, "tools", "verify", "acme-scanner")
+    assert result.exit_code == 3, result.output
+    assert result.stdout == ""
+    assert "database is locked" in result.stderr

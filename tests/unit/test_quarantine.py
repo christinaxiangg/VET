@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from vet.core.errors import QuarantineError
 from vet.core.models import SourceInfo
 from vet.intake.hashing import hash_bytes
 from vet.intake.quarantine import Quarantine, harden_directory
@@ -157,4 +158,79 @@ def test_windows_acl_failure_raises(tmp_path, monkeypatch):
     from vet.core.errors import QuarantineError
 
     with pytest.raises(QuarantineError):
+        harden_directory(directory)
+
+
+def test_duplicate_commit_repairs_missing_sidecar(tmp_path):
+    quarantine = Quarantine(tmp_path / "q")
+    payload = b"orphaned artifact"
+    hashes = hash_bytes(payload)
+    incoming = quarantine.new_incoming_path()
+    incoming.write_bytes(payload)
+    destination, already = quarantine.commit(
+        incoming,
+        hashes=hashes,
+        size_bytes=len(payload),
+        name="first.bin",
+        source=SourceInfo(original_url="https://first.example/tool.bin"),
+    )
+    assert already is False
+    (quarantine.meta_dir / f"{hashes.sha256}.json").unlink()
+    assert quarantine.read_entry(hashes.sha256) is None
+
+    duplicate = quarantine.new_incoming_path()
+    duplicate.write_bytes(payload)
+    repaired_destination, already = quarantine.commit(
+        duplicate,
+        hashes=hashes,
+        size_bytes=len(payload),
+        name="second.bin",
+        source=SourceInfo(original_url="https://second.example/tool.bin"),
+    )
+    assert already is True
+    assert repaired_destination == destination
+    assert not duplicate.exists()
+    entry = quarantine.read_entry(hashes.sha256)
+    assert entry is not None
+    assert entry.name == "second.bin"
+    assert entry.source.original_url == "https://second.example/tool.bin"
+    assert destination.read_bytes() == payload
+
+
+def test_commit_rolls_back_file_when_metadata_write_fails(tmp_path, monkeypatch):
+    quarantine = Quarantine(tmp_path / "q")
+    payload = b"rollback me"
+    hashes = hash_bytes(payload)
+    incoming = quarantine.new_incoming_path()
+    incoming.write_bytes(payload)
+
+    def fail_metadata(entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(quarantine, "_write_metadata", fail_metadata)
+    with pytest.raises(QuarantineError, match="Failed to store"):
+        quarantine.commit(
+            incoming,
+            hashes=hashes,
+            size_bytes=len(payload),
+            name="tool.bin",
+            source=SourceInfo(original_url="https://example.test/tool.bin"),
+        )
+    assert not (quarantine.files_dir / hashes.sha256).exists()
+    assert quarantine.read_entry(hashes.sha256) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="icacls is Windows-only")
+def test_acl_verification_listing_failure_raises(tmp_path, monkeypatch):
+    import vet.intake.quarantine as quarantine_module
+
+    def fake_run(args, **kwargs):
+        if len(args) <= 2:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="access denied")
+        return subprocess.CompletedProcess(args, 0, stdout="Successfully processed", stderr="")
+
+    monkeypatch.setattr(quarantine_module.subprocess, "run", fake_run)
+    directory = tmp_path / "hardened"
+    directory.mkdir()
+    with pytest.raises(QuarantineError, match="Failed to verify permissions"):
         harden_directory(directory)

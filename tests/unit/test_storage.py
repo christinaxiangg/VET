@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from helpers import make_artifact, make_finding, make_report
+from vet.core.errors import StorageError
 from vet.core.models import CheckStatus, PluginRun, Severity, Verdict
 from vet.storage.db import Database, SqlitePluginCache
 from vet.trust.models import CheckResult, ToolVerification
@@ -149,6 +153,39 @@ def test_plugin_cache_cannot_see_other_providers(tmp_path):
     cache.set("k", {"x": 1}, 60)
     assert cache.get("k") == {"x": 1}
     assert SqlitePluginCache(db, "other").get("k") is None
+
+
+def test_corrupt_stored_report_is_translated_to_storage_error(tmp_path):
+    db = make_db(tmp_path)
+    report = make_report([make_finding()])
+    db.save_report(report)
+    with sqlite3.connect(db.path) as connection:
+        connection.execute(
+            "UPDATE scans SET artifact_json = ? WHERE id = ?",
+            ("not valid json", report.scan_id),
+        )
+    with pytest.raises(StorageError):
+        db.get_report(report.scan_id)
+    with pytest.raises(StorageError):
+        db.list_scans()
+
+
+def test_corrupt_cache_payload_is_translated_to_storage_error(tmp_path):
+    db = make_db(tmp_path)
+    db.cache_set("virustotal", "k", {"found": True}, 60)
+    with sqlite3.connect(db.path) as connection:
+        connection.execute(
+            "UPDATE reputation_cache SET payload_json = ? WHERE provider = ? AND cache_key = ?",
+            ("not valid json", "virustotal", "k"),
+        )
+    with pytest.raises(StorageError):
+        db.cache_get("virustotal", "k")
+
+
+def test_connections_set_busy_timeout(tmp_path):
+    db = make_db(tmp_path)
+    with db._connect() as connection:
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def test_tool_verification_audit_trail(tmp_path):

@@ -227,6 +227,16 @@ class Finding:
     evidence: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Coerce string values to the enums at the boundary. Plugins are free to
+        # build findings from JSON or literal strings; an unrecognized value must
+        # fail loudly instead of silently bypassing the verdict rules.
+        object.__setattr__(self, "severity", Severity(self.severity))
+        object.__setattr__(self, "status", CheckStatus(self.status))
+        # Keep a private copy so a plugin that retains its Finding cannot mutate
+        # the details after evaluation but before the report is persisted.
+        object.__setattr__(self, "details", copy.deepcopy(self.details))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "check": self.check,

@@ -235,6 +235,29 @@ def test_missing_lockfile_blocks_tool_plugin(tmp_path, sample_file, monkeypatch)
     assert "Trust store unavailable" in report.findings[0].evidence
 
 
+def test_plugin_cannot_mutate_findings_after_return(tmp_path, sample_file, monkeypatch):
+    retained = Finding(
+        check="mut",
+        severity=Severity.INFO,
+        status=CheckStatus.COMPLETE,
+        title="clean",
+        details={"nested": {"value": 1}},
+    )
+    plugin = FakePlugin(
+        PluginMetadata(name="mut", version="1.0", description="retains its finding"),
+        findings=[retained],
+    )
+    use_plugins(monkeypatch, plugin)
+    engine = make_engine(tmp_path)
+    report = engine.scan_path(sample_file)
+
+    retained.details["nested"]["value"] = 2
+    assert report.findings[0].details == {"nested": {"value": 1}}
+    stored = engine.db.get_report(report.scan_id)
+    assert stored is not None
+    assert stored.findings[0].details == {"nested": {"value": 1}}
+
+
 def test_untrusted_tool_cannot_hide_behind_other_clean_findings(tmp_path, sample_file, monkeypatch):
     trusted_info = FakePlugin(
         PluginMetadata(name="clean-check", version="1.0", description="info only"),

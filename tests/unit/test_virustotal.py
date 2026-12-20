@@ -4,13 +4,14 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 
 from helpers import make_artifact
 from vet.core.config import VirusTotalConfig
 from vet.core.models import CheckStatus, Severity
 from vet.scanners.virustotal import VirusTotalPlugin
 
-SHA_A = make_artifact(b"artifact-a").sha256
+DEFAULT_SHA = make_artifact().sha256
 
 
 class FakeCache:
@@ -42,11 +43,12 @@ def vt_json(
     harmless: int = 60,
     undetected: int = 10,
     results: dict | None = None,
+    sha256: str = DEFAULT_SHA,
 ) -> dict:
     return {
         "data": {
             "type": "file",
-            "id": SHA_A,
+            "id": sha256,
             "attributes": {
                 "last_analysis_stats": {
                     "malicious": malicious,
@@ -292,7 +294,8 @@ def test_local_throttle_blocks_second_lookup_until_interval_passes():
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        return httpx.Response(200, json=vt_json())
+        requested_sha = str(request.url).rsplit("/", 1)[-1]
+        return httpx.Response(200, json=vt_json(sha256=requested_sha))
 
     config = VirusTotalConfig(api_key="test-key", min_interval_seconds=15, timeout_seconds=5)
     first, _ = run_plugin(
@@ -334,3 +337,134 @@ def test_cache_payload_does_not_contain_api_key():
     cache = FakeCache()
     run_plugin(handler, cache=cache)
     assert "test-key" not in json.dumps(cache.data)
+
+
+def test_malformed_200_reports_are_incomplete_and_not_cached():
+    good_stats = {
+        "malicious": 0,
+        "suspicious": 0,
+        "undetected": 10,
+        "harmless": 60,
+        "timeout": 0,
+        "confirmed-timeout": 0,
+        "failure": 0,
+        "type-unsupported": 2,
+    }
+    malformed = [
+        {"data": {"id": DEFAULT_SHA, "type": "file", "attributes": {}}},
+        {
+            "data": {
+                "id": DEFAULT_SHA,
+                "type": "file",
+                "attributes": {"last_analysis_stats": {"malicious": 0}},
+            }
+        },
+        {
+            "data": {
+                "id": DEFAULT_SHA,
+                "type": "file",
+                "attributes": {
+                    "last_analysis_stats": {**good_stats, "malicious": "zero"}
+                },
+            }
+        },
+        {
+            "data": {
+                "id": "not-the-requested-hash",
+                "type": "file",
+                "attributes": {"last_analysis_stats": good_stats},
+            }
+        },
+        {
+            "data": {
+                "id": DEFAULT_SHA,
+                "type": "folder",
+                "attributes": {"last_analysis_stats": good_stats},
+            }
+        },
+        {"data": {"id": DEFAULT_SHA, "type": "file"}},
+        {"data": []},
+        {"unexpected": True},
+    ]
+    for payload in malformed:
+        cache = FakeCache()
+        findings, _ = run_plugin(
+            lambda request, body=payload: httpx.Response(200, json=body), cache=cache
+        )
+        assert findings[0].status is CheckStatus.INCOMPLETE, payload
+        assert findings[0].severity is Severity.LOW, payload
+        assert DEFAULT_SHA not in cache.data, payload
+
+
+@pytest.mark.parametrize("retry_after", ["nan", "inf", "-5", "1e300"])
+def test_non_finite_or_negative_retry_after_is_reported_not_crashing(retry_after):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"retry-after": retry_after})
+
+    cache = FakeCache()
+    findings, _ = run_plugin(handler, cache=cache)
+    assert findings[0].status is CheckStatus.INCOMPLETE
+    assert findings[0].severity is Severity.LOW
+    assert "429" in findings[0].title
+    assert "not_before" not in " ".join(cache.data)
+
+
+def test_retry_after_is_enforced_on_next_request():
+    clock = FakeClock()
+    cache = FakeCache()
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"retry-after": "60"})
+        requested_sha = str(request.url).rsplit("/", 1)[-1]
+        return httpx.Response(200, json=vt_json(sha256=requested_sha))
+
+    config = VirusTotalConfig(api_key="test-key", min_interval_seconds=0, timeout_seconds=5)
+    first, _ = run_plugin(
+        handler, artifact=make_artifact(b"one"), config=config, cache=cache, clock=clock
+    )
+    assert first[0].status is CheckStatus.INCOMPLETE
+    assert "60" in first[0].evidence
+
+    clock.advance(30)
+    second, requests = run_plugin(
+        handler, artifact=make_artifact(b"two"), config=config, cache=cache, clock=clock
+    )
+    assert len(calls) == 1
+    assert requests == []
+    assert "rate limit" in second[0].title.lower()
+
+    clock.advance(31)
+    third, _ = run_plugin(
+        handler, artifact=make_artifact(b"three"), config=config, cache=cache, clock=clock
+    )
+    assert len(calls) == 2
+    assert third[0].status is CheckStatus.COMPLETE
+
+
+def test_backwards_clock_does_not_bypass_local_throttle():
+    clock = FakeClock()
+    cache = FakeCache()
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        requested_sha = str(request.url).rsplit("/", 1)[-1]
+        return httpx.Response(200, json=vt_json(sha256=requested_sha))
+
+    config = VirusTotalConfig(api_key="test-key", min_interval_seconds=15, timeout_seconds=5)
+    first, _ = run_plugin(
+        handler, artifact=make_artifact(b"one"), config=config, cache=cache, clock=clock
+    )
+    assert first[0].status is CheckStatus.COMPLETE
+
+    clock.advance(-5)
+    second, requests = run_plugin(
+        handler, artifact=make_artifact(b"two"), config=config, cache=cache, clock=clock
+    )
+    assert len(calls) == 1
+    assert requests == []
+    assert second[0].status is CheckStatus.INCOMPLETE
+    assert "local rate limit" in second[0].title.lower()

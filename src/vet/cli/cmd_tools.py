@@ -92,10 +92,13 @@ def tools_verify(
         return
 
     results = []
-    for tool_name in names:
-        result = manager.verify(tool_name)
-        state.db.record_tool_verification(result)
-        results.append(result)
+    try:
+        for tool_name in names:
+            result = manager.verify(tool_name)
+            state.db.record_tool_verification(result)
+            results.append(result)
+    except VetError as exc:
+        fail(str(exc))
 
     if as_json:
         print_json([result.to_dict() for result in results])

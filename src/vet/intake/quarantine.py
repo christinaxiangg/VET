@@ -16,6 +16,7 @@ Nothing in quarantine is ever executed by vet.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -69,7 +70,13 @@ def harden_directory(path: Path) -> None:
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise QuarantineError(f"Failed to restrict permissions on {path}: {exc}") from exc
-        if listing.returncode == 0 and "(I)" in listing.stdout:
+        if listing.returncode != 0:
+            detail = (listing.stderr or listing.stdout or "").strip()
+            raise QuarantineError(
+                f"Failed to verify permissions on {path} (icacls exit "
+                f"{listing.returncode}): {detail}"
+            )
+        if "(I)" in listing.stdout:
             raise QuarantineError(
                 f"Permissions on {path} still contain inherited entries after hardening."
             )
@@ -161,8 +168,30 @@ class Quarantine:
         """
         self.ensure()
         destination = self.files_dir / hashes.sha256
+        meta_path = self.meta_dir / f"{hashes.sha256}.json"
         already_present = destination.exists()
         if already_present:
+            if not meta_path.is_file():
+                # A previous commit moved the file into place but failed before
+                # writing its sidecar. Repair the orphan so provenance exists.
+                try:
+                    os.chmod(destination, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+                    self._write_metadata(
+                        QuarantineEntry(
+                            sha256=hashes.sha256,
+                            sha1=hashes.sha1,
+                            md5=hashes.md5,
+                            size_bytes=size_bytes,
+                            name=name,
+                            source=source,
+                            quarantined_at=now or utc_now(),
+                            file_path=destination,
+                        )
+                    )
+                except OSError as exc:
+                    raise QuarantineError(
+                        f"Failed to repair quarantine metadata for {hashes.sha256}: {exc}"
+                    ) from exc
             incoming.unlink(missing_ok=True)
             return destination, True
 
@@ -182,6 +211,14 @@ class Quarantine:
             )
             self._write_metadata(entry)
         except OSError as exc:
+            # Roll the file back so we never leave an artifact without a sidecar.
+            # Clear the read-only bit first: Windows refuses to unlink it otherwise.
+            with contextlib.suppress(OSError):
+                os.chmod(destination, stat.S_IWRITE | stat.S_IREAD)
+            with contextlib.suppress(OSError):
+                destination.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                (self.meta_dir / f"{hashes.sha256}.json.tmp").unlink(missing_ok=True)
             raise QuarantineError(f"Failed to store artifact in quarantine: {exc}") from exc
         return destination, False
 

@@ -15,6 +15,9 @@ from vet.core.models import Approval, Report, Verdict
 from vet.reporting import render_html, render_terminal, report_to_json
 
 console = Console(highlight=False)
+error_console = Console(highlight=False, stderr=True)
+
+_VALID_FORMATS = ("terminal", "json", "html")
 
 # Process exit codes for scan-like commands (scan, download with scan).
 EXIT_PASS = 0
@@ -33,9 +36,23 @@ def verdict_exit_code(verdict: Verdict) -> int:
 
 
 def fail(message: str, code: int = EXIT_ERROR) -> NoReturn:
-    """Print a clean error message and exit with the error code."""
-    console.print(Text.assemble(("Error: ", "bold red"), (str(message), "")))
+    """Print a clean error message to stderr and exit with the error code.
+
+    Keeping errors off stdout means ``--format json/html`` output redirected to
+    a file stays valid even when the command fails.
+    """
+    error_console.print(Text.assemble(("Error: ", "bold red"), (str(message), "")))
     raise typer.Exit(code)
+
+
+def validate_report_options(output_format: str, output: Path | None = None) -> str:
+    """Validate --format/--output before doing any work, returning the format."""
+    fmt = output_format.strip().lower()
+    if fmt not in _VALID_FORMATS:
+        fail(f"Unsupported report format '{output_format}'. Choose terminal, json or html.")
+    if fmt == "terminal" and output is not None:
+        fail("--output is only supported with --format json or --format html.")
+    return fmt
 
 
 def present_report(
@@ -45,19 +62,15 @@ def present_report(
     output: Path | None = None,
 ) -> None:
     """Render a report as terminal text, JSON or HTML (stdout or a file)."""
-    fmt = output_format.strip().lower()
+    fmt = validate_report_options(output_format, output)
     if fmt == "terminal":
-        if output is not None:
-            fail("--output is only supported with --format json or --format html.")
         render_terminal(report, approval, console)
         return
-    if fmt == "json":
-        rendered = report_to_json(report, approval)
-    elif fmt == "html":
-        rendered = render_html(report, approval)
-    else:
-        fail(f"Unsupported report format '{output_format}'. Choose terminal, json or html.")
+    rendered = (
+        report_to_json(report, approval) if fmt == "json" else render_html(report, approval)
+    )
     if output is not None:
+        output = output.expanduser()
         try:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(rendered, encoding="utf-8")
@@ -86,5 +99,6 @@ __all__ = [
     "fail",
     "present_report",
     "print_json",
+    "validate_report_options",
     "verdict_exit_code",
 ]

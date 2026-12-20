@@ -43,12 +43,12 @@ def evaluate(findings: Sequence[Finding]) -> VerdictDecision:
             reasons=("No checks produced a result; the scan is incomplete.",),
         )
 
-    incomplete = [f for f in items if f.status is CheckStatus.INCOMPLETE]
+    incomplete = [f for f in items if f.status == CheckStatus.INCOMPLETE]
     rejecting = [f for f in items if f.severity in _REJECTING]
     review_worthy = [
         f
         for f in items
-        if f.severity in _REVIEW_WORTHY and f.status is CheckStatus.COMPLETE
+        if f.severity in _REVIEW_WORTHY and f.status == CheckStatus.COMPLETE
     ]
     complete = not incomplete
 

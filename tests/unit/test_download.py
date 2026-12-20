@@ -211,3 +211,60 @@ def test_second_download_of_same_bytes_reuses_quarantine(tmp_path):
     entry = quarantine.read_entry(artifact_one.sha256)
     assert entry is not None
     assert entry.source.original_url == "https://downloads.example.test/tool.txt"
+    assert artifact_two.name == artifact_one.name == "tool.txt"
+    assert artifact_two.source.original_url == entry.source.original_url
+    assert artifact_two.source.original_url == "https://downloads.example.test/tool.txt"
+
+
+def test_logs_do_not_include_url_query_secrets(tmp_path, caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"data")
+
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="vet.intake.download"):
+        download(
+            tmp_path,
+            handler,
+            url="https://downloads.example.test/tool.txt?token=supersecret#fragment-secret",
+        )
+    assert "supersecret" not in caplog.text
+    assert "fragment-secret" not in caplog.text
+    assert "https://downloads.example.test/tool.txt" in caplog.text
+
+
+def test_error_messages_and_logs_redact_url_secrets(tmp_path, caplog):
+    import logging
+
+    from vet.core.errors import DownloadError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(
+                302, headers={"location": "https://cdn.example.test/next?token=redirectsecret"}
+            )
+        return httpx.Response(404, content=b"not found")
+
+    with caplog.at_level(logging.INFO, logger="vet.intake.download"):
+        with pytest.raises(DownloadError) as excinfo:
+            download(
+                tmp_path,
+                handler,
+                url="https://downloads.example.test/start?token=supersecret#fragment-secret",
+            )
+    assert "supersecret" not in str(excinfo.value)
+    assert "redirectsecret" not in str(excinfo.value)
+    assert "fragment-secret" not in str(excinfo.value)
+    assert "https://cdn.example.test/next" in str(excinfo.value)
+    assert "supersecret" not in caplog.text
+    assert "redirectsecret" not in caplog.text
+    assert "fragment-secret" not in caplog.text
+
+
+def test_sanitize_text_redacts_urls_inside_exception_messages():
+    from vet.intake.download import _sanitize_text
+
+    cleaned = _sanitize_text(
+        "failed for https://user:pass@host.test/a?token=secret#frag (retry)."
+    )
+    assert cleaned == "failed for https://host.test/a (retry)."

@@ -10,7 +10,7 @@ from helpers import write_config
 from vet.cli.main import app
 from vet.core.config import load_config
 from vet.core.models import CheckStatus, Verdict
-from vet.intake.hashing import hash_file
+from vet.intake.hashing import hash_bytes, hash_file
 from vet.storage.db import Database
 
 
@@ -174,6 +174,73 @@ def test_scan_missing_config_file_is_an_operational_error(runner, tmp_path, samp
     assert "Config file not found" in result.output
 
 
+def test_operational_errors_go_to_stderr_not_stdout(runner, app_config, tmp_path):
+    result = invoke(runner, app_config, "scan", str(tmp_path / "missing.bin"), "--format", "json")
+    assert result.exit_code == 3
+    assert result.stdout == ""
+    assert "Error: File not found" in result.stderr
+
+
+def test_scan_validates_report_options_before_scanning(runner, app_config, sample_file, tmp_path):
+    bad_output = invoke(
+        runner,
+        app_config,
+        "scan",
+        str(sample_file),
+        "--plugin",
+        "dummy",
+        "--output",
+        str(tmp_path / "report.json"),
+    )
+    assert bad_output.exit_code == 3
+    assert "--output" in bad_output.output
+
+    bad_format = invoke(
+        runner, app_config, "scan", str(sample_file), "--plugin", "dummy", "--format", "xml"
+    )
+    assert bad_format.exit_code == 3
+    assert "Unsupported report format" in bad_format.output
+    assert db_for(app_config).list_scans() == []
+
+
+def test_output_path_expands_user(runner, app_config, sample_file, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    result = invoke(
+        runner,
+        app_config,
+        "scan",
+        str(sample_file),
+        "--plugin",
+        "dummy",
+        "--format",
+        "json",
+        "--output",
+        "~/reports/report.json",
+    )
+    assert result.exit_code == 0, result.output
+    assert (home / "reports" / "report.json").is_file()
+
+
+def test_late_approval_read_failure_is_an_operational_error(
+    runner, app_config, sample_file, monkeypatch
+):
+    from vet.core.errors import StorageError
+
+    def fail_approval_read(self, sha256):
+        raise StorageError("approval read failed")
+
+    monkeypatch.setattr("vet.storage.db.Database.get_latest_approval", fail_approval_read)
+    result = invoke(
+        runner, app_config, "scan", str(sample_file), "--plugin", "dummy", "--format", "json"
+    )
+    assert result.exit_code == 3
+    assert result.stdout == ""
+    assert "approval read failed" in result.stderr
+
+
 def test_scan_reports_extension_mismatch(runner, app_config, tmp_path):
     disguised = tmp_path / "invoice.pdf"
     disguised.write_text("this is plain text, not a PDF\n", encoding="utf-8")
@@ -216,7 +283,7 @@ def vt_config(tmp_path: Path) -> Path:
     )
 
 
-def vt_response(malicious: int = 0, suspicious: int = 0) -> dict:
+def vt_response(malicious: int = 0, suspicious: int = 0, sha256: str | None = None) -> dict:
     results = {}
     for index in range(malicious):
         name = f"Engine{index}"
@@ -227,7 +294,7 @@ def vt_response(malicious: int = 0, suspicious: int = 0) -> dict:
     return {
         "data": {
             "type": "file",
-            "id": "x",
+            "id": sha256 or hash_bytes(b"hello vet\n").sha256,
             "attributes": {
                 "last_analysis_stats": {
                     "malicious": malicious,
@@ -274,7 +341,7 @@ def test_scan_with_virustotal_clean_is_pass_and_cached(runner, tmp_path, sample_
         assert request.content == b""
         assert str(request.url) == f"https://www.virustotal.com/api/v3/files/{hash_file(sample_file).sha256}"
         assert request.headers["x-apikey"] == "test-key"
-        return httpx.Response(200, json=vt_response())
+        return httpx.Response(200, json=vt_response(sha256=hash_file(sample_file).sha256))
 
     calls = install_vt_transport(monkeypatch, handler)
     first = invoke(runner, config, "scan", str(sample_file), "--format", "json")
@@ -296,7 +363,13 @@ def test_scan_with_virustotal_clean_is_pass_and_cached(runner, tmp_path, sample_
 
 def test_scan_with_virustotal_malicious_is_reject_exit_two(runner, tmp_path, sample_file, monkeypatch):
     config = vt_config(tmp_path)
-    install_vt_transport(monkeypatch, lambda request: httpx.Response(200, json=vt_response(malicious=4)))
+    sample_sha = hash_file(sample_file).sha256
+    install_vt_transport(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200, json=vt_response(malicious=4, sha256=sample_sha)
+        ),
+    )
     result = invoke(runner, config, "scan", str(sample_file), "--format", "json")
     assert result.exit_code == 2, result.output
     data = json.loads(result.stdout)
@@ -311,7 +384,13 @@ def test_scan_with_virustotal_malicious_is_reject_exit_two(runner, tmp_path, sam
 
 def test_scan_with_virustotal_weak_signal_is_review(runner, tmp_path, sample_file, monkeypatch):
     config = vt_config(tmp_path)
-    install_vt_transport(monkeypatch, lambda request: httpx.Response(200, json=vt_response(malicious=1)))
+    sample_sha = hash_file(sample_file).sha256
+    install_vt_transport(
+        monkeypatch,
+        lambda request: httpx.Response(
+            200, json=vt_response(malicious=1, sha256=sample_sha)
+        ),
+    )
     result = invoke(runner, config, "scan", str(sample_file), "--format", "json")
     assert result.exit_code == 1, result.output
     data = json.loads(result.stdout)

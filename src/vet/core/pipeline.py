@@ -8,6 +8,7 @@ Trust Manager verifies that tool against tools.lock.
 
 from __future__ import annotations
 
+import copy
 import logging
 import secrets
 import time
@@ -137,7 +138,9 @@ class ScanEngine:
             ]
         else:
             try:
-                findings = list(plugin.run(artifact))
+                # Deep-copy at the boundary: the pipeline owns the findings it
+                # evaluates and stores, so a plugin cannot mutate them later.
+                findings = [copy.deepcopy(finding) for finding in plugin.run(artifact)]
             except Exception as exc:  # a broken plugin must fail closed, never PASS
                 logger.exception("plugin %s raised an exception", meta.name)
                 findings = [

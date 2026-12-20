@@ -112,13 +112,16 @@ and accepts comma-separated names; `dummy` is the opt-in self-check. Reports
 are always stored in SQLite.
 
 Exit code is the verdict code (0 PASS, 1 REVIEW, 2 REJECT) or 3 on an
-operational error.
+operational error. Operational errors are printed to **stderr** and leave stdout
+empty, so redirected `--format json`/`html` output never contains error text.
+Report options are validated before any scanning starts.
 
 ### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [--format ...] [--output FILE]`
 
 Downloads an HTTPS URL into quarantine, hashing while streaming, then scans the
 quarantined artifact with the same pipeline as `vet scan`. `--no-scan` only
-downloads and prints a provenance summary (exit 0 on success).
+downloads and prints a provenance summary (exit 0 on success); combining it
+with `--format` or `--output` is rejected before any request is made.
 
 Download policy:
 
@@ -132,7 +135,13 @@ Download policy:
 - The final file is stored at `quarantine/files/<sha256>`, made read-only, and
   gets a provenance sidecar at `quarantine/meta/<sha256>.json`. If the same
   bytes are downloaded again, the existing file and first provenance record
-  are kept.
+  are kept, and the returned artifact reports that stored name/provenance. A
+  duplicate commit also repairs a missing sidecar left by an interrupted
+  commit. If publishing the sidecar fails, the committed file is removed so no
+  unprovenanced artifact is left behind; if Windows `icacls` cannot verify the
+  restrictive ACL, quarantine setup fails with an error.
+- Error messages and logs strip query strings, fragments and embedded
+  credentials from URLs, including URLs inside exception text.
 
 ### `vet history [--limit N] [--json]`
 
@@ -188,7 +197,7 @@ terminal report labels it `REVIEW (incomplete)`.
 | `3` | Operational error: bad arguments/options, invalid or missing config, missing file, unknown plugin, network/download failure, unknown/ambiguous report, refused approval, bad lockfile |
 
 Command-line usage errors also exit 3 so they can never be confused with a
-REJECT verdict.
+REJECT verdict. Operational error messages go to stderr; stdout stays clean.
 
 ## How it works
 
@@ -237,6 +246,11 @@ trusted.
   with `virustotal.enabled: false` / `VET_VIRUSTOTAL_ENABLED=false`, or choose
   plugins explicitly (for example `--plugin dummy`) to skip external lookups
   for confidential files.
+- Responses are validated strictly: a 200 must be a `file` report whose `id`
+  matches the requested SHA-256 and whose `last_analysis_stats` counters are
+  all plain integers. Anything else is INCOMPLETE and is never cached. A
+  `Retry-After` header on HTTP 429 is honored for subsequent requests, and a
+  backwards system clock cannot bypass the local minimum interval.
 
 | VirusTotal result | Severity | Status | Effect |
 | --- | --- | --- | --- |
@@ -253,6 +267,9 @@ Every external scanner that may influence a verdict must be pinned in
 [`tools.lock`](tools.lock). A pin records the tool name and kind, pinned
 version, SHA-256, path, publisher, signer subject and thumbprint, signature
 type, approval date/author, the seven-question review checklist and evidence.
+The lockfile reader rejects malformed pins: `approved_at` must be an ISO-8601
+timestamp, `signature_type` must be non-empty, and `evidence` must contain at
+least one non-blank note.
 
 `vet tools verify` checks all of the following on the live file and marks the
 tool trusted only if **every** check passes:
@@ -260,7 +277,8 @@ tool trusted only if **every** check passes:
 1. `file` - pinned path exists
 2. `sha256` - file hash equals the pin (constant-time comparison)
 3. `inspection` - PowerShell could read signature and version metadata
-4. `signature` - Authenticode status `Valid` and expected signature type
+4. `signature` - Authenticode status `Valid` and expected signature type (an
+   empty expected type fails closed)
 5. `version` - version resource equals the pinned version
 6. `signer` - certificate subject and thumbprint equal the pin
 7. `publisher` - version-resource company equals the pin
@@ -401,6 +419,14 @@ quarantine/     default quarantine root (contents gitignored)
   `.vet/vet.db`, `tools.lock` or `.venv`. See
   [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md) for the
   full list of assumptions and gaps.
+- **Downloads do not block private or loopback hosts.** `vet download` accepts
+  any syntactically valid HTTPS URL, including `localhost`, loopback, LAN or
+  cloud-metadata addresses. It performs no server-side request forgery
+  protection because the URL is supplied by the user running the command on
+  their own machine; only point `vet download` at URLs you intend to fetch.
+- **Logs strip URL secrets but not all metadata.** Query strings, fragments and
+  embedded credentials are removed from download log lines, but the URL path
+  and host are still logged (as is the quarantine location).
 
 ### If something slips through
 

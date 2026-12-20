@@ -209,7 +209,7 @@ Two files with identical scan results can have different provenance: an installe
 
 ### Sprint 1 notes (2026-12-20)
 
-- Delivered and verified: 257 pytest tests pass, Ruff is clean, `vet tools verify`
+- Delivered and verified: 294 pytest tests pass, Ruff is clean, `vet tools verify`
   passes 9/9 checks against the installed Defender build, and `vet download`
   records redirect chains into quarantine. See `README.md`,
   `docs/trusted-computing-base.md` and
@@ -240,3 +240,22 @@ Two files with identical scan results can have different provenance: an installe
 - **Phase 5, reports:** `PluginRun.signature_db_version` is carried through
   storage and reports, but no current plugin emits a signature-database
   version yet (that arrives with the Defender plugin).
+- **Post-review hardening:** findings coerce severity/status values and copy
+  details (and the pipeline deep-copies plugin findings) so plugins cannot
+  mutate stored results; VirusTotal 200 responses require a matching file
+  `data.id`, complete integer stats, honor `Retry-After`, and do not cache
+  malformed results; quarantine repairs missing sidecars, rolls back the file
+  if metadata publication fails, and fails if `icacls` verification fails;
+  lockfiles require an ISO-8601 `approved_at`, non-empty `signature_type`,
+  non-blank evidence and fail closed on an empty expected signature type;
+  storage sets `busy_timeout` and translates read/parse failures to
+  `StorageError`; CLI operational errors go to stderr with clean stdout,
+  report options and `--no-scan` conflicts are validated before scanning or
+  downloading, `~` is expanded in `--output`, and late storage/trust errors
+  are reported as operational errors. Download logs and error messages strip
+  URL credentials, query strings and fragments, and duplicate downloads keep
+  the first provenance. Private/loopback download targets are documented as an
+  accepted limitation (no SSRF boundary for a user-supplied URL).
+- **Verification after review fixes:** `pytest -q` (294 passed),
+  `ruff check .` clean, `vet tools verify` trusted 9/9, dummy scan PASS, and
+  operational errors confirmed on stderr with empty stdout.

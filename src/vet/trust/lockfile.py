@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,9 +73,24 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
     approved_at = entry.get("approved_at")
     if approved_at is not None and not isinstance(approved_at, str):
         raise LockfileError(f"tools.lock: tool '{name}' approved_at must be a string.")
+    if isinstance(approved_at, str) and approved_at.strip():
+        try:
+            datetime.fromisoformat(approved_at.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise LockfileError(
+                f"tools.lock: tool '{name}' approved_at must be an ISO-8601 timestamp: "
+                f"{approved_at!r}"
+            ) from exc
     approved_by = entry.get("approved_by")
     if approved_by is not None and not isinstance(approved_by, str):
         raise LockfileError(f"tools.lock: tool '{name}' approved_by must be a string.")
+
+    raw_signature_type = entry.get("signature_type", "Authenticode")
+    if not isinstance(raw_signature_type, str) or not raw_signature_type.strip():
+        raise LockfileError(
+            f"tools.lock: tool '{name}' signature_type must be a non-empty string."
+        )
+    signature_type = raw_signature_type.strip()
 
     raw_checklist = entry.get("checklist", {})
     if not isinstance(raw_checklist, dict):
@@ -92,9 +108,20 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
             raise LockfileError(f"tools.lock: tool '{name}' checklist.{key} must be a string.")
         checklist_values[key] = value.strip()
 
-    raw_evidence = entry.get("evidence", [])
-    if not isinstance(raw_evidence, list) or not all(isinstance(item, str) for item in raw_evidence):
-        raise LockfileError(f"tools.lock: tool '{name}' evidence must be a list of strings.")
+    raw_evidence = entry.get("evidence")
+    if (
+        not isinstance(raw_evidence, list)
+        or not raw_evidence
+        or not all(isinstance(item, str) for item in raw_evidence)
+    ):
+        raise LockfileError(
+            f"tools.lock: tool '{name}' evidence must be a non-empty list of strings."
+        )
+    evidence = tuple(item.strip() for item in raw_evidence if item.strip())
+    if not evidence:
+        raise LockfileError(
+            f"tools.lock: tool '{name}' evidence must contain at least one non-blank note."
+        )
 
     return ToolPin(
         name=name,
@@ -105,11 +132,11 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
         publisher=_require_str(entry, "publisher", index),
         signer_subject=_require_str(entry, "signer_subject", index),
         signer_thumbprint=_require_str(entry, "signer_thumbprint", index).replace(" ", "").upper(),
-        signature_type=str(entry.get("signature_type", "Authenticode")).strip(),
+        signature_type=signature_type,
         approved_at=approved_at.strip() if isinstance(approved_at, str) and approved_at.strip() else None,
         approved_by=approved_by.strip() if isinstance(approved_by, str) and approved_by.strip() else None,
         checklist=ToolChecklist(**checklist_values),
-        evidence=tuple(item.strip() for item in raw_evidence if item.strip()),
+        evidence=evidence,
     )
 
 
@@ -122,6 +149,8 @@ def load_lockfile(path: str | Path) -> Lockfile:
         data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise LockfileError(f"Cannot read {lock_path}: {exc}") from exc
+    except UnicodeError as exc:
+        raise LockfileError(f"Lockfile {lock_path} is not valid UTF-8: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise LockfileError(f"Invalid TOML in {lock_path}: {exc}") from exc
 

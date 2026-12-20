@@ -266,6 +266,33 @@ def test_second_download_of_same_bytes_reuses_quarantine_entry(runner, app_confi
     assert len(list(quarantine_for(app_config).files_dir.iterdir())) == 1
 
 
+def test_download_no_scan_rejects_report_options(runner, app_config, tmp_path, monkeypatch):
+    calls = install_transport(monkeypatch, redirect_handler)
+    bad_format = invoke(runner, app_config, "download", START, "--no-scan", "--format", "json")
+    assert bad_format.exit_code == 3
+    assert "--no-scan" in bad_format.output
+    explicit_terminal = invoke(
+        runner, app_config, "download", START, "--no-scan", "--format", "terminal"
+    )
+    assert explicit_terminal.exit_code == 3
+    assert "--no-scan" in explicit_terminal.output
+    bad_output = invoke(
+        runner,
+        app_config,
+        "download",
+        START,
+        "--no-scan",
+        "--format",
+        "json",
+        "--output",
+        str(tmp_path / "report.json"),
+    )
+    assert bad_output.exit_code == 3
+    assert "--no-scan" in bad_output.output
+    assert calls == []
+    assert not (tmp_path / "report.json").exists()
+
+
 def test_download_usage_errors_exit_with_three(runner, app_config):
     result = invoke(runner, app_config, "download")
     assert result.exit_code == 3, result.output

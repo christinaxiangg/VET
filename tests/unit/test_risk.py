@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from helpers import make_finding
-from vet.core.models import CheckStatus, Severity, Verdict
+from vet.core.models import CheckStatus, Finding, Severity, Verdict
 from vet.core.risk import evaluate
 
 
@@ -107,3 +107,13 @@ def test_same_findings_always_give_same_decision():
         make_finding(check="b", severity=Severity.LOW, title="x"),
     ]
     assert evaluate(findings) == evaluate(list(findings))
+
+
+def test_string_status_incomplete_cannot_contribute_to_pass():
+    finding = Finding(
+        check="scanner", severity="info", status="incomplete", title="tool unavailable"
+    )
+    decision = evaluate([finding])
+    assert decision.verdict is Verdict.REVIEW
+    assert decision.complete is False
+    assert any(reason.startswith("INCOMPLETE: scanner") for reason in decision.reasons)

@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 from datetime import datetime
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -48,6 +49,32 @@ def validate_download_url(url: str) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise UnsafeUrlError("Refusing URL with embedded credentials.")
     return candidate
+
+
+def _sanitize_url(url: str) -> str:
+    """Strip query, fragment and userinfo before a URL reaches the logs."""
+    parsed = urlsplit(url)
+    netloc = parsed.hostname or ""
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+_URL_IN_TEXT = re.compile(r"https?://[^\s'\"<>]+")
+
+
+def _sanitize_text(text: str) -> str:
+    """Redact URL secrets inside free-form error text before logging or raising."""
+    for match in reversed(list(_URL_IN_TEXT.finditer(text))):
+        raw = match.group(0)
+        trimmed = raw.rstrip(").,;:")
+        suffix = raw[len(trimmed) :]
+        try:
+            cleaned = _sanitize_url(trimmed)
+        except ValueError:
+            cleaned = trimmed
+        text = text[: match.start()] + cleaned + suffix + text[match.end() :]
+    return text
 
 
 def _safe_filename(url: str) -> str:
@@ -89,7 +116,7 @@ def download_to_quarantine(
         # enforce HTTPS on every hop.
         http.follow_redirects = False
 
-    logger.info("download start url=%s quarantine=%s", original_url, quarantine.root)
+    logger.info("download start url=%s quarantine=%s", _sanitize_url(original_url), quarantine.root)
     try:
         current_url = original_url
         chain: list[RedirectHop] = []
@@ -103,7 +130,8 @@ def download_to_quarantine(
                         location = response.headers.get("location")
                         if not location:
                             raise DownloadError(
-                                f"HTTP {status_code} redirect from {current_url} has no Location header."
+                                f"HTTP {status_code} redirect from "
+                                f"{_sanitize_url(current_url)} has no Location header."
                             )
                         target = validate_download_url(urljoin(current_url, location))
                         chain.append(
@@ -116,11 +144,12 @@ def download_to_quarantine(
                         next_url = target
                     elif status_code >= 400:
                         raise DownloadError(
-                            f"HTTP {status_code} while downloading {current_url}."
+                            f"HTTP {status_code} while downloading {_sanitize_url(current_url)}."
                         )
                     elif not 200 <= status_code < 300:
                         raise DownloadError(
-                            f"Unexpected HTTP {status_code} while downloading {current_url}."
+                            f"Unexpected HTTP {status_code} while downloading "
+                            f"{_sanitize_url(current_url)}."
                         )
                     else:
                         artifact = _stream_to_quarantine(
@@ -137,8 +166,8 @@ def download_to_quarantine(
                         logger.info(
                             "download complete url=%s final_url=%s final_domain=%s "
                             "sha256=%s size=%d redirects=%d",
-                            original_url,
-                            artifact.source.final_url,
+                            _sanitize_url(original_url),
+                            _sanitize_url(artifact.source.final_url or ""),
                             artifact.source.final_domain,
                             artifact.sha256,
                             artifact.size_bytes,
@@ -146,13 +175,21 @@ def download_to_quarantine(
                         )
                         return artifact
             except httpx.HTTPError as exc:
-                raise DownloadError(f"Request to {current_url} failed: {exc}") from exc
+                raise DownloadError(
+                    f"Request to {_sanitize_url(current_url)} failed: {_sanitize_text(str(exc))}"
+                ) from exc
 
             if next_url is None:  # pragma: no cover - defensive; branches above always return/raise
-                raise DownloadError(f"Download of {current_url} ended without a result.")
+                raise DownloadError(
+                    f"Download of {_sanitize_url(current_url)} ended without a result."
+                )
             current_url = next_url
     except DownloadError as exc:
-        logger.warning("download failed url=%s reason=%s", original_url, exc)
+        logger.warning(
+            "download failed url=%s reason=%s",
+            _sanitize_url(original_url),
+            _sanitize_text(str(exc)),
+        )
         raise
     finally:
         if own_client:
@@ -228,6 +265,13 @@ def _stream_to_quarantine(
 
     if already_present:
         logger.info("artifact already quarantined sha256=%s", hashes.sha256)
+        entry = quarantine.read_entry(hashes.sha256)
+        if entry is not None:
+            # The sidecar records the first provenance for these exact bytes.
+            # Report that rather than the URL of this duplicate download.
+            source = entry.source
+            name = entry.name
+            size = entry.size_bytes
     file_type = detect_file_type(destination, name)
     return Artifact(
         path=str(destination),

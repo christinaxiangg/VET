@@ -8,7 +8,7 @@ from pathlib import Path
 import typer
 
 from vet.cli.context import get_state
-from vet.cli.output import fail, present_report, verdict_exit_code
+from vet.cli.output import fail, present_report, validate_report_options, verdict_exit_code
 from vet.core.errors import VetError
 from vet.core.pipeline import ScanEngine
 from vet.intake.download import download_to_quarantine
@@ -40,6 +40,11 @@ def download(
 ) -> None:
     """Download an HTTPS URL into quarantine, hash it, and scan it."""
     state = get_state(ctx)
+    validate_report_options(output_format, output)
+    source = ctx.get_parameter_source("output_format")
+    format_given = source is not None and source.name != "DEFAULT"
+    if no_scan and (format_given or output is not None):
+        fail("--format and --output cannot be used together with --no-scan.")
     try:
         config = state.config
         download_config = (
@@ -61,8 +66,8 @@ def download(
 
     try:
         report = ScanEngine(config, state.db).scan_artifact(artifact, plugin_names=plugin)
+        approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:
         fail(str(exc))
-    approval = state.db.get_latest_approval(report.artifact.sha256)
     present_report(report, approval, output_format, output)
     raise typer.Exit(verdict_exit_code(report.verdict))

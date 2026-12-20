@@ -93,6 +93,14 @@ def test_unpinned_tool_is_pending_and_cannot_pass(tmp_path):
     assert "not pinned" in result.reasons[0]
 
 
+def test_empty_expected_signature_type_fails_closed(tmp_path):
+    path = scanner_file(tmp_path)
+    pin = make_pin(path, signature_type="")
+    result = manager_for(tmp_path, pin).verify("acme-scanner", now=NOW)
+    assert result.trusted is False
+    assert check_by_name(result, "signature").passed is False
+
+
 def test_hash_mismatch_is_untrusted(tmp_path):
     path = scanner_file(tmp_path)
     pin = make_pin(path)

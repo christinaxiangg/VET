@@ -7,7 +7,7 @@ from pathlib import Path
 import typer
 
 from vet.cli.context import get_state
-from vet.cli.output import fail, present_report, verdict_exit_code
+from vet.cli.output import fail, present_report, validate_report_options, verdict_exit_code
 from vet.core.errors import VetError
 from vet.core.pipeline import ScanEngine
 from vet.intake.local import build_local_artifact
@@ -39,11 +39,12 @@ def scan(
 ) -> None:
     """Scan a local file and store the report. Nothing is executed."""
     state = get_state(ctx)
+    validate_report_options(output_format, output)
     try:
         artifact = build_local_artifact(target)
         report = ScanEngine(state.config, state.db).scan_artifact(artifact, plugin_names=plugin)
+        approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:
         fail(str(exc))
-    approval = state.db.get_latest_approval(report.artifact.sha256)
     present_report(report, approval, output_format, output)
     raise typer.Exit(verdict_exit_code(report.verdict))

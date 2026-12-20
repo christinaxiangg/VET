@@ -7,7 +7,7 @@ from pathlib import Path
 import typer
 
 from vet.cli.context import get_state
-from vet.cli.output import fail, present_report
+from vet.cli.output import fail, present_report, validate_report_options
 from vet.core.errors import VetError
 
 
@@ -23,6 +23,7 @@ def report(
 ) -> None:
     """Show a stored report in the terminal, as JSON or as HTML."""
     state = get_state(ctx)
+    validate_report_options(output_format, output)
     try:
         db = state.db
         stored = db.get_report(scan_id)
