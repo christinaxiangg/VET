@@ -19,3 +19,8 @@ quarantine/*
 
 # Local secrets
 .env
+
+# Local user downloads and ad-hoc report exports
+/Downloads/
+/report.html
+/.report.html
