@@ -60,17 +60,42 @@ for the full roadmap.
 
 ## Install
 
-From the repository root:
+From the repository root, run the setup script once. It finds Python 3.11+,
+creates `.venv` (if needed), installs `vet` in editable mode with the dev tools,
+and runs an offline smoke test:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+```
+
+Options: `-AddToPath` adds `.venv\Scripts` to your user `PATH` for new
+terminals, `-Reinstall` refreshes dependencies, `-Recreate` rebuilds `.venv`
+from scratch, and `-SkipSmokeTest` skips the self-check.
+
+Manual equivalent:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-This installs the `vet` command into `.venv\Scripts\vet.exe`. Add
-`.\.venv\Scripts` to `PATH` or call the executable by path.
+This installs the `vet` launcher into `.venv\Scripts\vet.exe`. Run it in
+whichever way is convenient:
+
+- From the repository root: `.\vet ...` uses the `vet.cmd` launcher and needs
+  no activation or `PATH` change.
+- By full path: `.\.venv\Scripts\vet.exe ...`.
+- With the venv activated: `.\.venv\Scripts\Activate.ps1`, then `vet ...`.
+- Through Python: `.\.venv\Scripts\python.exe -m vet ...`.
+
+If bare `vet` reports "not recognized", `.venv\Scripts` is simply not on your
+`PATH`; use `.\vet`, re-run setup with `-AddToPath`, or call
+`.\.venv\Scripts\vet.exe` directly.
 
 ## Quick start
+
+The examples below assume `vet` resolves on your `PATH`; from the repository
+root you can use `.\vet` instead without changing `PATH`.
 
 ```powershell
 # Self-check that needs no network or API key: PASS, exit code 0
@@ -387,6 +412,7 @@ Layout:
 
 ```text
 src/vet/
+  __main__.py   `python -m vet` entry point
   cli/          Typer app and commands
   core/         models, config, logging, errors, risk engine, scan pipeline
   intake/       hashing, file type, local files, download, quarantine
@@ -394,9 +420,11 @@ src/vet/
   reporting/    terminal, JSON, HTML
   storage/      SQLite repository and plugin cache
   trust/        Authenticode inspection, tools.lock parser, trust verifier
+scripts/setup.ps1  one-command Windows setup (venv, install, optional PATH, smoke test)
+vet.cmd            repo-root launcher for .venv\Scripts\vet.exe
 config/default.yaml
 tools.lock
-docs/           trusted computing base and tool verification records
+docs/           trusted computing base, tool verification records and the Chinese guide
 tests/          unit/, integration/, fixtures/
 quarantine/     default quarantine root (contents gitignored)
 ```

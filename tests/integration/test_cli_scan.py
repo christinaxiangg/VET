@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -31,6 +33,17 @@ def test_version_and_help(runner):
     assert help_result.exit_code == 0
     for command in ("scan", "download", "report", "history", "approve", "tools"):
         assert command in help_result.output
+
+
+def test_python_m_vet_entrypoint():
+    result = subprocess.run(
+        [sys.executable, "-m", "vet", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "vet 0.1.0" in result.stdout
 
 
 def test_dummy_scan_passes_and_is_stored_in_sqlite(runner, app_config, sample_file):
