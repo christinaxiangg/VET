@@ -7,7 +7,15 @@ from pathlib import Path
 import typer
 
 from vet import VET_VERSION
-from vet.cli import cmd_approve, cmd_download, cmd_history, cmd_report, cmd_scan, cmd_tools
+from vet.cli import (
+    cmd_approve,
+    cmd_download,
+    cmd_gui,
+    cmd_history,
+    cmd_report,
+    cmd_scan,
+    cmd_tools,
+)
 from vet.cli.context import CliState
 from vet.cli.output import EXIT_ERROR, console
 
@@ -77,6 +85,7 @@ app.command("download")(cmd_download.download)
 app.command("report")(cmd_report.report)
 app.command("history")(cmd_history.history)
 app.command("approve")(cmd_approve.approve)
+app.command("gui")(cmd_gui.gui)
 app.add_typer(cmd_tools.tools_app, name="tools")
 
 

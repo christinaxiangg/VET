@@ -17,8 +17,11 @@ This repository contains the first sprint and the foundations it needs.
 
 **Working now**
 
-- Typer CLI: `scan`, `download`, `report`, `history`, `approve`,
+- Typer CLI: `scan`, `download`, `report`, `history`, `approve`, `gui`,
   `tools list`, `tools verify`
+- Desktop GUI (Tkinter): drag a downloaded file onto the window (or use
+  Browse) to run the same read-only scan, store the report and show an
+  explained verdict; `vet-gui.cmd` launches it without the command line
 - Immutable data model (`Artifact`, `Finding`, `Report`, ...), SQLite storage
   for scans, findings, approvals, reputation cache, tool verification history
   and key/value state
@@ -42,8 +45,8 @@ This repository contains the first sprint and the foundations it needs.
 - Defender, ClamAV, YARA, MalwareBazaar, OSV and other scanner plugins
 - `vet package` / `vet repo` commands
 - Archive unpacking, artifact Authenticode/checksum/GPG/cosign verification
-- Weighted scoring, hash allowlist/blocklist, downloads-folder monitor,
-  dynamic analysis, GUI
+- Weighted scoring, hash allowlist/blocklist, downloads-folder monitor and
+  dynamic analysis
 - OS-level sandboxing of plugins (the plugin API withholds database access and
   verdict control, but plugins run in-process)
 
@@ -56,48 +59,125 @@ for the full roadmap.
   needs Windows PowerShell and Authenticode, so pinned tools fail closed on
   other platforms
 - Python 3.11 or newer (developed and tested with CPython 3.12.10)
+- For the desktop GUI: Tkinter (Tcl/Tk 8.6; included in the standard
+  python.org Windows installer) and optionally `tkinterdnd2` for native
+  Explorer drag-and-drop. Without `tkinterdnd2` (or if the bundled tkdnd
+  extension cannot load) the window still opens and falls back to click/Browse
 - No administrator rights required
 
 ## Install
 
 From the repository root, run the setup script once. It finds Python 3.11+,
-creates `.venv` (if needed), installs `vet` in editable mode with the dev tools,
-and runs an offline smoke test:
+creates `.venv` (if needed), installs `vet` in editable mode with the dev tools
+and the desktop GUI extra (`.[dev,gui]`), and runs offline self-checks (a dummy
+CLI scan plus a GUI import check):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
+An existing `.venv` that predates the GUI is updated automatically; if the
+desktop GUI cannot be imported, setup prints a warning and the CLI still works.
+
 Options: `-AddToPath` adds `.venv\Scripts` to your user `PATH` for new
-terminals, `-Reinstall` refreshes dependencies, `-Recreate` rebuilds `.venv`
-from scratch, and `-SkipSmokeTest` skips the self-check.
+terminals (so `vet` and `vet-gui` work by name), `-Reinstall` refreshes
+dependencies, `-Recreate` rebuilds `.venv` from scratch, and `-SkipSmokeTest`
+skips the self-check.
 
 Manual equivalent:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,gui]"
 ```
 
-This installs the `vet` launcher into `.venv\Scripts\vet.exe`. Run it in
-whichever way is convenient:
+This installs the `vet` CLI launcher (`.venv\Scripts\vet.exe`) and the desktop
+GUI launcher (`.venv\Scripts\vet-gui.exe`, a `pythonw` GUI-subsystem executable
+that opens no console window). Run them in whichever way is convenient:
 
-- From the repository root: `.\vet ...` uses the `vet.cmd` launcher and needs
-  no activation or `PATH` change.
-- By full path: `.\.venv\Scripts\vet.exe ...`.
-- With the venv activated: `.\.venv\Scripts\Activate.ps1`, then `vet ...`.
-- Through Python: `.\.venv\Scripts\python.exe -m vet ...`.
+- Desktop GUI without the command line: double-click `vet-gui.cmd` in the
+  repository root, then drop a file onto the window. You can also drop a file
+  onto `vet-gui.cmd` itself in Explorer.
+- CLI from the repository root: `.\vet ...` uses the `vet.cmd` launcher and
+  needs no activation or `PATH` change.
+- By full path: `.\.venv\Scripts\vet.exe ...` (CLI) or
+  `.\.venv\Scripts\vet-gui.exe` (GUI).
+- With the venv activated: `.\.venv\Scripts\Activate.ps1`, then `vet ...` or
+  `vet-gui` / `vet gui`.
+- Through Python: `.\.venv\Scripts\python.exe -m vet ...` (CLI) or
+  `.\.venv\Scripts\python.exe -m vet.gui ...` (GUI).
 
 If bare `vet` reports "not recognized", `.venv\Scripts` is simply not on your
 `PATH`; use `.\vet`, re-run setup with `-AddToPath`, or call
-`.\.venv\Scripts\vet.exe` directly.
+`.\.venv\Scripts\vet.exe` directly. The same applies to `vet-gui`.
+
+## Desktop GUI
+
+`vet` includes a Tkinter desktop window for scanning a downloaded file without
+using the command line. The GUI never decides verdicts or writes the database
+itself: the worker calls the same `build_local_artifact` + `ScanEngine` pipeline
+as `vet scan`, so a GUI scan gets the same findings, risk rules and fail-closed
+behaviour. It does not execute files, and VirusTotal lookups (when enabled) send
+only the SHA-256 hash, never the file.
+
+1. Launch it by double-clicking `vet-gui.cmd` in the repository root (or run
+   `.\vet-gui.cmd`). Alternatively run `vet gui`, `vet-gui`, or
+   `python -m vet.gui`; pass a file path to scan it as soon as the window opens.
+2. Drop the downloaded file onto the drop zone, or click the drop zone / the
+   **Browse** button to pick a file. Only local files are accepted; one file is
+   scanned at a time (if several items are dropped, the first existing file is
+   used, otherwise the first item, and a notice reports what was ignored).
+   While a scan is running, new drops and Browse are refused until it finishes.
+3. Read the result. The window shows:
+   - a verdict badge and plain-language summary: `PASS`, `REVIEW`,
+     `REVIEW (incomplete)`, or `REJECT`. An incomplete scan is always labelled
+     **REVIEW (incomplete)** and never PASS;
+   - **Why this verdict** with the risk engine's reasons;
+   - action buttons directly below the reasons: **Open HTML report**, **Copy
+     SHA-256**, **Choose another file…**;
+   - **File details** (name, detected file type and any extension mismatch,
+     size, SHA-256, path, approval summary) and **Checks (N)** with every
+     finding's severity, COMPLETE/INCOMPLETE status and evidence.
+4. **Open HTML report** writes a self-contained report to
+   `<db folder>/reports/<scan_id>.html` (for the repo config:
+   `.vet\reports\<scan_id>.html`) and opens it in the default browser. Reports
+   are stored in SQLite as usual, so `vet history` and `vet report <scan-id>`
+   can show the same scan later.
+
+Notes and limits:
+
+- Without `VET_VIRUSTOTAL_API_KEY` (or `virustotal.api_key`), the default
+  VirusTotal check is INCOMPLETE, so a dropped file normally produces
+  `REVIEW (incomplete)`. That is the intended fail-closed result, not an error;
+  configure a key (and restart the GUI after changing environment variables) to
+  get a complete lookup.
+- The GUI shows the latest approval recorded for the exact SHA-256, but it
+  cannot create or change approvals. Use
+  `vet approve <sha256> --note "..."` on the command line first, then scan
+  again.
+- Configuration is reloaded on every scan, so edits to the config file take
+  effect on the next file dropped. Edits to environment variables are
+  process-wide and need a GUI restart. For a non-default config, run
+  `vet --config PATH gui`, `python -m vet.gui --config PATH`, or
+  `vet-gui.exe --config PATH` (the `.cmd` launcher accepts the same options).
+- If `tkinterdnd2` is missing or its tkdnd library cannot load, the window
+  still opens and says drag-and-drop is unavailable; use the click/Browse
+  fallback. If Tkinter itself is missing, startup fails with a clear message
+  (or a Windows message box when launched with `pythonw` / `vet-gui.exe`).
+- The GUI is a launcher/presenter, not a new verdict path: it never
+  auto-approves, never installs or runs the file, and never uploads file bytes.
 
 ## Quick start
 
 The examples below assume `vet` resolves on your `PATH`; from the repository
-root you can use `.\vet` instead without changing `PATH`.
+root you can use `.\vet` instead without changing `PATH`. For a mouse-only
+workflow, double-click `vet-gui.cmd` and drop a file onto the window.
 
 ```powershell
+# Desktop GUI (or just double-click vet-gui.cmd, then drop a file on it)
+.\vet-gui.cmd
+vet gui .\Downloads\tool-setup.exe
+
 # Self-check that needs no network or API key: PASS, exit code 0
 vet scan .\tests\fixtures\hello.txt --plugin dummy
 
@@ -140,6 +220,17 @@ Exit code is the verdict code (0 PASS, 1 REVIEW, 2 REJECT) or 3 on an
 operational error. Operational errors are printed to **stderr** and leave stdout
 empty, so redirected `--format json`/`html` output never contains error text.
 Report options are validated before any scanning starts.
+
+### `vet gui [TARGET]`
+
+Opens the desktop window described in [Desktop GUI](#desktop-gui). `TARGET` is
+an optional local file to scan immediately on startup; `--config` / `-c` (a
+global option, so place it before `gui`: `vet --config PATH gui`) selects the
+YAML config file. The equivalent direct entry points are `vet-gui`,
+`python -m vet.gui [TARGET] [--config PATH]`, and the repo-root `vet-gui.cmd`
+launcher. The process exits 0 after the window closes normally, regardless of
+the verdict shown in the window; it never executes the scanned file, never
+approves it and never prints a verdict to the console.
 
 ### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [--format ...] [--output FILE]`
 
@@ -216,13 +307,17 @@ terminal report labels it `REVIEW (incomplete)`.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | PASS (or successful non-scan command such as `history`, `report`, `approve`, `download --no-scan`, `tools verify` when trusted) |
+| `0` | PASS (or successful non-scan command such as `history`, `report`, `approve`, `gui`, `download --no-scan`, `tools verify` when trusted; also a GUI window closed normally) |
 | `1` | REVIEW, or `tools verify` found an untrusted/pending tool |
 | `2` | REJECT |
-| `3` | Operational error: bad arguments/options, invalid or missing config, missing file, unknown plugin, network/download failure, unknown/ambiguous report, refused approval, bad lockfile |
+| `3` | Operational error: bad arguments/options, invalid or missing config, missing file, unknown plugin, network/download failure, unknown/ambiguous report, refused approval, bad lockfile, or a GUI that cannot open |
 
 Command-line usage errors also exit 3 so they can never be confused with a
 REJECT verdict. Operational error messages go to stderr; stdout stays clean.
+The GUI does not use process exit codes for verdicts: it displays the verdict
+in the window and exits 0 on normal close; a startup failure exits 3 and, under
+the console-less `vet-gui.exe` / `vet-gui.cmd` launcher, is also shown in a
+Windows message box.
 
 ## How it works
 
@@ -388,7 +483,9 @@ never copies it into quarantine.
 - **JSON** - the complete report plus the latest `approval`, suitable for
   scripting.
 - **HTML** - one self-contained file with inline CSS, no scripts or external
-  resources, every dynamic value HTML-escaped.
+  resources, every dynamic value HTML-escaped. The GUI's **Open HTML report**
+  button writes the same document to `<db folder>/reports/<scan_id>.html` and
+  opens it with the default browser.
 
 Reports include scan ID, timestamps, vet version, plugin versions, tool name
 and verified version where applicable, and the reason for the verdict. The
@@ -402,26 +499,32 @@ database versions (the Defender plugin will populate it).
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The suite covers unit tests (models, risk rules, hashing, file type, config,
-quarantine, download, VirusTotal, storage, lockfile, trust verifier, pipeline,
-reporting) and integration tests (CLI scan/download/report/history/approve/
-tools, mocked VirusTotal transport, Windows Authenticode and live Defender pin
-verification). Windows-only tests are skipped on other platforms.
+The current baseline is **329 passed** (Windows 11, CPython 3.12.10). The suite
+covers unit tests (models, risk rules, hashing, file type, config, quarantine,
+download, VirusTotal, storage, lockfile, trust verifier, pipeline, reporting,
+GUI presentation helpers) and integration tests (CLI scan/download/report/
+history/approve/gui/tools, GUI scan service, hidden-window Tk tests for the
+drop/scan/render/error/action flows, `python -m vet.gui`, mocked VirusTotal
+transport, Windows Authenticode and live Defender pin verification).
+Windows-only tests are skipped on other platforms; the Tk tests use a shared
+hidden root and skip if Tk cannot be created in the environment.
 
 Layout:
 
 ```text
 src/vet/
   __main__.py   `python -m vet` entry point
-  cli/          Typer app and commands
+  cli/          Typer app and commands (including `vet gui`)
   core/         models, config, logging, errors, risk engine, scan pipeline
+  gui/          Tkinter desktop window, scan service and presentation helpers
   intake/       hashing, file type, local files, download, quarantine
   scanners/     plugin interface, registry, dummy check, VirusTotal
   reporting/    terminal, JSON, HTML
   storage/      SQLite repository and plugin cache
   trust/        Authenticode inspection, tools.lock parser, trust verifier
-scripts/setup.ps1  one-command Windows setup (venv, install, optional PATH, smoke test)
+scripts/setup.ps1  one-command Windows setup (venv, .[dev,gui] install, optional PATH, smoke + GUI checks)
 vet.cmd            repo-root launcher for .venv\Scripts\vet.exe
+vet-gui.cmd        repo-root desktop GUI launcher (forwards dropped-file/CLI args)
 config/default.yaml
 tools.lock
 docs/           trusted computing base, tool verification records and the Chinese guide

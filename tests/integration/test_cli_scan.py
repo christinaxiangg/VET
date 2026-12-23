@@ -31,7 +31,7 @@ def test_version_and_help(runner):
 
     help_result = runner.invoke(app, ["--help"])
     assert help_result.exit_code == 0
-    for command in ("scan", "download", "report", "history", "approve", "tools"):
+    for command in ("scan", "download", "report", "history", "approve", "gui", "tools"):
         assert command in help_result.output
 
 

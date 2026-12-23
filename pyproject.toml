@@ -16,6 +16,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Desktop GUI: Tkinter is bundled with normal Windows Python installs; tkinterdnd2
+# adds native drag-and-drop. The base CLI install does not need either extra.
+gui = [
+    "tkinterdnd2>=0.6",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
@@ -23,6 +28,9 @@ dev = [
 
 [project.scripts]
 vet = "vet.cli.main:main"
+
+[project.gui-scripts]
+vet-gui = "vet.gui.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vet"]

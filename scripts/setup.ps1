@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-One-time setup for vet on Windows: create .venv, install vet and smoke-test it.
+One-time setup for vet on Windows: create .venv, install the CLI and desktop GUI,
+and smoke-test the installation.
 
 .DESCRIPTION
 Run from anywhere in the repository:
@@ -8,9 +9,9 @@ Run from anywhere in the repository:
 
 Options:
   -AddToPath      Add .venv\Scripts to your user PATH (new terminals pick it up).
-  -Reinstall      Re-run pip install -e ".[dev]" even if vet is already importable.
+  -Reinstall      Re-run pip install -e ".[dev,gui]" even if vet is already importable.
   -Recreate       Delete and rebuild .venv from scratch.
-  -SkipSmokeTest  Skip the post-install offline self-check.
+  -SkipSmokeTest  Skip the post-install offline self-checks.
 #>
 [CmdletBinding()]
 param(
@@ -26,6 +27,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $VenvDir = Join-Path $RepoRoot ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $VenvVet = Join-Path $VenvDir "Scripts\vet.exe"
+$VenvVetGui = Join-Path $VenvDir "Scripts\vet-gui.exe"
 
 function Write-Step {
     param([string]$Message)
@@ -176,14 +178,21 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
 }
 
 $importCode = Invoke-NativeQuiet -FilePath $VenvPython -Arguments @("-c", "import vet")
-$alreadyInstalled = ($importCode -eq 0) -and (Test-Path -LiteralPath $VenvVet)
+$guiProbeCode = Invoke-NativeQuiet -FilePath $VenvPython -Arguments @("-c", "import tkinterdnd2, vet.gui")
+$alreadyInstalled = ($importCode -eq 0) `
+    -and (Test-Path -LiteralPath $VenvVet) `
+    -and (Test-Path -LiteralPath $VenvVetGui) `
+    -and ($guiProbeCode -eq 0)
 
 if ($Reinstall -or -not $alreadyInstalled) {
-    Write-Step "Installing vet (editable, with dev tools) into .venv"
+    if ($importCode -eq 0 -and -not $Reinstall) {
+        Write-Step "Updating the existing .venv with the desktop GUI extra"
+    }
+    Write-Step "Installing vet (editable, with dev tools and desktop GUI) into .venv"
     $previous = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $VenvPython -m pip install --disable-pip-version-check -e ".[dev]"
+        & $VenvPython -m pip install --disable-pip-version-check -e ".[dev,gui]"
         $installCode = $LASTEXITCODE
     }
     finally {
@@ -197,6 +206,10 @@ else {
     Write-Step "vet is already installed in .venv (use -Reinstall to refresh dependencies)"
 }
 
+if (-not (Test-Path -LiteralPath $VenvVetGui)) {
+    Fail "The desktop launcher .venv\Scripts\vet-gui.exe was not created. Re-run this script with -Reinstall."
+}
+
 if ($AddToPath) {
     $scriptsDir = Join-Path $VenvDir "Scripts"
     try {
@@ -207,7 +220,7 @@ if ($AddToPath) {
     }
     if ($added) {
         Send-EnvironmentChanged
-        Write-Host "    Added $scriptsDir to your user PATH. New terminals can run 'vet' directly."
+        Write-Host "    Added $scriptsDir to your user PATH. New terminals can run 'vet' or 'vet-gui' directly."
     }
     else {
         Write-Host "    $scriptsDir is already in your user PATH."
@@ -248,13 +261,27 @@ if (-not $SkipSmokeTest) {
         Fail "The offline dummy scan failed. Run '$VenvVet scan tests\fixtures\hello.txt --plugin dummy' to see the error."
     }
     Write-Host "    Offline dummy scan passed (PASS)."
+
+    $guiImportCode = Invoke-NativeQuiet -FilePath $VenvPython -Arguments @(
+        "-c",
+        "import tkinter, tkinterdnd2, vet.gui.app"
+    )
+    if ($guiImportCode -ne 0) {
+        Write-Host "    Warning: the desktop GUI could not be imported (Tkinter may be missing from this Python)." -ForegroundColor Yellow
+        Write-Host "    The command-line vet still works. Install Python from python.org (which includes Tcl/Tk) and re-run this script to use vet-gui.cmd."
+    }
+    else {
+        Write-Host "    Desktop GUI import check passed."
+    }
 }
 
 Write-Host ""
 Write-Host "vet is ready." -ForegroundColor Green
+Write-Host "  Desktop GUI:               .\vet-gui.cmd  (double-click it, then drop a file onto the window)"
 Write-Host "  From the repository root:  .\vet --help        (uses the repo-root vet.cmd launcher)"
 Write-Host "  By full path:              $VenvVet --help"
+Write-Host "  Desktop GUI by full path:  $VenvVetGui"
 Write-Host "  With the venv activated:   .\.venv\Scripts\Activate.ps1; vet --help"
 if (-not $AddToPath) {
-    Write-Host "  To use bare 'vet' in new terminals:  .\scripts\setup.ps1 -AddToPath"
+    Write-Host "  To use bare 'vet' / 'vet-gui' in new terminals:  .\scripts\setup.ps1 -AddToPath"
 }
