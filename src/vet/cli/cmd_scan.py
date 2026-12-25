@@ -10,7 +10,17 @@ from vet.cli.context import get_state
 from vet.cli.output import fail, present_report, validate_report_options, verdict_exit_code
 from vet.core.errors import VetError
 from vet.core.pipeline import ScanEngine
-from vet.intake.local import build_local_artifact
+from vet.intake.expectations import build_expectation
+from vet.scanners.registry import resolve_plugin_names
+
+
+def _resolved_plugins(plugin: list[str] | None, scan_archives: bool) -> list[str] | None:
+    if not scan_archives:
+        return plugin
+    names = resolve_plugin_names(plugin)
+    if "archive" not in names:
+        names.append("archive")
+    return names
 
 
 def scan(
@@ -23,9 +33,59 @@ def scan(
         "--plugin",
         "-p",
         help=(
-            "Plugin(s) to run: dummy, virustotal. Repeat the option or separate names "
-            "with commas. Default: all default-enabled plugins."
+            "Plugin(s) to run: virustotal, dummy, artifact, archive. Repeat the option or "
+            "separate names with commas. Default: all default-enabled plugins."
         ),
+    ),
+    expected_sha256: str | None = typer.Option(
+        None,
+        "--expected-sha256",
+        help="Expected SHA-256 hex digest to compare with the artifact (mismatch is REJECT).",
+    ),
+    expected_publisher: str | None = typer.Option(
+        None,
+        "--expected-publisher",
+        help="Expected publisher/company for Authenticode verification.",
+    ),
+    release_page: str | None = typer.Option(
+        None,
+        "--release-page",
+        help="Official release page URL (recorded as evidence, not proof).",
+    ),
+    signature: str | None = typer.Option(
+        None,
+        "--signature",
+        help="Detached signature file for gpg, minisign or cosign verification.",
+    ),
+    signature_type: str | None = typer.Option(
+        None,
+        "--signature-type",
+        help="Signature type: authenticode, gpg, minisign or cosign.",
+    ),
+    signing_identity: str | None = typer.Option(
+        None,
+        "--signing-identity",
+        help="Expected signing identity (fingerprint, public key or certificate identity).",
+    ),
+    signing_issuer: str | None = typer.Option(
+        None,
+        "--signing-issuer",
+        help="Expected OIDC issuer (required for cosign).",
+    ),
+    manifest: Path | None = typer.Option(
+        None,
+        "--manifest",
+        help="YAML manifest with provenance expectations (CLI flags override per field).",
+    ),
+    scan_archives: bool = typer.Option(
+        False,
+        "--scan-archives",
+        help="Safely unpack ZIP/tar archives in quarantine and scan each member.",
+    ),
+    snapshot: bool = typer.Option(
+        False,
+        "--snapshot",
+        help="Copy the file into immutable quarantine storage before scanning.",
     ),
     output_format: str = typer.Option(
         "terminal",
@@ -41,8 +101,23 @@ def scan(
     state = get_state(ctx)
     validate_report_options(output_format, output)
     try:
-        artifact = build_local_artifact(target)
-        report = ScanEngine(state.config, state.db).scan_artifact(artifact, plugin_names=plugin)
+        expectation = build_expectation(
+            expected_sha256=expected_sha256,
+            expected_publisher=expected_publisher,
+            release_page=release_page,
+            signature=signature,
+            signature_type=signature_type,
+            signing_identity=signing_identity,
+            signing_issuer=signing_issuer,
+            manifest=manifest,
+        )
+        selected = _resolved_plugins(plugin, scan_archives)
+        report = ScanEngine(state.config, state.db).scan_path(
+            target,
+            selected,
+            snapshot=snapshot,
+            expectation=expectation,
+        )
         approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:
         fail(str(exc))

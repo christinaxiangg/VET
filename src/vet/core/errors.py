@@ -33,6 +33,10 @@ class QuarantineError(IntakeError):
     """The quarantine could not be created or written safely."""
 
 
+class ExpectationError(VetError):
+    """A provenance expectation manifest or CLI expectation value is invalid."""
+
+
 class PluginError(VetError):
     """Base class for plugin related errors."""
 

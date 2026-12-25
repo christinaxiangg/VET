@@ -33,7 +33,7 @@ from vet.core.models import (
 )
 from vet.trust.models import CheckResult, ToolVerification
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _BUSY_TIMEOUT_MS = 5000
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS scans (
     artifact_sha256 TEXT NOT NULL,
     artifact_json TEXT NOT NULL,
     reasons_json  TEXT NOT NULL,
-    plugins_json  TEXT NOT NULL
+    plugins_json  TEXT NOT NULL,
+    children_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_scans_sha256 ON scans(artifact_sha256);
 CREATE INDEX IF NOT EXISTS idx_scans_created ON scans(created_at);
@@ -130,7 +131,8 @@ CREATE TABLE IF NOT EXISTS tool_verifications (
     path             TEXT,
     checks_json      TEXT NOT NULL,
     reasons_json     TEXT NOT NULL,
-    verified_at      TEXT NOT NULL
+    verified_at      TEXT NOT NULL,
+    verification_method TEXT NOT NULL DEFAULT 'authenticode'
 );
 CREATE INDEX IF NOT EXISTS idx_tool_verifications_tool ON tool_verifications(tool_name);
 
@@ -165,16 +167,55 @@ class Database:
         finally:
             connection.close()
 
+    @staticmethod
+    def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+        # table is always a constant internal name, never user input.
+        return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate(self, connection: sqlite3.Connection) -> None:
+        """Migrate supported schema versions forward idempotently."""
+        row = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone()
+        current = str(row["value"]).strip() if row is not None else None
+        if current is None:
+            connection.execute(
+                "INSERT INTO schema_meta(key, value) VALUES ('version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            current = str(SCHEMA_VERSION)
+        elif current not in {"1", str(SCHEMA_VERSION)}:
+            raise StorageError(
+                f"Unsupported database schema version {current!r} in {self.path} "
+                f"(supported: 1, {SCHEMA_VERSION})."
+            )
+
+        if "children_json" not in self._table_columns(connection, "scans"):
+            connection.execute(
+                "ALTER TABLE scans ADD COLUMN children_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "verification_method" not in self._table_columns(
+            connection, "tool_verifications"
+        ):
+            connection.execute(
+                "ALTER TABLE tool_verifications ADD COLUMN verification_method "
+                "TEXT NOT NULL DEFAULT 'authenticode'"
+            )
+        if current == "1":
+            connection.execute(
+                "UPDATE schema_meta SET value = ? WHERE key = 'version'",
+                (str(SCHEMA_VERSION),),
+            )
+
     @_translate_storage_errors("initialize the database")
     def initialize(self) -> None:
-        """Create the schema if needed and record the schema version."""
+        """Create the schema if needed, migrate older databases and record the version."""
         try:
             with self._connect() as connection:
                 connection.executescript(_SCHEMA)
-                connection.execute(
-                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)",
-                    (str(SCHEMA_VERSION),),
-                )
+                self._migrate(connection)
+        except StorageError:
+            raise
         except sqlite3.Error as exc:
             raise StorageError(f"Cannot initialize database {self.path}: {exc}") from exc
 
@@ -188,8 +229,9 @@ class Database:
                     """
                     INSERT INTO scans (
                         id, created_at, vet_version, verdict, complete, target_name,
-                        artifact_sha256, artifact_json, reasons_json, plugins_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        artifact_sha256, artifact_json, reasons_json, plugins_json,
+                        children_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         report.scan_id,
@@ -202,6 +244,10 @@ class Database:
                         json.dumps(report.artifact.to_dict(), ensure_ascii=False),
                         json.dumps(list(report.reasons), ensure_ascii=False),
                         json.dumps([plugin.to_dict() for plugin in report.plugins], ensure_ascii=False),
+                        json.dumps(
+                            [child.to_dict() for child in report.children],
+                            ensure_ascii=False,
+                        ),
                     ),
                 )
                 connection.executemany(
@@ -242,6 +288,9 @@ class Database:
             for row in finding_rows
         )
         plugins = tuple(PluginRun.from_dict(item) for item in json.loads(scan_row["plugins_json"]))
+        children = tuple(
+            Report.from_dict(item) for item in json.loads(scan_row["children_json"] or "[]")
+        )
         return Report(
             scan_id=scan_row["id"],
             created_at=from_iso(scan_row["created_at"]),
@@ -252,6 +301,7 @@ class Database:
             complete=bool(scan_row["complete"]),
             reasons=tuple(json.loads(scan_row["reasons_json"])),
             plugins=plugins,
+            children=children,
         )
 
     @_translate_storage_errors("load a scan")
@@ -435,8 +485,9 @@ class Database:
                     """
                     INSERT INTO tool_verifications (
                         tool_name, status, trusted, pinned_version, observed_version,
-                        expected_sha256, observed_sha256, path, checks_json, reasons_json, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        expected_sha256, observed_sha256, path, checks_json, reasons_json,
+                        verified_at, verification_method
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         result.tool,
@@ -450,6 +501,7 @@ class Database:
                         json.dumps([check.to_dict() for check in result.checks], ensure_ascii=False),
                         json.dumps(list(result.reasons), ensure_ascii=False),
                         to_iso(result.verified_at),
+                        result.verification_method,
                     ),
                 )
         except sqlite3.Error as exc:
@@ -473,6 +525,7 @@ class Database:
             checks=checks,
             reasons=tuple(json.loads(row["reasons_json"])),
             verified_at=from_iso(row["verified_at"]),
+            verification_method=row["verification_method"],
         )
 
     @_translate_storage_errors("load the latest tool verification")

@@ -29,6 +29,14 @@ download:
   timeout_seconds: 30   # network timeout per request
   user_agent: "vet/0.1.0"
 
+archive:
+  # Safety limits for unpacking archives before scanning (when --scan-archives is used).
+  max_depth: 2              # archive nesting depth expanded (0 = no nested archives)
+  max_entries: 1000
+  max_entry_size_mb: 64
+  max_total_size_mb: 256
+  max_compression_ratio: 100.0
+
 virustotal:
   enabled: true
   # Prefer the VET_VIRUSTOTAL_API_KEY environment variable over storing the key here.

@@ -6,9 +6,10 @@ single file and opened offline. Every dynamic value is HTML-escaped.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from html import escape
 
-from vet.core.models import Approval, Report, to_iso
+from vet.core.models import Approval, Report, SignatureInfo, to_iso
 
 _CSS = """
 :root { color-scheme: light; }
@@ -63,6 +64,32 @@ def _kv_table(rows: list[tuple[str, str]]) -> str:
     return f'<table class="kv">{body}</table>'
 
 
+def _signature_summary(info: SignatureInfo) -> str:
+    parts = [f"{info.method or 'signature'}: {info.status or 'unknown'}"]
+    if info.signer_subject:
+        parts.append(f"signer {info.signer_subject}")
+    if info.signer_thumbprint:
+        parts.append(f"thumbprint {info.signer_thumbprint}")
+    if info.issuer:
+        parts.append(f"issuer {info.issuer}")
+    if info.identity and info.identity != info.signer_subject:
+        parts.append(f"identity {info.identity}")
+    if info.publisher_company:
+        parts.append(f"publisher {info.publisher_company}")
+    parts.append(f"chain trusted: {'yes' if info.chain_trusted else 'no'}")
+    parts.append(f"timestamp: {'yes' if info.timestamp_present else 'no'}")
+    parts.append(f"verified: {'yes' if info.verified else 'no'}")
+    if info.detail:
+        parts.append(info.detail)
+    return " | ".join(parts)
+
+
+def _flatten_children(report: Report, depth: int = 1) -> Iterator[tuple[int, Report]]:
+    for child in report.children:
+        yield depth, child
+        yield from _flatten_children(child, depth + 1)
+
+
 def render_html(report: Report, approval: Approval | None = None) -> str:
     artifact = report.artifact
     source = artifact.source
@@ -101,6 +128,75 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
     )
 
     reasons_html = "".join(f"<li>{_e(reason)}</li>" for reason in report.reasons)
+
+    expectation_html = ""
+    expectation = artifact.expectation
+    if not expectation.is_empty:
+        expectation_rows: list[tuple[str, str]] = []
+        if expectation.expectation_source:
+            expectation_rows.append(("Source", _e(expectation.expectation_source)))
+        if expectation.manifest_source:
+            expectation_rows.append(
+                ("Manifest", f'<span class="mono">{_e(expectation.manifest_source)}</span>')
+            )
+        if expectation.expected_sha256:
+            expectation_rows.append(
+                ("Expected SHA-256", f'<span class="mono">{_e(expectation.expected_sha256)}</span>')
+            )
+        if expectation.expected_publisher:
+            expectation_rows.append(("Expected publisher", _e(expectation.expected_publisher)))
+        if expectation.release_page:
+            expectation_rows.append(
+                (
+                    "Release page",
+                    f'<span class="mono">{_e(expectation.release_page)}</span> '
+                    '<span class="muted">(supplied as evidence only, not proof)</span>',
+                )
+            )
+        if expectation.signature_type:
+            expectation_rows.append(("Signature type", _e(expectation.signature_type)))
+        if expectation.signing_identity:
+            expectation_rows.append(("Signing identity", _e(expectation.signing_identity)))
+        if expectation.signing_issuer:
+            expectation_rows.append(("Signing issuer", _e(expectation.signing_issuer)))
+        if expectation.signature_path:
+            expectation_rows.append(
+                ("Signature file", f'<span class="mono">{_e(expectation.signature_path)}</span>')
+            )
+        expectation_html = (
+            "<section><h2>Supplied expectations (human input, not proof)</h2>"
+            f"{_kv_table(expectation_rows)}</section>"
+        )
+
+    signature_html = ""
+    if artifact.signature is not None:
+        signature_html = (
+            "<section><h2>Signature</h2><p>"
+            f"{_e(_signature_summary(artifact.signature))}</p></section>"
+        )
+
+    children_html = ""
+    flattened_children = list(_flatten_children(report))
+    if flattened_children:
+        child_rows = "".join(
+            "<tr>"
+            f"<td>{depth}</td>"
+            f'<td><span class="badge verdict-{_e(child.verdict.value)}">'
+            f"{_e(child.verdict.value)}</span>"
+            + ("" if child.complete else ' <span class="incomplete">INCOMPLETE</span>')
+            + "</td>"
+            f'<td class="mono">{_e(child.artifact.container_path or child.artifact.name)}</td>'
+            f"<td>{_e(child.artifact.name)}</td>"
+            f'<td class="mono">{_e(child.artifact.sha256[:16])}</td>'
+            f"<td>{len(child.findings)}</td>"
+            "</tr>"
+            for depth, child in flattened_children
+        )
+        children_html = (
+            "<section><h2>Archive members</h2><table><thead><tr><th>Depth</th>"
+            "<th>Verdict</th><th>Member</th><th>Name</th><th>SHA-256</th>"
+            f"<th>Findings</th></tr></thead><tbody>{child_rows}</tbody></table></section>"
+        )
 
     finding_rows = []
     for finding in report.findings:
@@ -145,8 +241,18 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
                 f"{_e(run.tool)} {_e(run.tool_version or 'version unknown')} "
                 + ("(verified)" if run.tool_verified else "(NOT VERIFIED)")
             )
+            if run.signature_db_version:
+                tool_text += f", signature db {_e(run.signature_db_version)}"
         else:
             tool_text = "not required"
+        if run.sandbox_mode:
+            tool_text += f", sandbox {_e(run.sandbox_mode)}"
+        if run.exit_code is not None:
+            tool_text += f", exit {run.exit_code}"
+        if run.worker_version:
+            tool_text += f", worker {_e(run.worker_version)}"
+        if run.timed_out:
+            tool_text += ", TIMED OUT"
         plugin_rows.append(
             "<tr>"
             f"<td>{_e(run.name)}</td><td>{_e(run.version)}</td><td>{_e(run.kind)}</td>"
@@ -192,6 +298,8 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
   <h2>Artifact</h2>
   {_kv_table(artifact_rows)}
 </section>
+{expectation_html}
+{signature_html}
 
 <section>
   <h2>Findings</h2>
@@ -199,6 +307,7 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
 </section>
 {provenance_html}
 {plugins_html}
+{children_html}
 
 <section>
   <h2>Approval</h2>

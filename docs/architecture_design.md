@@ -1,0 +1,1946 @@
+# vet architecture and implementation design
+
+> **Document role.** This is the implementation-side companion to the
+> Chinese user guide and to the requirement plan. It explains how `vet` is
+> put together, how the parts depend on each other, and how each function is
+> implemented at the current baseline.
+>
+> **Baseline.** `vet 0.1.0`, 2026-12-25. Phases 0-2 of the revised plan are
+> implemented; later phases and unbuilt parts of earlier phases are marked
+> **Partial** or **Planned**.
+>
+> **Primary references.** Requirement plan:
+> [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md).
+> Usage guide:
+> [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md).
+> TCB and residual risks:
+> [`docs/trusted-computing-base.md`](trusted-computing-base.md).
+
+## 1. Purpose, scope, and reading guide
+
+### 1.1 Why this document exists
+
+The requirement plan says **what** `vet` must do, which invariants are
+non-negotiable, and in which order the work should land. The Chinese user
+guide explains **how to install, run and interpret** the tool from a user's
+point of view. This document fills the gap between them:
+
+- the system context and trust boundaries;
+- the layered structure and the responsibility of each module;
+- the end-to-end runtime paths behind each command and GUI action;
+- the implementation of the risk engine, plugins, trust manager, worker,
+  archive extractor, storage and reporting layers;
+- the fail-closed failure catalogue and the remaining security risks;
+- a trace from current code to the requirement plan and future phases.
+
+It treats the code and tests as the primary evidence. Where an older
+document or checklist item disagrees with the current code, this document
+records the difference instead of hiding it.
+
+### 1.2 Status vocabulary
+
+| Label | Meaning |
+| --- | --- |
+| **Implemented** | Present in `src/vet`, exercised by tests, and usable through the CLI or GUI. |
+| **Partial** | A working subset exists, but the plan or design calls for more. |
+| **Planned** | Specified in the requirement plan but not built. |
+| **Residual risk** | A knowingly accepted limitation, recorded so it is not mistaken for protection. |
+
+### 1.3 Relationship to the Chinese user guide
+
+The Chinese guide
+[`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)
+is a usage and operations snapshot dated **2026-12-22**, written at the
+**“Sprint 1 + desktop GUI”** baseline. It predates the Phase 1 and Phase 2
+work now in the tree. In particular:
+
+- its §2.3 still lists archive expansion and artifact
+  Authenticode/checksum/detached-signature verification as “尚未实现”;
+- its §3 and §5 module/plugin tables list only `dummy` and `virustotal`, and
+  do not describe the `artifact` and `archive` plugins, the external worker,
+  provenance expectations, TOCTOU re-hashing or recursive archive children;
+- its §6 describes the original Authenticode-only, nine-check tool pin,
+  while the verifier now also supports `sha256-pin`, `gpg`, `minisign` and
+  `cosign` methods on the same `tools.lock` version 1 file;
+- parts of §4, §13 and §14 predate report schema v2 and the Phase 1/2
+  behavior.
+
+The guide's installation, command, exit-code and operational advice remains
+useful. For implementation status, prefer this document, the README, the
+TCB document, the plan, and finally the code/tests. **This document does not
+edit the Chinese guide**; bringing that guide forward is a separate
+documentation task.
+
+### 1.4 The system in one paragraph
+
+A user chooses a local file, a download URL, or a drag-and-drop target in the
+desktop window. **Intake** reads it without executing it and produces an
+immutable `Artifact` (hashes, magic-byte file type, source provenance and any
+human-supplied expectations). The **scan engine** is the single orchestrator:
+it selects plugins, applies integrity checks, auto-enables provenance checks
+when expectations exist, expands archives through a guarded extractor, gates
+any tool-requiring plugin through **`tools.lock` and `TrustManager`**, and
+runs external scanners through a bounded worker subprocess. Plugins return
+only `Finding` objects. The **risk engine** turns the complete and incomplete
+findings into a `PASS`, `REVIEW` or `REJECT` decision plus reasons. The core
+stores an immutable `Report` in SQLite and renders it as terminal, JSON or
+self-contained HTML; the CLI maps the verdict to exit codes 0/1/2 and
+operational errors to 3. Approval is a separate, later human record keyed by
+the exact SHA-256; it never changes the stored verdict.
+
+### 1.5 Reading paths
+
+- **Ten-minute mental model:** §2.1, §2.3, §4.1 and §5.1.
+- **Understanding a real scan:** §3, §5.1-§5.5 and §6.3.
+- **Understanding security and residual risk:** §3.3, §8, §9 and the
+  [TCB document](trusted-computing-base.md).
+- **Adding a check or adapter:** §10, then §12.
+- **Checking plan status or contributing:** §11 and §13.
+
+## 2. Design drivers, invariants, and the verdict model
+
+### 2.1 Layered verification and the meaning of PASS
+
+`vet` is a verification orchestrator, not an antivirus engine. It composes
+evidence layers that answer different questions:
+
+| Layer | Question | Current providers |
+| --- | --- | --- |
+| Provenance | Do the bytes match what the user expected, and who signed them? | `artifact` plugin: supplied SHA-256, Windows Authenticode, detached GPG/minisign/cosign, release-page evidence |
+| Reputation | What do public hash lookups report about this exact SHA-256? | `virustotal` plugin (hash-only GET) |
+| Local scanning | What do detection engines find in the bytes? | **Planned/Partial**: only the `dummy` self-check exists; no Defender, ClamAV or YARA plugin yet |
+| Archival content | What is inside an archive? | `archive` plugin: safe ZIP/tar expansion and recursive child scans |
+| Tool trust | Is the scanner itself trustworthy? | `tools.lock`, `TrustManager`, pinned Defender binary (no Defender plugin yet) |
+| Integrity | Are the bytes the same bytes that were hashed? | Pre/post re-hashing for in-place local scans; immutable quarantine snapshots |
+
+**PASS means “no known problems were found by the checks that ran.”** It
+never means “this software is safe”. The layers are additive evidence, not a
+proof of benign behavior.
+
+### 2.2 Non-negotiable invariants and where they live
+
+| Invariant | How the implementation enforces it | Primary locations | Caveat |
+| --- | --- | --- | --- |
+| **Fail closed** | Plugin exceptions, empty results, untrusted tools, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | Some missing checks are not yet *required*; see the coverage gap in §2.4. |
+| **Never execute, install or upload artifacts** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. VirusTotal is a `GET /files/{sha256}` only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `trust/signatures.py` | External tools when added will inspect files; the worker wraps tools, not artifacts. Detached verifiers are subprocesses that read the artifact as data. |
+| **Core owns the verdict and storage** | Only `ScanEngine` builds `Report` and calls `Database.save_report`; only `evaluate()` decides the verdict. Plugins return `list[Finding]` and at most receive an `Artifact` plus a namespaced `PluginCache`. | `core/pipeline.py`, `core/risk.py`, `storage/db.py`, `scanners/base.py` | Built-in plugins are first-party code and part of the TCB; third-party in-process plugin loading is disabled in code. |
+| **Trust is explicit, never popularity** | Tools are trusted only when every `tools.lock` check passes. Human expectations come from CLI flags or a YAML manifest and are recorded with their source. A release-page URL is evidence only and is never fetched or treated as proof. | `trust/lockfile.py`, `trust/verifier.py`, `intake/expectations.py`, `scanners/artifact.py` | `tools.lock`, config and local state are trusted configuration; a same-user attacker can edit them (see §9). |
+| **Identity is the exact SHA-256** | Artifacts, quarantine files, approval rows, cache keys and tool pins are keyed or compared by SHA-256, using `hmac.compare_digest` for pin/checksum comparisons where applicable. Filenames are display-only. | `intake/hashing.py`, `intake/quarantine.py`, `core/pipeline.py`, `cli/cmd_approve.py`, `trust/verifier.py` | SHA-256 proves byte identity, not safety. |
+| **Least privilege** | Runs as a normal user; quarantine root is ACL-hardened with `icacls` on Windows (inheritance removed, current user only) and `0700` on POSIX; worker gets an allowlisted environment and fresh temporary cwd; no database path or API key enters the worker. | `intake/quarantine.py`, `scanners/worker.py`, `core/config.py` | The worker runs as the same user; process isolation is not an OS sandbox. |
+| **Record evidence** | Findings carry severity, status, title, evidence and structured `details`; `PluginRun` records version/tool/timing; `tool_verifications` records each pin check; downloads keep redirect chain and provenance; reports are versioned. | `core/models.py`, `core/pipeline.py`, `storage/db.py`, `reporting/*` | SQLite and quarantine metadata are not cryptographically tamper-evident. |
+| **Operational errors are distinct from verdicts** | Expected `VetError` failures produce a clean stderr message and exit 3; unexpected exceptions are allowed to surface as bugs. Usage errors are remapped to exit 3 so they cannot be mistaken for `REJECT`. | `core/errors.py`, `cli/output.py`, `cli/main.py` | In scan-like commands, an operational error means no saved report from that run. |
+
+### 2.3 Data types and verdict rules
+
+The data model in `src/vet/core/models.py` uses frozen dataclasses and
+`StrEnum` values:
+
+- `Severity`: `INFO < LOW < MEDIUM < HIGH < CRITICAL`;
+- `CheckStatus`: `COMPLETE` or `INCOMPLETE`;
+- `Verdict`: `PASS`, `REVIEW` or `REJECT`.
+
+`Finding.__post_init__` coerces `severity` and `status` to valid enum values
+(an unknown literal raises rather than silently bypassing the rules) and
+deep-copies `details` so a plugin cannot mutate a finding after returning it.
+The pipeline deep-copies plugin findings again at the boundary.
+
+`evaluate(findings)` in `src/vet/core/risk.py` is deliberately small and
+deterministic:
+
+```python
+if not findings:
+    return REVIEW, complete=False
+
+incomplete = [f for f in findings if f.status == INCOMPLETE]
+rejecting = [f for f in findings if f.severity in {HIGH, CRITICAL}]
+review_worthy = [
+    f for f in findings
+    if f.severity in {LOW, MEDIUM} and f.status == COMPLETE
+]
+complete = not incomplete
+
+if rejecting:
+    verdict = REJECT
+elif review_worthy:
+    verdict = REVIEW
+elif incomplete:
+    verdict = REVIEW
+else:
+    verdict = PASS
+```
+
+The consequences are worth stating explicitly:
+
+- **HIGH/CRITICAL findings reject even when marked INCOMPLETE.** The verdict
+  is `REJECT` and `complete` is `False`.
+- **Only COMPLETE LOW/MEDIUM findings trigger the “review-worthy” branch.**
+  An INCOMPLETE LOW/MEDIUM finding still forces `REVIEW` through the
+  `incomplete` branch and makes `complete=False`.
+- **An empty findings list is REVIEW and incomplete**, never PASS. This is
+  why a plugin must return at least one finding.
+- **PASS requires at least one finding, all findings COMPLETE, and only
+  informational severity.**
+
+Reasons are generated in a fixed order: `REJECT:` for each rejecting
+finding, then `Also noted:` for review-worthy findings when the verdict is
+REJECT; `REVIEW:` for review-worthy findings when there is no reject; and
+`INCOMPLETE:` appended for every incomplete finding. The PASS reason is:
+
+> `No findings above informational severity, and every required check completed.`
+
+| Finding mix | Verdict | `complete` |
+| --- | --- | --- |
+| `INFO COMPLETE` only (for example, a clean VirusTotal result or `dummy`) | PASS | `True` |
+| `LOW/MEDIUM COMPLETE` only | REVIEW | `True` |
+| `LOW/MEDIUM INCOMPLETE` only | REVIEW | `False` |
+| `HIGH/CRITICAL COMPLETE` | REJECT | `True` |
+| `HIGH/CRITICAL INCOMPLETE` | REJECT | `False` |
+| `HIGH/CRITICAL` plus any `INCOMPLETE` | REJECT | `False` |
+| no findings at all | REVIEW | `False` |
+
+### 2.4 Current coverage gap (important)
+
+The requirement plan (§1 and Phase 5) calls for a **required plugin set** and
+a coverage guard: diagnostic subset scans should be `coverage=partial`, capped
+at `REVIEW`, and not approval-eligible. That is **not implemented** in the
+current baseline.
+
+- `Report` has no `coverage`, `policy_version` or `score` field.
+- `ScanEngine` does not compute a required set of plugins.
+- The only `default_enabled=True` plugin is `virustotal`.
+- A clean VirusTotal record is an `INFO COMPLETE` finding and therefore
+  produces `PASS` today. `vet scan file --plugin dummy` also produces `PASS`
+  because the dummy check returns `INFO COMPLETE`.
+
+So the current PASS sentence should be read as **“all checks that ran
+completed and reported nothing above informational severity”**, not “every
+check we would want ran”. A missing VirusTotal API key, disabled lookup,
+network error or missing record is `LOW INCOMPLETE` and therefore `REVIEW`;
+that is the main default path that fails closed. The coverage guard and
+weighted policy are tracked in §11.
+
+## 3. System context and trust boundaries
+
+### 3.1 Actors, components and external systems
+
+| Actor or system | Role | Trust position |
+| --- | --- | --- |
+| Local user | Chooses files/URLs, supplies expectations, runs commands, reads reports, records approvals. | Trusted to make their own approval decision; their expectations are human input, not proof. |
+| Artifact under inspection | A local file, downloaded file or archive member. | Untrusted input; never executed or installed. |
+| Download server | Serves bytes over HTTPS. | Untrusted content source. TLS authenticates the endpoint and protects transport; neither proves the software is safe. |
+| VirusTotal API | Returns hash reputation. | Untrusted external evidence. Only the SHA-256 leaves the machine; no file bytes are uploaded. |
+| Windows OS, ACLs, Job Objects, certificate stores | Enforce file permissions, process-tree termination, Authenticode status and trust roots. | In the TCB; a compromised Windows install or certificate store defeats these checks. |
+| PowerShell and `Get-AuthenticodeSignature` | Inspects Authenticode metadata for artifacts and tools. | Invoked by the core as an OS mechanism; inherits the process environment. |
+| Pinned external tools | Future external scanner engines (for example Defender `MpCmdRun.exe`). | Not trusted by default; must verify against `tools.lock` before the worker starts. Currently pinned but no plugin consumes it. |
+| Detached-signature verifiers | `gpg`, `minisign` or `cosign` checking artifact signatures. | Currently resolved from `PATH`; trusted local executables, not yet pinned or worker-routed. |
+| Local state (`vet.db`, quarantine, logs, `tools.lock`, config, `.venv`) | Persistence, configuration and trust anchors. | Protected by same-user OS permissions; not tamper-evident against a same-user attacker. |
+| Desktop browser | Opens a locally written HTML report. | The HTML is self-contained, escaped, script-free and makes no external requests. |
+
+### 3.2 Context diagram
+
+```text
+                               +----------------------+
+                               |      Local user      |
+                               | CLI / desktop GUI    |
+                               +----------+-----------+
+                                          | intent, expectations, approval
+                                          v
+ +------------------+          +----------+-----------+          +----------------------+
+ | Local file       |   read   |                      |  HTTPS   | Download server      |
+ | (untrusted)      | -------> |                      | -------> | (untrusted content)  |
+ +------------------+          |                      |          +----------------------+
+                               |         vet          |
+ +------------------+  state   |  intake -> checks    |  SHA-256 +----------------------+
+ | quarantine/      | <------> |  -> verdict -> DB    | -------> | VirusTotal API       |
+ | .vet/ config/    |          |  -> reports          |          | (untrusted evidence) |
+ | tools.lock       |          +----+------------+----+          +----------------------+
+ +------------------+               |            |
+                                    |            | local OS identity/process mechanisms
+                                    v            v
+                         +------------------+  +---------------------------+
+                         | worker process   |  | PowerShell Authenticode,  |
+                         | pinned scanners  |  | gpg / minisign / cosign   |
+                         +------------------+  +---------------------------+
+```
+
+### 3.3 Trust boundaries and controls
+
+| Boundary | What crosses it | Controls in the current code | Residual / assumption |
+| --- | --- | --- | --- |
+| Untrusted file → intake | Bytes, filename, extension, archive member names. | Read-only opens; 4 KiB magic-byte classification; extension-mismatch flag; safe extractor rejects traversal/absolute/drive/ADS/backslash/duplicate/symlink/hardlink/special entries; declared and actual size/ratio/entry limits. | Extension mismatch is displayed but is not itself a finding. Archive limits are per archive; no global scan time budget. |
+| Network → intake | HTTPS bodies, headers, redirects. | HTTPS-only, host required, no embedded credentials; manual redirect handling with every target re-validated; redirect count and size caps; streaming hashes; URL secrets stripped from logs/errors. | Private, loopback and metadata addresses are allowed by design (user-supplied URL, no SSRF boundary). Host, path and quarantine path are still logged. |
+| Core → VirusTotal | The artifact's SHA-256 and API key. | Only `GET /files/{sha256}`; key never logged; strict response validation; malformed or failed responses are not cached; local throttling and `Retry-After` handling. | Hash lookup leaks the fact of the hash to VirusTotal; no per-file confidential marker yet; cached reputation can be stale within TTL. |
+| Core → plugin | Immutable `Artifact`; optional namespaced `PluginCache`; built-in plugin runs in-process. | Plugin contract; output deep-copied; invalid/empty/exception becomes `INCOMPLETE`; plugins never receive `Database`, API keys, approvals or verdict control; third-party in-process loading disabled. | Built-ins are TCB code. A bug in a built-in is a core bug and can only be contained by the wrapper into INCOMPLETE, not sandboxed. |
+| Core → worker → external tool | JSON request with artifact path, SHA-256, file type, adapter and non-secret options; tool output. | Tool verified against `tools.lock` first; fresh temporary cwd; allowlisted environment; timeout; 256 KiB output cap; process-tree termination; validated response with forced `check=adapter`; no database path or `VET_*`/API-key environment. | Worker and tool run as the same user, not in an OS sandbox. Only the `selftest` adapter exists; no real scanner adapter yet. |
+| Core → `tools.lock` / tool binary | Pin data, binary content, Authenticode metadata, signatures, versions. | Strict TOML loader; unknown keys/methods rejected; every check must pass; failed check reasons recorded; verification history stored in SQLite. | `tools.lock` and the local state are only as safe as the local user account and OS. `sha256-pin` is deliberately weak. |
+| Core → PowerShell Authenticode inspector | Artifact/tool path, PowerShell script, JSON result. | `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand` with UTF-16LE script; timeout; status enum mapping, not localized text. | Inspector inherits the full process environment and relies on the local Windows certificate stores; non-Windows hosts return `Unsupported` (fail closed). |
+| Core → detached verifier | Artifact path, signature path, expected identity/issuer, verifier subprocess. | Explicit argv, timeout, no keyserver lookup; exact identity comparison; `valid`, `invalid`, `identity_mismatch` and `unavailable` mapped separately. | `gpg`/`minisign`/`cosign` come from `PATH`, are not pinned in `tools.lock`, are not worker-routed and inherit the process environment/local keyring. |
+| Finding text → terminal/JSON/HTML | Dynamic names, URLs, evidence, details, error text. | Terminal uses `rich.text.Text` for dynamic values; HTML escapes every value with `html.escape(..., quote=True)`, has inline CSS, no scripts and no external resource loads; JSON uses standard serialization. | Download/VT code redacts URL secrets and API keys; quarantine paths, URL hosts/paths and other metadata can still appear in logs and reports. |
+| User → approval | A SHA-256, note, optional `--force`. | Full 64-hex SHA-256 required; non-empty note; latest scan for the hash must exist; REJECT refused unless `--force`; verdict never changes; warning when latest verdict is not PASS. | No authentication of the approver and no database write protection; `--force` deliberately permits a documented override. |
+| Core → SQLite and local files | Reports, findings, approvals, caches, tool checks, quarantine files, logs. | Per-operation short-lived connections, foreign keys, busy timeout, transactions, `StorageError` translation. | SQLite is not tamper-evident or signed; same-user editing is possible. |
+
+## 4. Layered architecture and code map
+
+### 4.1 Layered view
+
+Dependencies run conceptually downward; orchestration wires the layers
+together. There is no service locator or global database singleton: callers
+construct the objects they need, which also makes fakes and fixed clocks easy
+to inject in tests.
+
+```text
++--------------------------------------------------------------------------------------+
+| Entrypoints                                                                          |
+|   cli/*     Typer app, commands, CliState, exit codes, report presentation          |
+|   gui/*     Tkinter window, drag/drop fallback, GuiScanService, pure helpers         |
++------------------------------------------+-------------------------------------------+
+                                           | calls core public operations
++------------------------------------------v-------------------------------------------+
+| Orchestration and domain                                                             |
+|   core.pipeline (ScanEngine)   core.risk (evaluate)   core.models (immutable data)   |
+|   core.config (YAML/env)       core.logging            core.errors (VetError tree)   |
++----------+-------------------+------------------+------------------+------------------+
+           |                   |                  |                  |
+           v                   v                  v                  v
++------------------+ +-----------------+ +------------------+ +----------------------+
+| Intake           | | Scanners        | | Trust            | | Storage / reporting  |
+| hashing,         | | base/registry,  | | lockfile,        | | Database,            |
+| filetype, local, | | dummy,          | | verifier,        | | SqlitePluginCache,   |
+| expectations,    | | virustotal,     | | authenticode,    | | terminal, JSON,      |
+| download,        | | artifact,       | | signatures       | | escaped HTML         |
+| quarantine,      | | archive, worker | +------------------+ +----------------------+
+| archive          | +--------+--------+
++------------------+          |
+                              v
+                   +---------------------+
+                   | OS / external tools |
+                   +---------------------+
+```
+
+The plugin registry is the explicit composition seam: it maps plugin names
+to concrete builders in `scanners/` and gives each plugin a storage handle
+scoped to the cache. `core.pipeline` imports the intake, scanner, storage and
+trust modules it coordinates; that is intentional orchestration, not a
+dependency leak.
+
+### 4.2 Source code map
+
+| Path | Responsibility | Key functions / classes |
+| --- | --- | --- |
+| `src/vet/__init__.py`, `__main__.py` | Version (`0.1.0`) and `python -m vet` entry point. | `VET_VERSION`, `main()` |
+| `src/vet/cli/main.py` | Typer app, global `--config`/`--version`, command registration, exit-code-3 remap for usage errors. | `app`, `main_callback`, `_remap_usage_error_exit_code` |
+| `src/vet/cli/context.py`, `output.py` | Lazy config/log/database state; console, exit codes, validation, report output. | `CliState`, `fail`, `validate_report_options`, `present_report`, `verdict_exit_code` |
+| `src/vet/cli/cmd_*.py` | One module per command: `scan`, `download`, `report`, `history`, `approve`, `gui`, `tools`. | `scan`, `download`, `report`, `history`, `approve`, `gui`, `tools_list`, `tools_verify` |
+| `src/vet/gui/__main__.py`, `app.py` | Tkinter launcher and window state machine; injected service/open-URI hooks for tests. | `run_gui`, `create_root`, `VetApp`, `ScrollableFrame` |
+| `src/vet/gui/service.py`, `presentation.py` | Reuses the core pipeline on a worker thread; pure display helpers with no Tk imports. | `GuiScanService.scan`, `ScanOutcome.write_html`, `choose_drop_target`, `verdict_*` helpers |
+| `src/vet/core/models.py` | Immutable data model, JSON round-trips, UTC timestamp helpers. | `Artifact`, `Finding`, `PluginRun`, `Report`, `Approval`, `Severity`, `CheckStatus`, `Verdict`, `to_iso`, `from_iso` |
+| `src/vet/core/config.py`, `logging.py`, `errors.py` | Strict YAML/env configuration; rotating log setup; user-facing error hierarchy. | `load_config`, `Config.redacted`, `setup_logging`, `VetError` |
+| `src/vet/core/risk.py` | Deterministic finding-to-verdict rules and reasons. | `evaluate` |
+| `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, TOCTOU integrity, archive coordination, report persistence. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `new_scan_id` |
+| `src/vet/intake/hashing.py`, `filetype.py`, `local.py` | Chunked hashes; magic-byte classification + extension check; local artifact construction and snapshot-to-quarantine. | `hash_file`, `Hasher`, `classify_bytes`, `detect_file_type`, `build_local_artifact`, `snapshot_to_quarantine` |
+| `src/vet/intake/expectations.py` | Parse CLI expectations and YAML manifests; validate before any scan/network. | `build_expectation`, `ExpectationError` (defined in `core.errors`) |
+| `src/vet/intake/download.py` | HTTPS-only download, manual redirects, streaming size cap, sanitized failures, quarantine commit. | `download_to_quarantine`, `validate_download_url` |
+| `src/vet/intake/quarantine.py` | Hardened quarantine layout, atomic commit, sidecars, extraction directories, tree removal. | `Quarantine`, `harden_directory`, `remove_tree` |
+| `src/vet/intake/archive.py` | Guarded ZIP/tar extraction and `looks_like_archive`. | `extract_archive`, `looks_like_archive` |
+| `src/vet/scanners/base.py`, `registry.py` | Plugin protocol, metadata, trust classes, builder registry, plugin selection. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
+| `src/vet/scanners/dummy.py`, `virustotal.py`, `artifact.py`, `archive.py` | Current built-in plugins. | `DummyCheck`, `VirusTotalPlugin`, `ArtifactProvenancePlugin`, `ArchivePlugin` |
+| `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol. | `execute_worker`, `worker_environment`, `_parse_response`, `ADAPTERS` |
+| `src/vet/trust/lockfile.py`, `models.py`, `verifier.py` | Parse/validate `tools.lock`; pin and verification records; single tool-verification path. | `load_lockfile`, `ToolPin`, `TrustManager.verify`, `verify_all` |
+| `src/vet/trust/authenticode.py`, `signatures.py` | Windows Authenticode inspector; GPG/minisign/cosign detached verification. | `inspect_pe_windows`, `verify_detached_signature` |
+| `src/vet/storage/db.py` | SQLite schema v2, idempotent migration, repositories, cache, plugin cache handle. | `Database`, `SqlitePluginCache` |
+| `src/vet/reporting/serialize.py`, `terminal.py`, `html_report.py` | Schema-v2 JSON, Rich terminal output, self-contained HTML. | `report_to_dict`, `report_to_json`, `render_terminal`, `render_html` |
+
+### 4.3 Composition and dependency injection
+
+- **CLI:** `CliState` is created in the root callback and lazily loads
+  `Config` and calls `setup_logging` on first `.config` access; `.db` lazily
+  constructs `Database`. Commands then construct `ScanEngine` explicitly.
+- **Pipeline:** `ScanEngine(config, db, *, trust=None, clock=utc_now)` accepts
+  an optional pre-built `TrustManager` and clock. When no trust manager is
+  injected, `_trust_manager()` lazily loads `tools.lock` and builds one with
+  the configured PowerShell path and timeout. Tests inject fake trust
+  managers, inspectors and clocks.
+- **Plugins:** `build_plugins(config, db, names)` resolves names in order and
+  calls the builder for each, passing `SqlitePluginCache(db, provider=name)`.
+  `build_builtin_plugin(name, config, db)` is the direct path used when the
+  pipeline auto-enables `artifact`.
+- **GUI:** `run_gui` builds `GuiScanService(config_path)` and injects it into
+  `VetApp`; tests can inject a fake service and a fake `open_uri`. The GUI
+  service reloads configuration and logging on each scan and creates a fresh
+  `Database` rather than sharing CLI state.
+- **Intake/trust helpers:** the artifact plugin can receive an injected
+  inspector or signature verifier; the VirusTotal plugin accepts an injected
+  `httpx.Client` and `now_fn`; the worker and detached verifier accept fake
+  runners in tests.
+
+## 5. Runtime walkthroughs
+
+### 5.1 `vet scan <file>`: local scan path
+
+```text
+vet scan FILE [--plugin ...] [expectations] [--snapshot] [--scan-archives]
+  |
+  +-> CliState.config (load YAML + env, set up logging)
+  +-> validate_report_options(--format, --output)
+  +-> build_expectation(CLI flags + optional --manifest)      [before reading target]
+  +-> _resolved_plugins(--plugin, --scan-archives)
+  |
+  v
+ScanEngine.scan_path(FILE, plugins, snapshot, expectation)
+  +-> build_local_artifact(FILE)                read-only hashes + type + local_path
+  +-> [expectation is attached]                 replace(artifact, expectation=...)
+  +-> [snapshot] snapshot_to_quarantine(...)    verified immutable copy, quarantined=True
+  |
+  v
+ScanEngine.scan_artifact(artifact, plugins)
+  +-> build_plugins(...)                        one namespaced SqlitePluginCache per plugin
+  +-> _scan_with_plugins(artifact, plugins)
+  +-> db.save_report(report)                    scan row + parent findings in one transaction
+  |
+  v
+db.get_latest_approval(report.artifact.sha256)
+  +-> present_report(...)                       terminal / JSON / HTML
+  +-> exit 0 (PASS), 1 (REVIEW) or 2 (REJECT)
+```
+
+Details of the middle step, `_scan_with_plugins`:
+
+1. **Effective plugin list.** Start with the selected plugin list. If
+   `artifact.expectation` is non-empty and no selected plugin is named
+   `artifact`, append a fresh built-in `artifact` plugin. The selected order
+   is preserved, so the auto-added provenance check runs last.
+2. **In-place detection.** A scan is “in place” only when the artifact is not
+   quarantined, has no parent (`parent_sha256 is None`), has a
+   `source.local_path`, and is at `depth == 0`. Downloads, snapshots and
+   archive members are immutable and skip re-hashing.
+3. **Pre-scan integrity check.** For an in-place artifact, re-hash the file
+   before any plugin runs. A mismatch or unreadable file becomes the single
+   integrity finding and all plugin execution is skipped.
+4. **Plugin loop.** For each plugin:
+   - `ArchivePlugin` is intercepted by `_run_archive_plugin`, which delegates
+     to `_handle_archive` and can recurse into child artifacts (§5.4);
+   - every other plugin goes through `_run_plugin` (§6.3);
+   - after each plugin whose `metadata.execution == "external"`, re-hash an
+     in-place artifact; stop early on mismatch;
+   - after the loop, re-hash an in-place artifact once more.
+5. **Discard on change.** If any integrity check failed, all findings,
+   plugin runs and children are replaced by a single `LOW / INCOMPLETE`
+   finding with `check="integrity"`. The report therefore cannot PASS and
+   contains no result derived from stale bytes.
+6. **Signature enrichment.** If no integrity failure occurred, the first
+   finding whose `details["signature"]` parses as a `SignatureInfo` is copied
+   onto `artifact.signature` for top-level display in reports. This is
+   presentation enrichment; the original finding remains authoritative.
+7. **Evaluate and build the report.** `evaluate(findings)` returns
+   `verdict`, `complete` and `reasons`. `now = clock()` supplies `scan_id`
+   (`YYYYMMDD-HHMMSS-<6 random hex>`) and `created_at`. The report embeds the
+   artifact, findings, runs, children and `report_schema_version = 2`.
+8. **Persist and present.** `scan_artifact` saves the root report. The CLI
+   then loads the latest approval **by the artifact's full SHA-256** (not by
+   filename), attaches it only at presentation time, renders the report and
+   exits with the verdict code.
+
+Important failure behavior: invalid expectations, an unknown plugin, a bad
+config, a missing target file or a storage failure raises a `VetError`; the
+CLI prints `Error: ...` to stderr and exits 3. A plugin-level failure does
+not abort the scan: it becomes an `INCOMPLETE` finding and still yields a
+saved report.
+
+### 5.2 `vet download <url>`: download and quarantine path
+
+1. Validate `--format`/`--output`; reject any explicit `--format` or
+   `--output` together with `--no-scan`; build and validate expectations
+   **before** any network access.
+2. Resolve configuration with a possible `--max-size-mb` replacement.
+3. `download_to_quarantine(url, quarantine, config)`:
+   - ensure the quarantine root is hardened and its subdirectories exist;
+   - validate the URL (HTTPS, host, no embedded credentials);
+   - follow 301/302/303/307/308 redirects manually, re-validating each
+     target and recording a `RedirectHop`;
+   - stream the body in 64 KiB chunks into `.incoming/<uuid>.part`, hashing
+     while writing and enforcing the declared-content-length cap and the
+     actual-byte cap;
+   - on error, remove the partial file; on success, commit it to
+     `files/<sha256>` and write `meta/<sha256>.json`.
+4. With `--no-scan`, print the download summary and exit **0**. No verdict
+   exists, so this is not a clean result.
+5. Otherwise attach the expectation to the quarantined artifact
+   (`quarantined=True`, download `SourceInfo` preserved) and call
+   `ScanEngine.scan_artifact`, which runs the same `_scan_with_plugins` path
+   as §5.1, then load the latest approval, render and exit 0/1/2.
+
+Duplicate bytes keep the first stored file and the first provenance sidecar.
+If the file exists but its sidecar is missing, a repeat commit repairs the
+sidecar and removes the new incoming copy; it does not replace the file.
+
+### 5.3 Provenance expectations and verification path
+
+Expectations are inputs, not proof. They arrive from CLI flags and/or a YAML
+manifest; CLI fields override manifest fields per field.
+`build_expectation` validates every value before any scan or download, and
+`expectation_source` records `cli`, `manifest`, `cli+manifest` or empty.
+
+```text
+CLI flags / YAML manifest
+  -> ProvenanceExpectation on Artifact
+  -> non-empty expectation => auto-enable built-in `artifact` plugin
+  -> checksum check + optional release-page evidence + signature check
+  -> findings (+ details["signature"] on the signature finding)
+  -> core signature enrichment -> Report.artifact.signature
+```
+
+`ArtifactProvenancePlugin.run` always performs the checksum check, adds a
+release-page finding when a URL was supplied, and performs one signature
+check selected as follows:
+
+- `signature_type` is `authenticode`, or it is absent and
+  `expected_publisher` is present -> Windows Authenticode;
+- `signature_type` is `gpg`, `minisign` or `cosign` -> detached verification;
+- otherwise -> `LOW INCOMPLETE` (no signature check was performed).
+
+| Check | Condition | Finding | Effect |
+| --- | --- | --- | --- |
+| Checksum | No expected SHA-256 | `LOW INCOMPLETE` | REVIEW |
+| Checksum | SHA-256 matches (constant-time comparison) | `INFO COMPLETE` | none |
+| Checksum | SHA-256 differs | `CRITICAL COMPLETE` | REJECT |
+| Release page | Any supplied URL | `INFO COMPLETE`, evidence-only flag, never fetched | none |
+| Authenticode | Inspector status is empty, `Unsupported`, `Error` or `UnknownError` | `LOW INCOMPLETE` | REVIEW |
+| Authenticode | Status `NotSigned` | `MEDIUM COMPLETE` | REVIEW |
+| Authenticode | `Valid` but no expected publisher | `LOW INCOMPLETE` | REVIEW |
+| Authenticode | `Valid` and normalized company matches expected publisher | `INFO COMPLETE` | none |
+| Authenticode | `Valid` and company does not match | `CRITICAL COMPLETE` | REJECT |
+| Authenticode | Any other non-`Valid` status (`HashMismatch`, `NotTrusted`, etc.) | `CRITICAL COMPLETE` | REJECT |
+| Detached | Verifier returns `valid` and `valid=True` | `INFO COMPLETE` | none |
+| Detached | `invalid` or `identity_mismatch` | `CRITICAL COMPLETE` | REJECT |
+| Detached | `unavailable`, missing file/executable, timeout | `LOW INCOMPLETE` | REVIEW |
+
+A supplied signature type with missing required signature fields is rejected
+earlier by `build_expectation` (`ExpectationError`, exit 3), not turned into
+a finding. A matching checksum or valid signature only shows consistency or
+signing identity; it is never treated as proof that the software is harmless.
+
+### 5.4 Archive expansion path and verdict aggregation
+
+`--scan-archives` (or `--plugin archive`) selects the built-in
+`ArchivePlugin`. Its `run` method always raises because the pipeline
+intercepts it. `_run_archive_plugin` calls `_handle_archive` and maps any
+unexpected exception to a `LOW INCOMPLETE` “Archive check failed to complete”
+finding.
+
+`_handle_archive` flow:
+
+1. `looks_like_archive(path, file_type)` is false -> `INFO COMPLETE` “Not an
+   archive”, no children.
+2. Artifact `depth >= archive.max_depth` -> `LOW INCOMPLETE` “Archive nesting
+   depth limit reached”; no extraction.
+3. Create a fresh extraction directory under
+   `quarantine/.extracted/<parent_sha256>/<nonce>/`; failure -> `LOW
+   INCOMPLETE`.
+4. Call `extract_archive(path, extraction_dir, limits)`:
+   - unsafe structure or a size/entry/ratio limit -> `HIGH COMPLETE` “Unsafe
+     archive rejected” (REJECT), extraction tree removed;
+   - unsupported/encrypted/corrupt archive -> `LOW INCOMPLETE` “Archive could
+     not be safely unpacked”, tree removed;
+   - other exception -> `LOW INCOMPLETE`, tree removed.
+5. On success, add `INFO COMPLETE` “Archive safely unpacked (N file(s))”
+   with `details["extracted_dir"]`.
+6. For each extracted regular file: hash it, detect its type, and build a
+   child `Artifact` with `subject_kind="archive_member"`,
+   `parent_sha256=artifact.sha256`, `container_path`, `depth+1`,
+   `quarantined=True`, an empty `ProvenanceExpectation` and empty
+   `SourceInfo`. Scan it recursively with `_scan_with_plugins(child,
+   base_plugins)`; because `archive` is in `base_plugins`, nested archives
+   recurse until the depth limit.
+7. A read failure or a child-scan exception becomes a `LOW INCOMPLETE`
+   aggregate finding for that member; other members still run. Child reports
+   are embedded in `children`; their findings are not persisted as top-level
+   `scans` rows.
+
+Child verdict aggregation (`_aggregate_child_finding`, recorded with
+`check="archive"`):
+
+| Child report | Aggregate finding | Parent effect |
+| --- | --- | --- |
+| `REJECT`, `complete=True` | `HIGH COMPLETE` “Archive member rejected” | REJECT |
+| `REJECT`, `complete=False` | `HIGH INCOMPLETE` “Archive member rejected” | REJECT, parent `complete=False` |
+| Not complete and not REJECT | `LOW INCOMPLETE` “Archive member scan incomplete” | REVIEW, parent `complete=False` |
+| `REVIEW`, `complete=True` | `MEDIUM COMPLETE` “Archive member requires review” | REVIEW |
+| `PASS`, `complete=True` | `INFO COMPLETE` “Archive member passed” | none |
+
+The summary finding and the aggregate findings are all evaluated again by
+the parent’s `evaluate(findings)` call; the aggregate severities are chosen
+so the parent inherits the worst child result and any incompleteness.
+
+Extraction trees from **successful** unpacks are intentionally left under
+`quarantine/.extracted/` so findings can reference them; there is no cleanup
+job yet. Failed extraction trees are removed immediately.
+
+### 5.5 Tool-gated external plugin path
+
+No real external scanner adapter exists yet, but the complete boundary is
+implemented and tested with the worker’s `selftest` adapter:
+
+```text
+plugin.metadata.execution == "external"
+  -> must subclass ExternalScannerPlugin and declare requires_tool
+  -> TrustManager.verify(requires_tool) against tools.lock
+  -> result stored in tool_verifications (trusted or not)
+  -> not trusted: LOW INCOMPLETE "Skipped: required tool ... is not trusted"
+  -> trusted:
+       plugin.build_worker_request(artifact) + plugin.worker_command()
+       -> execute_worker(request, command, timeout=metadata.timeout_seconds)
+       -> validate protocol, ok, non-empty findings, forced check=adapter
+       -> deep-copy findings into the scan; or LOW INCOMPLETE on any failure
+  -> record PluginRun with tool, tool_version, tool_verified,
+     exit_code, timed_out, worker_version, sandbox_mode="process"
+```
+
+A built-in plugin may also declare `requires_tool`; the same verification
+gate applies before its in-process `run` is called. If `tools.lock` cannot be
+loaded for a tool-requiring plugin, that plugin is skipped with `LOW
+INCOMPLETE` (“Trust store unavailable: ...”), not with a scan-wide crash.
+`vet tools list` is different: a broken lockfile there is an operational
+error (exit 3).
+
+For an in-place local artifact, the core re-hashes immediately before the
+plugin loop, after every external plugin and after the loop, because an
+external process is the main window in which another process could modify
+the file between checks.
+
+### 5.6 Approval, report and history path
+
+```text
+vet approve <sha256> --note "..."
+  -> full 64-hex SHA-256 required, non-empty note required
+  -> latest scan for that hash must exist
+  -> REJECT refused unless --force
+  -> INSERT into approvals (sha256, note, approved_at, scan_id)
+  -> print approval info; warn if latest verdict is not PASS; verdict unchanged
+
+vet report <scan-id-prefix> [--format ...]
+  -> exact match or unique prefix (ambiguous prefix is an error)
+  -> load stored Report; load latest approval for artifact.sha256
+  -> render terminal / JSON / HTML
+
+vet history [--limit N] [--json]
+  -> newest-first compact summaries from the scans table
+```
+
+Key design points:
+
+- The `Report` dataclass has **no approval field**. `report_to_dict(report,
+  approval=None)` (and JSON/HTML/terminal renderers) attach the latest
+  approval for the artifact SHA-256 at read/presentation time.
+- Consequently, re-rendering an old report can show an approval recorded
+  *after* that report. The approval row points at the `scan_id` that was
+  latest when the approval was recorded, but rendering always resolves the
+  latest approval by hash.
+- `vet approve` only requires that a scan exists; it warns instead of
+  refusing when the latest verdict is REVIEW. `--force` is the explicit
+  override for REJECT, and the warning text notes when it was used.
+- Approvals are append-only rows (no update/delete API in the CLI); the
+  latest is selected by `approved_at DESC, id DESC`.
+
+### 5.7 Desktop GUI path
+
+```text
+vet gui [TARGET] / vet-gui.cmd / python -m vet.gui
+  -> argparse target + optional --config/--version
+  -> create_root: tkinterdnd2 root if available, else plain Tk; missing Tk -> GuiUnavailableError
+  -> VetApp(root, GuiScanService(config), drag_drop=..., ...)
+  -> optional TARGET scheduled via root.after(80, request_scan(TARGET))
+  -> mainloop()
+```
+
+On **Browse** or drop, `request_scan(path)` (single file at a time; folders
+and extras are never scanned) refuses a concurrent scan, switches the window
+to a scanning state with a spinner, starts a daemon thread `vet-gui-scan`
+running `_scan_worker`, and polls a `queue.Queue` with `root.after`. The
+worker thread calls `GuiScanService.scan`:
+
+1. reload `Config` and `setup_logging` (YAML edits take effect on the next
+   scan; environment changes need a process restart);
+2. `build_local_artifact(path)` (read-only, no snapshot);
+3. construct a fresh `Database`, call
+   `ScanEngine(config, db).scan_artifact(artifact, plugin_names=None)` (the
+   default plugin set, currently only `virustotal`);
+4. load the latest approval for the artifact SHA-256;
+5. return `ScanOutcome(report, approval, reports_dir)` where
+   `reports_dir = db_path.parent / "reports"`.
+
+The UI thread receives the outcome or an error from the queue and renders
+one of four states: empty, scanning, error or result. The result shows the
+verdict badge (with “(incomplete)” when applicable), title/detail/reasons,
+action buttons (“Open HTML report”, “Copy SHA-256”, “Choose another file.”),
+file details (name, type plus extension-mismatch notice, size, SHA-256,
+path, latest approval line) and a “Checks (N)” list. “Open HTML report”
+calls `ScanOutcome.write_html()` to write
+`.vet/reports/<scan_id>.html` and asks the OS to open the local file URI.
+The GUI never writes SQLite directly, never approves automatically and never
+executes the artifact.
+
+Current GUI limits (mostly plan §6.1 items): it does not display the
+provenance/signature sections, archive child tables, coverage/score, and has
+no approval action, progress percentage or cancel button. It always scans a
+local file in place; downloads and `--snapshot`/`--scan-archives` flags are
+CLI-only.
+
+## 6. Subsystem implementation
+
+### 6.1 Configuration, logging and errors
+
+**Configuration (`core/config.py`).** Resolution order is built-in defaults,
+then a YAML file, then environment overrides:
+
+- config file path: `--config` / `-c`, else `VET_CONFIG`, else
+  `./config/default.yaml` if it exists;
+- relative paths *inside* a config file resolve against the config file's
+  directory; relative paths from environment variables resolve against the
+  current working directory;
+- unknown sections/keys and type or range errors raise `ConfigError`;
+- `Config` is frozen; `Config.redacted()` masks `api_key` as `***`.
+
+| Section | Fields (defaults) |
+| --- | --- |
+| `storage` | `db_path` (`.vet/vet.db`) |
+| `quarantine` | `path` (`quarantine`) |
+| `logging` | `level` (`INFO`), `file` (`.vet/logs/vet.log`; a `None`/disabled target yields a `NullHandler`) |
+| `download` | `max_size_mb` (512), `max_redirects` (10), `timeout_seconds` (30.0), `user_agent` (`vet/0.1.0`) |
+| `archive` | `max_depth` (2), `max_entries` (1000), `max_entry_size_mb` (64), `max_total_size_mb` (256), `max_compression_ratio` (100.0) |
+| `virustotal` | `enabled` (`true`), `api_key` (`""`), `base_url`, `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0) |
+| `tools` | `lockfile` (`tools.lock`), `powershell` (`powershell.exe`), `inspect_timeout_seconds` (30.0) |
+
+Environment overrides: `VET_CONFIG`, `VET_DB_PATH`, `VET_QUARANTINE_DIR`,
+`VET_TOOLS_LOCK`, `VET_LOG_LEVEL`, `VET_LOG_FILE`,
+`VET_VIRUSTOTAL_API_KEY`, `VET_VIRUSTOTAL_ENABLED`.
+
+The repository's `config/default.yaml` uses paths relative to `config/`
+(`../.vet/vet.db`, `../quarantine`, `../.vet/logs/vet.log`,
+`../tools.lock`), which resolve to repository-root locations. With no config
+file present, built-in defaults are relative to the current directory.
+
+**Logging (`core/logging.py`).** `setup_logging` configures the `vet` logger
+with `propagate=False`, a rotating UTF-8 file handler (1,000,000 bytes, three
+backups) and, if that cannot be set up, a `NullHandler`; logging must never
+block a CLI command. Each call replaces the logger's handlers. `httpx` and
+`httpcore` are set to `WARNING`. The console is not used for log output so
+JSON/HTML on stdout stays clean. URL query/fragment/userinfo redaction is
+applied in download/VT code before text reaches logs or errors; hosts, paths
+and quarantine locations are still logged.
+
+**Errors (`core/errors.py`).** `VetError` is the root of expected user-facing
+errors: `ConfigError`, `IntakeError` (with `DownloadError` →
+`UnsafeUrlError`, `DownloadTooLargeError`), `QuarantineError`,
+`ExpectationError`, `PluginError` → `UnknownPluginError`, `LockfileError`,
+`StorageError`, and the GUI's `GuiUnavailableError`. Archive extraction has
+`ArchiveError` → `ArchiveUnsafeError`, `ArchiveLimitError`,
+`ArchiveUnsupportedError`. Expected errors are caught at CLI/GUI boundaries;
+unexpected exceptions propagate so bugs stay visible.
+
+### 6.2 Intake
+
+#### 6.2.1 Hashing and file-type classification
+
+- `intake/hashing.py`: reads in 1 MiB chunks and returns SHA-256, SHA-1 and
+  MD5; SHA-256 is the artifact identity. `Hasher` supports streaming updates
+  (used by download).
+- `intake/filetype.py`: reads the first 4096 bytes and classifies PE
+  EXE/DLL (using PE characteristics), generic MZ, ELF, Mach-O/universal
+  binary, MSI CLSID, OLE, ZIP, gzip, bzip2, xz, 7z, RAR, PDF, text (UTF-16
+  BOM or at least 95% printable; shebang gets a script description) or
+  `unknown`. It compares the magic-derived kind with a table of extensions
+  that “promise” a kind. A mismatch is stored in `FileTypeInfo` and shown in
+  reports/GUI, but **is not itself a Finding** and does not affect the
+  verdict in the current baseline.
+
+#### 6.2.2 Local artifacts and snapshots
+
+`build_local_artifact(path)` requires an existing regular file, resolves the
+path, hashes it read-only, detects its type and sets
+`SourceInfo(local_path=str(resolved))`. It does not copy, move, lock or
+execute the file.
+
+`snapshot_to_quarantine(artifact, quarantine)` is the explicit stronger mode
+(`--snapshot`): it streams the local file into `.incoming`, comparing size
+and SHA-256 with the already-hashed artifact as it copies, then commits it to
+`files/<sha256>` and returns a new artifact whose `path` is the quarantine
+file, `size_bytes` matches, `quarantined=True`, and `source.local_path`
+records the original local path.
+
+#### 6.2.3 Expectations
+
+`intake/expectations.py` accepts `sha256`, `publisher`, `release_page`,
+`signature`, `signature_type`, `signing_identity` and `signing_issuer`.
+Unknown manifest keys are rejected. A manifest is YAML; a signature path is
+resolved relative to the manifest's directory. CLI fields override manifest
+fields per field, and `expectation_source` records which source(s) were used.
+
+Validation rules enforced before any scan or network access:
+
+- SHA-256 must be 64 hexadecimal characters;
+- release page must be an absolute `https://` URL with a hostname (shape
+  only; vet never fetches it);
+- signature types are `authenticode`, `gpg`, `minisign` or `cosign`;
+- `authenticode` forbids `signature`, `signing_identity` and `signing_issuer`;
+- detached types require a signature file and a signing identity, and
+  `cosign` additionally requires a signing issuer;
+- supplying signature-related fields without a signature type is rejected.
+
+Any violation raises `ExpectationError`; callers treat it as an operational
+error and do not start scanning (or downloading).
+
+#### 6.2.4 Download
+
+`validate_download_url` accepts only HTTPS URLs with a hostname and no
+embedded username/password. Redirects (301/302/303/307/308) are followed
+manually with `follow_redirects=False` on the httpx client; each `Location`
+is resolved with `urljoin` and re-validated; the hop count is capped; each
+hop is recorded as `RedirectHop(url, status_code, location)`.
+
+The body is streamed in 64 KiB chunks through `Hasher` into
+`.incoming/<uuid>.part`. The configured size limit is checked against
+`Content-Length` before reading and against actual bytes as they stream.
+HTTP error statuses and network failures raise `DownloadError`; the partial
+file is removed. Error messages and logs pass through URL redaction so query
+strings, fragments and embedded credentials are not leaked.
+
+On success the partial file is committed to quarantine. The resulting
+`Artifact` has `quarantined=True` and a `SourceInfo` with `original_url`,
+`redirect_chain`, `final_url`, `final_domain`, `content_type` and
+`downloaded_at`. Identical bytes already present keep their original file
+and provenance sidecar (with the repair behavior in §5.2).
+
+#### 6.2.5 Quarantine
+
+`Quarantine(root)` owns this layout:
+
+```text
+<root>/
+  files/<sha256>                  read-only stored file
+  meta/<sha256>.json              sidecar provenance (no quarantine path)
+  .incoming/<uuid>.part           in-progress download
+  .extracted/<parent_sha>/<nonce>/  guarded archive extraction
+```
+
+`ensure()` hardens the root and creates the subdirectories. On Windows,
+`harden_directory` uses `icacls <path> /inheritance:r /grant:r
+<DOMAIN\USER>:(OI)(CI)F` and verifies that the resulting ACL listing contains
+no inherited `(I)` entries; otherwise it raises `QuarantineError` (no silent
+fallback). On POSIX it uses `chmod 700`. `commit` writes the sidecar via an
+atomic temp-file replace, sets files read-only (`0444` on POSIX) and rolls
+back the committed file if sidecar writing fails. `read_entry` raises
+`QuarantineError` on corrupt metadata; `list_entries` returns newest first;
+`remove_tree` clears read-only flags before deleting extraction trees.
+
+### 6.3 Scan engine and plugin orchestration
+
+**Plugin registry and selection (`scanners/registry.py`).**
+`available_plugins()` exposes, in order, `archive`, `artifact`, `dummy`,
+`virustotal`. Only `virustotal` has `default_enabled=True`.
+
+- `resolve_plugin_names(names)`: `None` or no usable names -> defaults;
+  otherwise splits comma-separated and repeated values, trims/lowercases,
+  rejects unknown names with `UnknownPluginError`, and de-duplicates while
+  preserving the first-seen order.
+- `build_plugins(config, db, names)`: resolves names and builds one plugin
+  per name, each with `SqlitePluginCache(db, provider=name)`.
+- `build_builtin_plugin(name, config, db)`: direct construction for internal
+  use, currently the auto-enabled `artifact` plugin.
+- `load_third_party_plugin` always raises `PluginError`; there is no
+  arbitrary module/package loading path.
+
+The CLI helpers `_resolved_plugins(plugin, scan_archives)` call
+`resolve_plugin_names(plugin)` when `--scan-archives` is set and append
+`archive` if missing. Therefore `--scan-archives` alone means
+`[virustotal, archive]`, while `--scan-archives --plugin dummy` means
+`[dummy, archive]`.
+
+**Plugin contract (`scanners/base.py`).** `PluginMetadata` fields are `name`,
+`version`, `description`, `kind`, `default_enabled`, `requires_tool`,
+`external_lookup`, `execution` (`builtin` or `external`), `applicability`
+(unused by policy so far) and `timeout_seconds` (used for external worker
+execution). `ScannerPlugin.run(artifact) -> list[Finding]` is the only entry
+point. `ExternalScannerPlugin` adds `build_worker_request` and
+`worker_command`; its inherited `run` raises to prevent accidental
+in-process execution.
+
+**Dispatch (`ScanEngine._run_plugin`).** Each non-archive plugin goes through
+this order:
+
+1. `metadata.execution` not in `{builtin, external}` -> `LOW INCOMPLETE`
+   “Plugin has an invalid execution class”.
+2. `external`:
+   - not an `ExternalScannerPlugin` instance or no `requires_tool` ->
+     `LOW INCOMPLETE` “External plugin is not configured for worker
+     execution”;
+   - verify required tool; untrusted -> `LOW INCOMPLETE` “Skipped: required
+     tool '<tool>' is not trusted”;
+   - build worker request/command; exception -> `LOW INCOMPLETE` “External
+     plugin failed to build a worker request”;
+   - execute worker; outcome not OK or no findings -> `LOW INCOMPLETE`
+     “External scanner worker failed” with `timed_out`/`exit_code` details;
+   - success -> deep-copy returned findings.
+3. `builtin`:
+   - if `requires_tool`, verify it; untrusted -> same “Skipped” INCOMPLETE
+     finding;
+   - call `plugin.run(artifact)` and deep-copy findings; exception ->
+     `LOW INCOMPLETE` “Plugin failed to complete”;
+   - empty list -> `LOW INCOMPLETE` “Plugin returned no findings”.
+
+`PluginRun` always records `name`, `version`, `kind`, `duration_ms`, and,
+where available, `tool`, `tool_version`, `signature_db_version`,
+`tool_verified`, `exit_code`, `timed_out`, `worker_version` and
+`sandbox_mode`. For external runs, `sandbox_mode` is `"process"` once worker
+execution starts.
+
+**Tool verification before use (`_verify_tool`).** `_verify_tool(name)` lazily
+creates the single `TrustManager` for the engine, calls
+`manager.verify(name, now=clock())`, stores the result with
+`db.record_tool_verification(result)` (trusted or not) and returns
+`(trusted, observed_version, reasons)`. A missing or invalid lockfile makes
+the tool unavailable for that plugin: `(False, None, ("Trust store
+unavailable: ...",))`.
+
+### 6.4 Risk engine
+
+`evaluate` is the only verdict authority; its logic and reason format are
+shown in §2.3. It is pure, has no I/O, and uses only the immutable findings
+it is given. There is no numeric risk score, no weighted policy, no
+allowlist/blocklist, no `rule_id`/`fingerprint` and no coverage field in the
+current baseline; those remain Phase 5 work.
+
+### 6.5 Artifact provenance plugin (implemented)
+
+`ArtifactProvenancePlugin` (`kind="provenance"`, `default_enabled=False`,
+builtin execution) receives an injected inspector/verifier or uses
+`inspect_pe_windows` and `verify_detached_signature`. It returns a checksum
+finding and one signature finding, plus an optional release-page finding.
+The checksum and signature findings are present even when expectations are
+missing, and are then INCOMPLETE.
+
+- **Checksum:** compares `artifact.sha256` with the supplied expected digest
+  using `hmac.compare_digest` after lowercasing.
+- **Release page:** stored as `INFO COMPLETE` with `evidence_only=True` and
+  `proof=False`; no HTTP request is made.
+- **Authenticode:** calls the PowerShell inspector with the artifact path and
+  configured timeout. An inspector exception or unexpected return becomes an
+  `INSPECTION_ERROR`-equivalent `FileSignatureInfo`, which maps to `LOW
+  INCOMPLETE`. Status is compared by enum/string (`Valid`, `NotSigned`,
+  `Unsupported`, `Error`, `UnknownError`, etc.), never localized message text.
+  Publisher matching normalizes whitespace and case; a valid signature with
+  no expected publisher is INCOMPLETE because there is nothing to match.
+- **Detached:** verifies the supplied signature file against the exact
+  artifact bytes and the expected identity (plus issuer for cosign).
+  Verifier exceptions and unexpected result types become `unavailable`
+  (`LOW INCOMPLETE`), not crashes.
+- **`SignatureInfo`:** every signature finding carries a serialized
+  `SignatureInfo` in `details["signature"]`. For Authenticode,
+  `chain_trusted` and `verified` mean status `Valid`; `timestamp_present`
+  reflects a non-empty timestamper subject; signer subject/thumbprint,
+  issuer, publisher company, signature type and detail are populated. For
+  detached signatures, the identity/issuer, status and `verified` flag are
+  recorded instead. The pipeline copies the first parseable signature detail
+  into `Report.artifact.signature`.
+
+### 6.6 VirusTotal reputation plugin (implemented)
+
+`VirusTotalPlugin` (`kind="reputation"`, default enabled, `external_lookup =
+True`) receives `VirusTotalConfig`, a `SqlitePluginCache` under provider
+`virustotal`, an optional `httpx.Client`, and `now_fn` (default `utc_now`).
+
+- **Request:** if disabled or no API key -> `LOW INCOMPLETE`. Otherwise only
+  `GET {base_url}/files/{sha256}` with `x-apikey` and
+  `accept: application/json`. The key is never logged. No upload endpoint
+  exists.
+- **Cache and throttling:** cache key is the SHA-256. Provider metadata keys
+  `_meta:last_request` (timestamp) and `_meta:not_before` (server backoff)
+  are stored as cache entries. The request timestamp is recorded before
+  sending. A negative elapsed time (clock moved backwards) is treated as
+  throttled. Local requests are spaced by `min_interval_seconds`; a 429
+  updates the backoff from `Retry-After`.
+- **HTTP/result mapping:** 404 is cached as `{"found": false}` with the
+  not-found TTL and maps to `LOW INCOMPLETE` (no record is not clean). 401,
+  403, 429, 5xx, other statuses and network errors -> `LOW INCOMPLETE` and
+  are not cached as valid reports. A 200 response must be a JSON object with
+  `data` as an object, `data.type == "file"`, `data.id` equal to the SHA-256
+  case-insensitively, `attributes` as an object and `last_analysis_stats`
+  with all eight integer keys (`malicious`, `suspicious`, `undetected`,
+  `harmless`, `timeout`, `confirmed-timeout`, `failure`,
+  `type-unsupported`). Malformed 200 responses are INCOMPLETE and not
+  cached.
+- **Cached payload:** normalized stats, detection preview, names,
+  `meaningful_name`, reputation, last analysis date, type description.
+  Found reports use `cache_ttl_seconds` (24 h); no-record results use
+  `not_found_cache_ttl_seconds` (1 h). Expired entries are deleted on read;
+  `ttl_seconds <= 0` is not cached.
+- **Severity:** malicious count >= 3 -> `CRITICAL COMPLETE`; malicious 1-2
+  -> `MEDIUM COMPLETE`; no malicious but suspicious >= 1 -> `LOW COMPLETE`;
+  zero -> `INFO COMPLETE`. Details include `found`, `cached`, `stats`,
+  `total_engines`, `detections`, `names`, `meaningful_name`, `reputation`,
+  `last_analysis_date`, `type_description` and a VirusTotal permalink.
+
+### 6.7 Trust subsystem: `tools.lock`, verification and signatures
+
+#### 6.7.1 `tools.lock` model and loading
+
+`tools.lock` is TOML with `version = 1` (the only accepted top-level keys
+are `version` and `tool`). Each `[[tool]]` entry requires `name`, `kind`,
+`pinned_version`, `sha256` and `path`; unknown keys, duplicate names,
+missing/blank required fields, invalid SHA-256, unknown verification methods
+and malformed checklist/evidence data raise `LockfileError`.
+
+Optional fields are `verification_method` (default `authenticode`),
+`signature_type` (defaults by method to `Authenticode`, `GPG`, `minisign`,
+`cosign` or `sha256-pin`), `signing_identity`, `signing_issuer`,
+`detached_signature`, `publisher`, `signer_subject`, `signer_thumbprint`,
+`approved_at`, `approved_by`, `evidence` and `checklist`. `approved_at`
+must be ISO-8601 when present. `evidence` must be a non-empty list of
+non-blank strings. The checklist must contain only the seven fields:
+`official_source`, `maintainers`, `active_maintenance`, `security_policy`,
+`known_vulnerabilities`, `permissions_required`, `network_behaviour`.
+
+| Method | Required method-specific fields | Checks performed (all must pass for `trusted`) |
+| --- | --- | --- |
+| `authenticode` (default) | `publisher`, `signer_subject`, `signer_thumbprint` | file exists; SHA-256; inspection succeeded; signature status `Valid` with non-empty expected `signature_type` matching case-insensitively; version matches; signer subject + thumbprint; publisher/company; checklist; approval |
+| `sha256-pin` (weak) | none beyond base fields | file exists; SHA-256; method check (passes with an explicit WEAK warning); checklist; approval |
+| `gpg`, `minisign`, `cosign` | `signing_identity`, `detached_signature`; `cosign` also `signing_issuer` | file exists; SHA-256; detached signature status; checklist; approval |
+
+The version equality check for an Authenticode tool uses `product_version`
+when present, otherwise the first token of `file_version`. Signer subject,
+thumbprint and publisher comparisons are normalized (whitespace/case folding
+for text; spaces stripped and uppercased for thumbprints).
+
+#### 6.7.2 `TrustManager.verify`
+
+`TrustManager` is the single verification path used by both the scan
+pipeline and `vet tools`. `verify(tool_name, now=None)`:
+
+- if the tool is not pinned: returns `status="pending"`, `trusted=False`
+  with a reason, without running live checks;
+- runs the checks for the pin's verification method, including the seven-field
+  checklist and the human approval (`approved_at` present);
+- `trusted` is true **only if every check passes**;
+- the result `status` comes from the first failed check in the method's
+  priority order; `reasons` contains only failed checks (or an all-passed
+  message on success);
+- records `observed_version`, expected/observed SHA-256, path, every
+  `CheckResult`, reasons, `verified_at` and `verification_method`.
+
+Status values are `trusted`, `pending`, `approval_missing` (defined constant;
+approval failures currently surface as `pending` in the priority tables),
+`checklist_incomplete`, `file_missing`, `hash_mismatch`, `version_mismatch`,
+`signature_invalid`, `signer_mismatch` and `inspection_failed`. Unknown
+verification methods fail with `inspection_failed` (and are rejected at
+load time anyway). `verify_all()` loops over pinned names; `pinned_names` is
+insertion-ordered.
+
+`Database.record_tool_verification` stores every verification attempt in
+`tool_verifications` as audit history. `vet tools list` records all pinned
+tools and exits 0 even if some are untrusted (it warns); `vet tools verify`
+records the selected tools and exits 1 if any requested tool is untrusted,
+0 if all are trusted or none are pinned.
+
+#### 6.7.3 Authenticode inspector
+
+`trust/authenticode.py:inspect_pe_windows(path, powershell="powershell.exe",
+timeout=30.0)`:
+
+- on non-Windows: returns status `Unsupported` (which maps to fail-closed
+  INCOMPLETE for artifact signature checks);
+- otherwise runs PowerShell with `-NoLogo -NoProfile -NonInteractive
+  -ExecutionPolicy Bypass -EncodedCommand <base64 of a UTF-16LE script>`;
+- the inspector subprocess inherits the full current process environment
+  plus `VET_INSPECT_PATH` (the path is passed via environment, not by
+  interpolating it into script source);
+- returns a `FileSignatureInfo` with status, status message, signature type,
+  signer subject/thumbprint/issuer, timestamper subject, OS-binary flag,
+  company, description, product/file version and file size;
+- thumbprints are uppercased and stripped of spaces; execution/parse errors
+  become status `Error`.
+
+#### 6.7.4 Detached signature verifiers
+
+`trust/signatures.py:verify_detached_signature(method, artifact_path,
+signature_path, *, identity, issuer="", timeout=30.0, runner=None,
+executable=None)` returns a `DetachedSignatureResult` with status `valid`,
+`invalid`, `identity_mismatch` or `unavailable`, never raises expected
+verifier failures and never fetches keys from a network keyserver.
+
+- `gpg`: executable `gpg` from `PATH`; argv `--batch --no-tty --status-fd 1
+  --verify <sig> <artifact>`; success requires exit 0 and a `[GNUPG:]
+  VALIDSIG <fingerprint>` line; a different fingerprint is
+  `identity_mismatch`; a non-zero exit or missing VALIDSIG is `invalid`.
+- `minisign`: executable `minisign`; argv `-V -m <artifact> -x <sig> -P
+  <identity>`.
+- `cosign`: executable `cosign`; argv `verify-blob --signature <sig>
+  --certificate-identity <identity> --certificate-oidc-issuer <issuer>
+  <artifact>`.
+- missing executable, timeout or `OSError` -> `unavailable`; non-zero exit
+  from minisign/cosign -> `invalid`.
+
+Identity/issuer are supplied by the human expectation or tool pin; there is
+no keyserver lookup. The verifier executables are currently not pinned in
+`tools.lock` and not routed through the worker (residual risk, §9).
+
+The current `tools.lock` pins only `microsoft-defender-mpcmdrun`
+(Authenticode method, platform path `%ProgramData%\Microsoft\Windows
+Defender\Platform\4.18.26110.10-0\MpCmdRun.exe`, version `4.18.26110.10`).
+There is no Defender plugin yet; the pin is trust-store groundwork and is
+exercised by `vet tools`.
+
+### 6.8 External scanner worker
+
+`scanners/worker.py` implements a one-request/one-response JSON protocol
+between the core and a child Python process. Constants:
+`PROTOCOL_VERSION = 1`, `WORKER_VERSION = "1.0.0"`, default timeout 30 s,
+`MAX_OUTPUT_BYTES = 256 * 1024` (256 KiB).
+
+Request shape:
+
+```json
+{
+  "protocol": 1,
+  "adapter": "selftest",
+  "artifact": { "...": "serialized Artifact fields needed by the adapter" },
+  "tool": "tool name or null",
+  "options": {},
+  "timeout_seconds": 30
+}
+```
+
+Response shape:
+
+```json
+{
+  "protocol": 1,
+  "ok": true,
+  "findings": [{"check": "selftest", "severity": "info", "status": "complete",
+                "title": "...", "evidence": "...", "details": {}}],
+  "tool_version": "1.2.3",
+  "signature_db_version": "2026-12-25",
+  "exit_code": 0,
+  "duration_ms": 5,
+  "worker_version": "1.0.0"
+}
+```
+
+Parent-side execution (`execute_worker`):
+
+1. Create a fresh temporary working directory. Its path is used as cwd and
+   as `TEMP`, `TMP` and `TMPDIR`.
+2. Build the environment from the allowlist only: `SYSTEMROOT`, `WINDIR`,
+   `PATH`, `PATHEXT`, `TEMP`, `TMP`, `COMSPEC`, `OS`,
+   `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `LANG`, `LC_ALL`. No
+   `VET_*` variables, API keys, database path or user profile variables are
+   inherited beyond what those keys imply.
+3. Start the worker (`[sys.executable, "-m", "vet.scanners.worker"]` by
+   default) with piped stdin/stdout/stderr. Write the request JSON to stdin
+   and close it.
+4. Pump stdout/stderr in background threads in 64 KiB chunks, enforcing the
+   256 KiB output cap. The cap is checked **before** polling for process
+   exit and rechecked after pump threads join, so a worker that floods output
+   and exits before the next poll is still classified as an overflow, never
+   parsed as valid output.
+5. Wait until exit, deadline or overflow. On overflow or timeout, terminate
+   the whole process tree: on Windows a Job Object with
+   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000`, with `taskkill /F /T /PID`
+   as fallback; on POSIX a new session (`start_new_session=True`) killed with
+   `os.killpg(..., SIGKILL)`.
+6. `_parse_response` validates the protocol version, `ok is True`, non-empty
+   findings, each finding a dict with dict details, coerces `Finding` values
+   and forces `check=adapter`, so a worker cannot impersonate another check.
+   Optional tool/signature versions, exit code and duration are captured.
+   Malformed, empty, non-zero-exit or failed-`ok` outcomes are `WorkerOutcome`
+   failures with an error string; the pipeline maps them to `LOW INCOMPLETE`.
+
+Worker-side `main()` reads JSON from stdin, checks protocol/adapter and
+dispatches through `ADAPTERS`; currently the only entry is
+`{"selftest": _selftest}`. The selftest adapter can simulate timeout, crash,
+malformed output, empty output and output flood via options, and otherwise
+returns a finding with cwd/environment evidence. There is no real Defender,
+ClamAV or YARA adapter yet.
+
+Isolation claim: this is **process isolation under the same user account**,
+not an OS sandbox. The worker has no database path or API key, but it can
+still access files the user can access.
+
+### 6.9 Safe archive extraction
+
+`intake/archive.py` never calls `ZipFile.extractall` or `TarFile.extractall`.
+`looks_like_archive(path, file_type)` is true for archive-like magic kinds,
+archive extensions, ZIP signatures and tar detection. `extract_archive`
+supports ZIP and tar (including tar.gz/bz2/xz streams); 7z, RAR, non-tar
+gzip/bzip2/xz, encrypted archives and corrupt archives raise
+`ArchiveUnsupportedError` (mapped to INCOMPLETE).
+
+Guard sequence:
+
+- **Name validation before writing:** reject empty names, NUL bytes,
+  backslashes, colon (drive letter or NTFS alternate data stream), leading
+  slash and any `..` component. Normalize into safe path parts; directory
+  entries are skipped as files.
+- **Declared-size checks before extraction:** per-entry size, running total
+  size and compression ratio relative to the archive size. Negative sizes
+  are rejected. Actual bytes are counted per chunk while streaming, so a
+  lying header cannot bypass the limits.
+- **Target preparation:** reject symlink components and pre-existing files;
+  create directories `0700`; create regular files with exclusive mode `"xb"`
+  (never overwrite); set POSIX files to `0444`. Entry names must stay under
+  the fresh destination directory.
+- **ZIP:** enforce `max_entries`; reject the encrypted flag (`0x1`) as
+  unsupported; inspect external attributes for symlinks/special files;
+  casefold duplicate names are rejected; directory entries are skipped;
+  stream regular files into the prepared targets.
+- **tar:** reject symlink, hardlink and special entries; reject duplicate
+  names; stream regular files into prepared targets.
+- On any extraction failure, the destination tree is removed. Successful
+  trees remain under `quarantine/.extracted/<parent_sha>/<nonce>/` with no
+  cleanup job yet. The pipeline's mapping of extractor errors is in §5.4.
+
+Limits are per archive/member (plus depth), with no global wall-clock or
+total-scan-byte budget yet.
+
+### 6.10 SQLite storage
+
+`storage/db.py` defines `SCHEMA_VERSION = 2`. `Database(path)` creates the
+parent directory, opens short-lived connections per operation with
+`foreign_keys=ON` and a 5000 ms busy timeout, and translates sqlite/OS/JSON/
+value/type/key errors into `StorageError` via a decorator. Writes commit or
+roll back explicitly.
+
+| Table | Role | Key columns / notes |
+| --- | --- | --- |
+| `schema_meta` | Schema version marker. | `key`, `value` (`version`) |
+| `scans` | One row per top-level report. | `id` (scan ID), `created_at`, `vet_version`, `verdict`, `complete`, `target_name`, `artifact_sha256`, `artifact_json`, `reasons_json`, `plugins_json`, `children_json`; indexes on SHA-256 and created time |
+| `findings` | Top-level report findings. | `scan_id` FK to `scans(id)` `ON DELETE CASCADE`, `position`, `check_name`, `severity`, `status`, `title`, `evidence`, `details_json`; index on scan |
+| `approvals` | Append-only human approvals. | `id`, `sha256`, `note`, `approved_at`, `scan_id`; index on SHA-256 |
+| `reputation_cache` | Namespaced plugin/provider cache with expiry. | primary key `(provider, cache_key)`, `payload_json`, `fetched_at`, `expires_at` |
+| `tool_verifications` | Audit history of tool verification attempts. | `id`, `tool_name`, `status`, `trusted`, `pinned_version`, `observed_version`, expected/observed SHA-256, `path`, `checks_json`, `reasons_json`, `verified_at`, `verification_method`; index on tool |
+| `kv` | Generic key/value table. | Present in schema; no current product feature uses it |
+
+Repository behavior:
+
+- `save_report(report)` inserts the `scans` row and all parent `findings` in
+  one transaction. Archive children are serialized into `children_json` on
+  the root row; they are **not** separate `scans` rows and therefore do not
+  appear in `vet history`. Child `scan_id`s are still generated and visible
+  in the parent JSON/HTML/terminal report.
+- `get_report(scan_id)`, `find_scan_ids(prefix)` (escapes LIKE wildcards,
+  newest first), `latest_scan_for_hash(sha256)` (`ORDER BY created_at DESC,
+  rowid DESC`), `list_scans(limit=20)`.
+- `add_approval(sha256, note, scan_id=None, ...)` inserts an approval row;
+  `get_latest_approval(sha256)` selects `ORDER BY approved_at DESC, id DESC`;
+  `list_approvals(limit=50)`.
+- `cache_get(provider, key)` deletes and returns `None` for expired entries;
+  `cache_set` skips `ttl_seconds <= 0` and replaces existing keys.
+  `SqlitePluginCache` wraps only these two methods for a fixed provider name.
+- `record_tool_verification`, `latest_tool_verification`,
+  `list_tool_verifications` read/write the trust audit table.
+- `kv_get` / `kv_set` are available but unused by current features.
+
+Migration: `_migrate` accepts only schema version `1` or `2`; any other
+version raises `StorageError`. A fresh database is stamped with version 2.
+Migration idempotently adds `scans.children_json` (default `'[]'`) and
+`tool_verifications.verification_method` (default `'authenticode'`) when
+missing, then updates version 1 to 2. This is how the pre-Phase-2 database
+continues to open. SQLite is not encrypted, signed or tamper-evident.
+
+### 6.11 Reporting and approval presentation
+
+The reporting package is pure rendering over a `Report` plus an optional
+`Approval`; it never scans, writes SQLite or mutates the verdict.
+
+- **JSON (`reporting/serialize.py`):** `report_to_dict(report,
+  approval=None)` is `report.to_dict()` plus a top-level `approval` key
+  (`null` or the approval object). `report_to_json` uses `indent=2`,
+  `ensure_ascii=False`. `Report.to_dict()` itself does not contain approval.
+  JSON includes every finding's full `details` and nested `children` reports.
+- **Terminal (`reporting/terminal.py`):** Rich output with labeled sections:
+  artifact, supplied expectations (labeled human input, not proof),
+  signature summary, verdict (verdict + completeness + reasons), findings,
+  checks run, archive members (flattened with depth), approval and the
+  disclaimer. Dynamic values are wrapped in `rich.text.Text` so Rich markup
+  cannot be injected by filenames, URLs or evidence. Archive children are
+  flattened via `_flatten_children`. Helpers also render tool verification,
+  tools tables, download summaries and history.
+- **HTML (`reporting/html_report.py`):** one self-contained document with
+  inline CSS, no scripts and no external resources. Every dynamic value goes
+  through `_e = html.escape(..., quote=True)`. Sections include verdict,
+  artifact, supplied expectations, signature, findings, redirect chain,
+  checks run, archive members, approval and a footer disclaimer. HTML
+  summarizes findings rather than embedding raw `details` tables; JSON is the
+  full-detail export.
+- **Approval overlay:** `present_report` and `report`/`scan`/`download`
+  commands resolve `db.get_latest_approval(artifact.sha256)` at
+  presentation time. `ScanOutcome` in the GUI uses the same service-level
+  lookup. Re-rendering an old report therefore shows the latest approval for
+  that SHA-256, not necessarily the approval state at scan time.
+
+### 6.12 Command-line interface
+
+`src/vet/cli/main.py` builds one Typer application. The root callback accepts
+`--config/-c` (env `VET_CONFIG`) and eager `--version/-V`; it stores a
+`CliState`. `_remap_usage_error_exit_code()` changes Click/Typer usage-error
+exit code from 2 to 3 because 2 is reserved for `REJECT`.
+
+| Command | Purpose | Exit behavior |
+| --- | --- | --- |
+| `vet scan TARGET [options]` | Read-only local scan; supports plugin selection, expectations/manifest, `--snapshot`, `--scan-archives`, report format/output. | 0 PASS, 1 REVIEW, 2 REJECT, 3 operational error |
+| `vet download URL [options]` | HTTPS download into quarantine, optionally scanned with the same options, `--max-size-mb`, `--no-scan`. | verdict code when scanned; 0 for `--no-scan`; 3 operational error |
+| `vet report SCAN_ID` | Load stored report by exact ID or unique prefix; latest approval attached; supports formats/output. | 0 on success; 3 unknown/ambiguous/error |
+| `vet history [--limit N] [--json]` | Newest-first compact scan summaries (`N` from 1 to 500, default 20). | 0 or 3 |
+| `vet approve SHA256 --note TEXT [--force]` | Record human approval tied to the full SHA-256 and latest scan. | 0 or 3 |
+| `vet gui [TARGET]` | Launch the desktop UI via lazy import; optional initial target. | 0 or 3; returns GUI exit code if nonzero |
+| `vet tools list [--json]` | Verify every pinned tool, record results, print table/JSON; warns about untrusted tools. | 0 unless operational error 3 |
+| `vet tools verify [TOOL] [--json]` | Verify one or all pinned tools, record results, print details. | 0 if all requested tools are trusted or none pinned; 1 if any untrusted; 3 on error |
+
+Cross-cutting CLI behavior:
+
+- `--format/-f` accepts `terminal`, `json` or `html`; `--output/-o` is valid
+  only with JSON/HTML, never with terminal. `--output` creates parent
+  directories and writes UTF-8, printing a short “Report (fmt) written to ...”
+  confirmation; without `--output`, JSON/HTML go to stdout.
+- `download --no-scan` rejects any explicit `--format` or `--output`.
+- `fail(message)` prints `Error: <message>` to stderr and exits 3, keeping
+  stdout clean for report output. Dynamic values use Rich `Text`/`escape`.
+- Expected `VetError` exceptions are caught by command bodies; unexpected
+  non-`VetError` exceptions are deliberately not caught globally.
+- `exit codes`: `0 PASS`, `1 REVIEW`, `2 REJECT`, `3 operational/usage
+  error`. Shell and CI automation should branch on these codes, not parse
+  terminal text.
+- Entry points: `vet = vet.cli.main:main`, `vet-gui =
+  vet.gui.__main__:main`; `python -m vet` also works. Dependencies are
+  `typer`, `rich`, `pyyaml` and `httpx`; optional GUI extra `tkinterdnd2`.
+
+### 6.13 Desktop GUI implementation
+
+- **Launcher (`gui/__main__.py`):** argparse accepts an optional `target`,
+  `--config/-c` and `--version`. `create_root` tries
+  `tkinterdnd2.TkinterDnD.Tk()` and falls back to `tk.Tk()` when the optional
+  drag-and-drop package is missing; missing Tk raises `GuiUnavailableError`.
+  `run_gui` enables Windows DPI awareness (best effort), constructs
+  `VetApp(root, GuiScanService(config_path), drag_drop=..., ...)`, schedules
+  an initial target after 80 ms, runs `mainloop()` and returns 0. Startup
+  `VetError` is printed to stderr, or shown through Windows `MessageBoxW` for
+  the console-less launcher, and exits 3.
+- **Service (`gui/service.py`):** framework-independent scan orchestration
+  described in §5.7. `ScanOutcome.write_html()` creates the reports directory
+  and writes `render_html(report, approval)` as UTF-8; `OSError` becomes
+  `StorageError`.
+- **Presentation helpers (`gui/presentation.py`):** pure functions with no
+  Tk imports: `DropTarget`/`choose_drop_target` (one file only; extracts a
+  file from multiple dropped items and reports ignored items), verdict badge
+  text (adds “(incomplete)” when `complete=False`), title/detail/meta,
+  approval summary, file-type text and reason tone. These are unit tested
+  without a display.
+- **Window (`gui/app.py`):** `ScrollableFrame` plus `VetApp`, with injected
+  service/open-URI for tests. State transitions go through an internal
+  queue: `request_scan` refuses concurrent scans, sets scanning UI, starts
+  the daemon `vet-gui-scan` thread and polls with `root.after`; the UI thread
+  handles the result/error and renders the empty/scanning/error/result states.
+  Closing the window uses the normal close handler. The result view shows
+  verdict badge/title/details/reasons, “Open HTML report”, “Copy SHA-256”,
+  “Choose another file.”, file details (including extension mismatch), the
+  latest approval line and the “Checks (N)” list.
+- **Current boundaries:** no GUI approval action, no provenance/signature
+  sections, no archive child table, no coverage/score, no cancel/progress
+  percentage, no download or archive/snapshot options. `tkinterdnd2` absence
+  degrades to Browse only; Tk failure is reported cleanly.
+
+## 7. Data model, storage and on-disk layout
+
+### 7.1 Model relationships
+
+```text
+Artifact
+  +-- FileTypeInfo          kind, description, extension, mismatch, expected_kind
+  +-- SourceInfo            download provenance OR local_path
+  +-- ProvenanceExpectation human-supplied expectations + source labels
+  +-- SignatureInfo?        enriched from a signature finding
+
+Report
+  +-- Artifact
+  +-- Finding[]             check, severity, status, title, evidence, details
+  +-- PluginRun[]           plugin/tool versions, timing, exit/timeout, worker info
+  +-- Report[] children     archive members, recursively
+  +-- report_schema_version = 2
+
+Approval                    separate row keyed by sha256; scan_id points to a scan
+ToolPin -> tools.lock       source configuration, not a database table
+ToolVerification            audit rows in tool_verifications
+Plugin cache                reputation_cache keyed by (provider, cache_key)
+```
+
+Other model details:
+- `Artifact` fields: `path`, `name`, `size_bytes`, `sha256`, `sha1`, `md5`,
+  `file_type`, `source`, `quarantined`, `expectation`, `signature`,
+  `subject_kind` (currently `"file"` or `"archive_member"`), `parent_sha256`,
+  `container_path`, `depth`.
+- `PluginRun` fields: `name`, `version`, `duration_ms`, `kind`, `tool`,
+  `tool_version`, `signature_db_version`, `tool_verified`, `exit_code`,
+  `timed_out`, `worker_version`, `sandbox_mode`.
+- Timestamps are UTC, truncated to whole seconds; JSON uses trailing `Z`.
+  Loading accepts ISO-8601 with `Z` or offset.
+
+### 7.2 Report JSON shape (schema v2)
+
+Abbreviated example:
+
+```json
+{
+  "report_schema_version": 2,
+  "scan_id": "20261225-101500-a1b2c3",
+  "created_at": "2026-12-25T10:15:00Z",
+  "vet_version": "0.1.0",
+  "verdict": "REVIEW",
+  "complete": false,
+  "reasons": ["INCOMPLETE: virustotal did not produce a complete result: ..."],
+  "artifact": {
+    "path": "...", "name": "example.exe", "size_bytes": 123,
+    "sha256": "...", "sha1": "...", "md5": "...",
+    "file_type": {"kind": "pe-exe", "description": "PE executable", "extension": ".exe",
+                  "extension_mismatch": false, "expected_kind": "pe-exe"},
+    "source": {"local_path": "..."},
+    "quarantined": false,
+    "expectation": {"expected_sha256": "...", "expectation_source": "cli"},
+    "signature": null,
+    "subject_kind": "file", "parent_sha256": null,
+    "container_path": null, "depth": 0
+  },
+  "findings": [
+    {"check": "virustotal", "severity": "low", "status": "incomplete",
+     "title": "...", "evidence": "...", "details": {}}
+  ],
+  "plugins": [{"name": "virustotal", "version": "1.0.0", "duration_ms": 12, "kind": "reputation"}],
+  "children": [],
+  "approval": null
+}
+```
+
+The CLI JSON export adds `approval` at the top level; `Report.to_dict()`
+alone does not include it. `policy_version`, `coverage`, `score`,
+`score_breakdown`, allow/block hits and `rule_id`/`fingerprint` are **not
+present** in the current schema; they are planned Phase 5 additions.
+
+### 7.3 SQLite mapping and transaction boundaries
+
+- A top-level `Report` is one `scans` row plus one `findings` row per parent
+  finding, inserted in a single transaction. JSON columns hold the artifact,
+  reasons, plugin runs and child reports. `verdict`, `complete`,
+  `artifact_sha256`, `target_name` and `created_at` are denormalized columns
+  for history and lookup.
+- `children_json` stores complete child `Report` objects (including their
+  findings/plugins/children); only the root `scan_id` appears in `scans`.
+- `approvals` are independent rows; `scan_id` is informational linkage to
+  the scan that was latest when the approval was recorded; there is no
+  foreign-key cascade from approvals to scans.
+- Tool verifications are audit log rows; they do not gate future scans by
+  themselves. Each scan re-verifies a required tool live before use.
+- The plugin cache is the only path by which plugin code can touch storage;
+  it is scoped to one provider name and only reads/writes expiring cache
+  entries. Plugins never receive `Database`.
+- Migrations are idempotent column additions and a version update. There is
+  no `schema_migrations` table and no down-migration.
+
+### 7.4 On-disk layout and retention
+
+With the repository config (`config/default.yaml`), paths resolve from the
+config directory. With no config file, built-in defaults are relative to the
+current working directory.
+
+```text
+<root>/
+  config/default.yaml                 default config (repo)
+  tools.lock                          pinned tool trust file
+  .vet/
+    vet.db                            SQLite schema v2
+    logs/vet.log                      rotating log (1,000,000 bytes x 3 backups)
+    reports/<scan_id>.html            HTML exports written by the GUI
+  quarantine/
+    files/<sha256>                    stored read-only file
+    meta/<sha256>.json                provenance sidecar
+    .incoming/<uuid>.part             in-progress download (removed on failure)
+    .extracted/<parent_sha>/<nonce>/  successful (or temporarily in-progress) archive trees
+```
+
+Retention rules in the current baseline:
+
+- Quarantined download files and sidecars stay until the user deletes them;
+  repeated download of identical bytes keeps the first stored provenance.
+- Reports stay in SQLite; there is no prune command. `vet history` limits
+  only display; `vet report` loads by ID/prefix.
+- CLI JSON/HTML files go wherever `--output` says; GUI HTML exports go to
+  `.vet/reports/` and are overwritten for the same scan ID.
+- Successful archive extraction trees are left under `.extracted/` with no
+  cleanup job; failed trees are removed immediately.
+- Logs rotate by size (three backups); there is no retention job beyond that.
+- No database backup/restore or permission-check feature is implemented yet
+  (plan Phase 7).
+
+### 7.5 Artifact lifecycle
+
+| Stage | Identity / location | What is recorded | What can change it |
+| --- | --- | --- | --- |
+| Local intake | Original path, read-only | SHA-256/1/MD5, type, `SourceInfo.local_path` | File could change after hashing; guarded by TOCTOU checks or `--snapshot` |
+| Snapshot | `quarantine/files/<sha256>` | Verified size + SHA-256, `quarantined=True` | Immutable relative to the scan (quarantine ACL/read-only), no re-hash |
+| Download | `quarantine/files/<sha256>` | URL, redirect hops, final URL/domain, content type, download time | Immutable for scanning; sidecar retained |
+| Archive member | `.extracted/<parent_sha>/<nonce>/...` | Parent SHA-256, container path, depth, empty expectation/source | Re-scanned as child; parent report embeds it |
+| Stored report | SQLite `scans` + `findings` | Verdict, completeness, reasons, findings, runs, children, schema version | Append-only in practice; no update API; not tamper-evident |
+| Approval | SQLite `approvals` | Exact SHA-256, note, timestamp, scan ID | Append-only; latest attached at render time; verdict unchanged |
+
+## 8. Fail-closed failure catalogue
+
+Verdict effects below assume there are no other findings; a stronger finding
+can still dominate (for example, any HIGH/CRITICAL finding rejects). “Complete”
+is the `Report.complete` value contributed by the listed outcome.
+
+| Condition | Result | Complete | Net effect (alone) | Where |
+| --- | --- | --- | --- | --- |
+| No findings at all | `REVIEW`, no finding reasons beyond “No checks produced a result” | `False` | REVIEW | `core/risk.py` |
+| Built-in plugin raises | `LOW INCOMPLETE` “Plugin failed to complete” | `False` | REVIEW | `core/pipeline.py` |
+| Plugin returns `[]` | `LOW INCOMPLETE` “Plugin returned no findings” | `False` | REVIEW | `core/pipeline.py` |
+| Invalid `metadata.execution` | `LOW INCOMPLETE` “Plugin has an invalid execution class” | `False` | REVIEW | `core/pipeline.py` |
+| External metadata wrong/no `requires_tool` | `LOW INCOMPLETE` “External plugin is not configured for worker execution” | `False` | REVIEW | `core/pipeline.py` |
+| Required tool not trusted (built-in or external) | `LOW INCOMPLETE` “Skipped: required tool '<tool>' is not trusted” | `False` | REVIEW | `core/pipeline.py` |
+| `tools.lock` missing/invalid while a tool-requiring plugin runs | Tool unavailable; plugin `LOW INCOMPLETE` with “Trust store unavailable: ...” | `False` | REVIEW | `core/pipeline.py` → `trust/verifier.py` |
+| External `build_worker_request`/`worker_command` raises | `LOW INCOMPLETE` “External plugin failed to build a worker request” | `False` | REVIEW | `core/pipeline.py` |
+| Worker timeout, crash, non-zero exit, malformed/empty/failed-`ok` output, overflow | `LOW INCOMPLETE` “External scanner worker failed” (details include `timed_out`, `exit_code`) | `False` | REVIEW | `scanners/worker.py` → `core/pipeline.py` |
+| Worker returns zero findings | `_parse_response` turns it into `ok=False`; parent emits `LOW INCOMPLETE` “External scanner worker failed” with evidence “Worker returned no findings; an empty result is treated as incomplete.” | `False` | REVIEW | `scanners/worker.py` → `core/pipeline.py` |
+| In-place file changes or becomes unreadable during scan | Single `LOW INCOMPLETE` `check="integrity"`; all findings, runs and children discarded | `False` | REVIEW | `core/pipeline.py` |
+| Archive expansion requested on non-archive | `INFO COMPLETE` “Not an archive” | `True` | none | `core/pipeline.py` |
+| Archive `depth >= max_depth` | `LOW INCOMPLETE` “Archive nesting depth limit reached” | `False` | REVIEW | `core/pipeline.py` |
+| Extraction directory creation fails | `LOW INCOMPLETE` “Archive extraction directory could not be created” | `False` | REVIEW | `core/pipeline.py` |
+| Unsafe archive (traversal, absolute/drive/ADS/backslash, symlink/hardlink/special, duplicate, limit exceeded) | `HIGH COMPLETE` “Unsafe archive rejected”; tree removed | `True` | REJECT | `intake/archive.py` → `core/pipeline.py` |
+| Unsupported/encrypted/corrupt archive (7z, RAR, non-tar compressed, ZIP encryption, bad data) | `LOW INCOMPLETE` “Archive could not be safely unpacked”; tree removed | `False` | REVIEW | `intake/archive.py` → `core/pipeline.py` |
+| Archive member cannot be hashed/read, or its scan raises | `LOW INCOMPLETE` aggregate finding for that member | `False` | REVIEW | `core/pipeline.py` |
+| Child archive report aggregation | See §5.4 table: `HIGH COMPLETE`, `HIGH INCOMPLETE`, `LOW INCOMPLETE`, `MEDIUM COMPLETE` or `INFO COMPLETE` | Inherited from child | Worst child / incomplete | `core/pipeline.py` |
+| VirusTotal disabled or missing API key | `LOW INCOMPLETE` | `False` | REVIEW | `scanners/virustotal.py` |
+| VirusTotal 404 / no record | `LOW INCOMPLETE` (cached as `found=false` for the no-record TTL) | `False` | REVIEW | `scanners/virustotal.py` |
+| VirusTotal 401/403/429/5xx/network error or malformed 200 | `LOW INCOMPLETE`; malformed/current-failure responses not cached as clean | `False` | REVIEW | `scanners/virustotal.py` |
+| Checksum expectation missing | `LOW INCOMPLETE` | `False` | REVIEW | `scanners/artifact.py` |
+| Checksum matches / differs | `INFO COMPLETE` / `CRITICAL COMPLETE` | `True` | none / REJECT | `scanners/artifact.py` |
+| Authenticode inspector unusable (`""`, `Unsupported`, `Error`, `UnknownError`) or no expected publisher with `Valid` | `LOW INCOMPLETE` | `False` | REVIEW | `scanners/artifact.py` |
+| Authenticode `NotSigned` | `MEDIUM COMPLETE` | `True` | REVIEW | `scanners/artifact.py` |
+| Authenticode publisher mismatch or any non-`Valid`, non-`NotSigned` status | `CRITICAL COMPLETE` | `True` | REJECT | `scanners/artifact.py` |
+| Detached signature valid / invalid or identity mismatch / unavailable or missing | `INFO COMPLETE` / `CRITICAL COMPLETE` / `LOW INCOMPLETE` | `True` / `True` / `False` | none / REJECT / REVIEW | `scanners/artifact.py` |
+| Bad YAML config, invalid expectation, unknown plugin, download failure, lockfile error in `vet tools`, storage failure | Operational `VetError`; CLI stderr `Error: ...`, exit 3; no report for that run | n/a | exit 3 | `cli/output.py` and commands |
+| Extension/magic mismatch | Display flag only (`FileTypeInfo.extension_mismatch`); **not a finding** | n/a | none | `intake/filetype.py`, renderers |
+
+Two kinds of failure must stay distinct:
+
+1. **A check failed or was unavailable.** It produces an `INCOMPLETE`
+   finding, the report is stored, and the verdict is usually `REVIEW` (or
+   `REJECT` if a HIGH/CRITICAL finding is present). A broken check never
+   aborts the whole scan.
+2. **The operation itself failed** (`VetError`: config, expectation,
+   download, lockfile in tools commands, unknown plugin, storage, absent
+   target). The command prints a clean error and exits 3. In `download`, a
+   successful quarantine commit can exist even if the later scan fails
+   operationally; the artifact is not silently deleted. Unexpected non-
+   `VetError` exceptions are bugs and are allowed to surface as tracebacks.
+
+## 9. Security model, residual risks and non-goals
+
+### 9.1 Trusted computing base in brief
+
+The canonical list and rationale are in
+[`docs/trusted-computing-base.md`](trusted-computing-base.md). In summary,
+`vet` trusts:
+
+- the Windows user account/access control, OS process and Job Object
+  mechanisms, OS certificate stores and PowerShell Authenticode reporting;
+- TLS via `httpx`/Python `ssl`/the CA bundle, and Python `hashlib`;
+- Python's `zipfile`/`tarfile` parsing combined with vet's streaming safe
+  extractor;
+- SQLite and the local files under `.vet/`;
+- vet's own core code and first-party built-in plugins (`dummy`,
+  `virustotal`, `artifact`, `archive`);
+- pinned external tools, but only after every `tools.lock` check passes;
+- `tools.lock` as reviewed configuration, and the worker boundary as a
+  process boundary (not an OS sandbox);
+- the current user's local `gpg`/`minisign`/`cosign` executables and keyring
+  for detached signature verification (an explicit residual risk).
+
+Artifact bytes, filenames/extensions, archive members, server responses,
+VirusTotal results, detached-signature claims without an expected identity,
+and human-supplied expectations are not trusted as proof of safety. Popularity
+is never evidence.
+
+### 9.2 Residual risk register
+
+| Residual risk | Current behavior | Consequence | Tracking / next step |
+| --- | --- | --- | --- |
+| Worker is process-isolated, not OS-sandboxed | Same non-admin user, fresh cwd, allowlisted env, timeout, output cap, process-tree termination; no DB/API key | A compromised external tool can still read user files and reach the network | Plan Phase 1/6.2: AppContainer, restricted token or low-privilege account; recorded in TCB |
+| Detached verifiers from `PATH`, unpinned, not worker-routed | `gpg`/`minisign`/`cosign` invoked directly, inheriting the full process environment and local keyring | A tampered verifier/keyring can report a false `valid`; not a sandboxed trust boundary | Pin verifiers and route through worker in later hardening; TCB lists it |
+| PowerShell inspector inherits full process environment | Invoked with encoded command and timeout; `VET_INSPECT_PATH` carries the target path | Environment-level interference and certificate-store compromise affect results | Same-user threat bounds; no OS sandbox |
+| Local state is not tamper-evident | `.vet/vet.db`, logs, reports, `tools.lock`, `config/default.yaml`, `.venv` are same-user writable; SQLite has no signing/audit chain | A same-user attacker can alter trust pins, reports, DB rows or verifier binaries | OS ACLs only today; backup/restore and permission checks are Phase 7 |
+| Downloads allow private/loopback/metadata hosts | HTTPS + host + no credentials enforced; no SSRF block | Intended for a user-supplied URL on the local machine; unsafe if embedded as a service fetching untrusted URLs | Accepted limitation in README/plan §6.2; do not expose as a service |
+| URL metadata in logs/reports | Query/fragment/userinfo redacted in download/VT paths; host, path and quarantine location are logged/recorded | Local log/report readers can see which hosts/files were inspected | Accepted/documented; do not put secrets in URLs |
+| VirusTotal hash disclosure and cache staleness | Only SHA-256 sent; no per-file confidential skip; local TTL cache | VirusTotal learns the hash; reputation can be stale within TTL | Phase 3B: confidential marker, skip recorded as INCOMPLETE; generic cache keys |
+| Archive resource limits are per archive/member | Entry/total/ratio/depth limits and streaming checks; no global wall-clock/total scan budget; successful `.extracted` trees accumulate; only ZIP/tar | Crafted multi-archive inputs can still consume time/disk; 7z/RAR/encrypted/corrupt remain INCOMPLETE | Add global budget/cleanup later; do not treat unsupported archives as clean |
+| Non-Windows hosts lack Authenticode | `inspect_pe_windows` returns `Unsupported` | Artifact or tool signature checks fail closed (INCOMPLETE) outside Windows | Windows-first product; document as expected |
+| Release page and expectations are human input | URL shape validated, never fetched; checksum/signature expectations come from CLI/manifest | Wrong or malicious expectations can produce false assurance/REJECT | Clearly labeled in UI/reports; no “official domain” inference |
+| Dependencies and verifier binaries are not hash-locked | `pyproject.toml` uses version ranges; `.venv` is trusted; detached verifiers unpinned | Local dependency/binary tampering affects trust | Review dependencies deliberately; future pinning |
+| Approvals are unauthenticated and mutable by the local user | Append-only CLI rows, exact SHA-256, required note, REJECT needs `--force`, verdict unchanged, latest attached at render time | A local writer can insert/alter approvals or DB; re-rendering old reports shows newer approval | No signatures/auth on approvals; SQLite not protected; plan Phase 7 backups/permissions |
+| Coverage and weighted policy are absent | `evaluate` uses hard severity/status rules; no required-plugin set, `coverage`, score, allow/blocklists | `--plugin dummy` or a clean VT-only check can yield PASS; no partial-coverage state | Phase 5; until then read PASS as “checks that ran” |
+| Extension mismatch is display-only | Stored in `FileTypeInfo`, rendered in terminal/HTML/GUI, not turned into a Finding | A renamed executable can show PASS if the checks that ran found nothing | Make it a finding in a later policy/Phase 5 change if desired |
+| GUI is read/scan only | No approval action, no provenance/signature/archive child display, no cancel, no downloads/archives | GUI is a convenience view over the same core, not a full policy console | Plan §6.1 items |
+| No real detection engines are integrated yet | Plugins are `dummy`, `virustotal`, `artifact`, `archive`; Defender is pinned but has no adapter | Current scans rely on reputation + provenance + archives, not local AV/YARA | Phase 3A/3B; exit test for Phase 3 not met |
+
+### 9.3 Non-goals and explicit constraints
+
+- `vet` never executes, installs, builds or runs package scripts from an
+  artifact, repository or archive member.
+- `vet` never uploads artifact bytes to VirusTotal or another lookup service;
+  only the SHA-256 is sent for VirusTotal lookups.
+- `vet` is not a sandbox for untrusted software and not a proof-of-safety
+  oracle. `PASS` never justifies skipping real-time protection, backups,
+  least-privilege execution or a VM for unvetted software.
+- `vet` does not protect against a compromised OS, administrator, same-user
+  attacker, malicious Python runtime/venv, or compromised certificate store.
+- Dynamic analysis, package/repo intake, weighted policy, allow/blocklists,
+  download monitoring, rescan jobs and an OS sandbox are later phases, not
+  hidden parts of the current system.
+
+## 10. Extension guide
+
+### 10.1 Adding a built-in plugin
+
+Built-in plugins are first-party TCB code. Follow the README's “Adding a
+plugin” section and the plan's Phase 6.3 test expectations.
+
+1. Implement `ScannerPlugin` in `src/vet/scanners/<name>.py` with a
+   `PluginMetadata`. Choose `kind` (`check`, `scanner`, `reputation`,
+   `static`, `archive`, `provenance`), set `default_enabled=False` unless it
+   is safe to run on every scan, and leave `execution="builtin"` only for
+   reviewed code that truly belongs in-process.
+2. Register the metadata in `available_plugins()` and a builder in
+   `_BUILDERS` in `src/vet/scanners/registry.py`. Use
+   `build_builtin_plugin` only for internal auto-enablement.
+3. Implement `run(artifact) -> list[Finding]`. Always return at least one
+   finding, mark every uncertainty `INCOMPLETE` (usually `LOW`), put
+   machine-readable evidence in `details`, and never decide a verdict or open
+   the database. The only optional storage handle is `self.cache`.
+4. If the plugin needs an external tool, do **not** run it in-process: make
+   the plugin an external adapter (§10.2), or declare `requires_tool` so the
+   core verifies it first. Remember that built-in `requires_tool` still runs
+   in-process after verification.
+5. Bump `metadata.version` for behavior changes and add tests: clean fixture,
+   detection/positive fixture, malformed/unavailable cases, timeout/crash
+   behavior (for external adapters), and severity/status mapping.
+6. Update README, this architecture document's §6/§11, the requirement
+   checklist when a phase item completes, and (if needed) the Chinese guide.
+
+### 10.2 Adding an external scanner adapter
+
+1. Subclass `ExternalScannerPlugin` with `execution="external"` and
+   `requires_tool="<name in tools.lock>"`, for example:
+
+   ```python
+   class MyScanner(ExternalScannerPlugin):
+       metadata = PluginMetadata(
+           name="myscanner", version="1.0.0", description="...",
+           kind="scanner", default_enabled=False,
+           execution="external", requires_tool="myscanner",
+           timeout_seconds=60.0,
+       )
+
+       def build_worker_request(self, artifact: Artifact) -> dict:
+           return {
+               "protocol": 1,
+               "adapter": "myscanner",
+               "artifact": {"path": artifact.path, "sha256": artifact.sha256},
+               "tool": self.metadata.requires_tool,
+               "options": {},
+               "timeout_seconds": 60.0,
+           }
+   ```
+
+   Keep the request JSON-serializable and free of secrets. `worker_command`
+   defaults to `[sys.executable, "-m", "vet.scanners.worker"]`; override only
+   in tests or a deliberately different trusted launcher.
+2. Implement the adapter function inside `scanners/worker.py` and register it
+   in `ADAPTERS` (the current only adapter is `selftest`). The worker must
+   return the protocol response with at least one finding on success and a
+   non-zero/`ok=false`/error outcome when the tool fails. The parent forces
+   `check=adapter`, so adapter findings cannot pretend to come from another
+   check.
+3. Pin the tool in `tools.lock` with the right method (`authenticode` or a
+   detached method), version, SHA-256, expected signer/identity, complete
+   seven-field checklist, evidence and `approved_at`. Add/verify the tool's
+   verification record under `docs/tool-verification/` and the re-pin steps
+   in `docs/tool-repin-runbook.md`.
+4. Register the plugin in `available_plugins()`/`_BUILDERS` (with
+   `default_enabled` decided by policy). Verify the tool through
+   `vet tools verify` and test fake-worker clean/detected/timeout/crash/
+   malformed/empty/flood cases, untrusted-tool gating, missing-tool
+   behavior, environment isolation and the metadata captured in
+   `PluginRun`.
+5. Remember the boundary: the worker is process-isolated as the same user,
+   not an OS sandbox; until sandboxing exists, state that in docs and avoid
+   claiming otherwise.
+
+### 10.3 Adding or changing a verification method
+
+- Extend `trust/models.py` method constants/validation, `_TOOL_KEYS` and
+  `_parse_tool` in `trust/lockfile.py`, and the verification dispatch and
+  priority table in `trust/verifier.py`.
+- Reuse `trust/authenticode.py` or `trust/signatures.py` rather than calling
+  a tool ad hoc from a plugin. `TrustManager` must remain the single
+  verification path so scan gating and `vet tools` cannot diverge.
+- Unknown methods must keep failing closed. A hash-only method must stay
+  explicitly weak and cannot pretend to establish publisher identity.
+- Add lockfile parser tests, per-check pass/fail tests, priority/status tests,
+  reason text tests and a re-pin/verification document.
+
+### 10.4 Adding reports, commands or GUI views
+
+- New renderers consume `Report` (and optional `Approval`) only; keep
+  escaping and “no scripts/external resources” for HTML, and Rich `Text` for
+  terminal dynamic data.
+- New CLI commands validate report/format options up front, catch `VetError`
+  through `fail`, preserve the 0/1/2/3 exit contract, keep stdout clean for
+  machine output and keep verdict logic in the core.
+- New GUI views call `GuiScanService`/core services and render results; they
+  must not write SQLite or approve automatically. Keep pure presentation
+  helpers free of Tk imports for unit tests.
+- If a new field belongs in the persisted report, bump
+  `REPORT_SCHEMA_VERSION`, add an idempotent SQLite migration and update
+  serialization/round-trip tests, HTML/terminal outputs and the golden-report
+  gap noted in §12.
+
+### 10.5 Rules of thumb
+
+- Fail closed: when unsure, return `INCOMPLETE` with evidence, not a clean
+  result.
+- Never let a plugin return a verdict, touch approvals/scans/findings tables
+  or run arbitrary third-party code in-process.
+- Never execute or upload the artifact; never infer trust from popularity,
+  filenames, domains or a valid signature alone.
+- Preserve the exact-SHA-256 identity from intake through storage, approvals
+  and reports.
+- Treat versions, tools, checklists and reports as evidence that must be
+  recorded, reviewed and tested. Default to `default_enabled=False` for
+  new opt-in checks.
+
+## 11. Requirement traceability and roadmap
+
+### 11.1 Requirement-plan to implementation map
+
+The requirement document is
+[`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md).
+It remains the authority for requirements and phase gates; this table maps
+each area to where it is realized and its actual status.
+
+| Plan section | Implementation and architecture location | Status | Note |
+| --- | --- | --- | --- |
+| §1 Purpose and invariants | §2.2, §2.3, §9; `core/risk.py`, `core/pipeline.py`, `scanners/worker.py`, `trust/verifier.py` | **Implemented**, with one planned exception | The fail-closed, core-ownership, no-execution/no-upload, exact-SHA-256 and least-privilege rules are enforced. The §1 coverage rule (`coverage=partial`, capped REVIEW, not approvable) is **not implemented**; see §2.4. |
+| §3.1 Components | §4.1–§4.3 | **Implemented** | CLI, GUI, intake, pipeline, built-in plugins, external tools boundary, external services and artifacts all exist in the listed layers. |
+| §3.2 Plugin contract | §6.3, §6.5, §6.6, `scanners/base.py`, `registry.py` | **Implemented** | Deep-copied findings, forced enum values, empty→INCOMPLETE, exception→INCOMPLETE, no DB handle, namespaced cache, external adapters routed to worker, third-party in-process loading disabled. `applicability` metadata exists but policy does not enforce it yet. |
+| §3.3 External scanner worker | §6.8, `scanners/worker.py` | **Implemented** boundary; **Partial** overall | Protocol, allowlisted environment, temp cwd, timeout, output cap, process-tree termination and response validation are implemented and tested. Only the `selftest` adapter exists; no real scanner adapter. OS sandboxing is an explicit residual risk. |
+| §3.4 Data flow | §5.1–§5.5, §7.1 | **Implemented** with current coverage limits | The flow CLI/GUI → intake → pipeline → findings → evaluate → report → SQLite/rendering is the actual code path. The plan's “required plugin set, coverage, policy score” step is planned. |
+| §4.1 Artifact and provenance | §7.1, `core/models.py`, `intake/expectations.py`, `scanners/artifact.py` | **Implemented** with a model adaptation | `SourceInfo` and `ProvenanceExpectation` are separate typed objects on `Artifact` rather than one combined `Artifact.provenance`. `package`/`repo` objects and subject kinds are not built yet. Signature records and archive member fields exist. |
+| §4.2 Report and findings | §7.1–§7.2, `core/models.py` | **Partial** | Implemented: `report_schema_version`, `Report.children`, `PluginRun` tool/signature/exit/timeout/worker/sandbox fields. Not implemented: `policy_version`, `coverage`, `score`, `score_breakdown`, `allowlist_hits`, `blocklist_hits`, `Finding.rule_id`, `Finding.fingerprint`. |
+| §4.3 New tables | §6.10, `storage/db.py` | **Partial** | Present: `schema_meta`, `scans` (with `children_json`), `findings`, `approvals`, `reputation_cache`, `tool_verifications`, `kv`. Not present: `hash_decisions`, `rescan_jobs`, `rescan_runs`, `archive_children`, `schema_migrations`. `kv` has no product use yet. |
+| §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 2; SQLite migrates v1→v2 idempotently; old rows default `children_json='[]'` and `verification_method='authenticode'`. `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
+| §5 Phases | §11.2 | Mixed | Phases 0-2 delivered; later phases partial/planned. |
+| §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Partial** | Delivered early: drag/drop with Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, same core pipeline. Pending: provenance/signature/coverage/score/archive-child display, approval action, progress/cancel, full launcher test matrix. |
+| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, quarantine ACLs, HTML escaping, SSRF limitation documented, hash-only VT lookup. Pending: per-file confidential marker, OS sandbox, pinned worker/detached verifiers, dependency pinning, DB/quarantine permission checks. |
+| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode/live pin tests exist and skip off-platform; Tk tests skip when Tk cannot start. CI matrix and some golden/deterministic tests are pending. |
+| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Partial / in sync** | README, TCB, runbook and tool records reflect Phase 1/2. The Chinese guide is a dated snapshot (see §1.3) and still needs a separate update. This architecture document was added as the implementation companion and should be kept in sync per §13.3. |
+| Phase 6.4 cross-cutting | §10, §12, §13 | **Implemented** for current code | New plugin/adapter/trust/report guidance and documentation sync rules are captured here. |
+
+### 11.2 Phase status
+
+| Phase | Status | What exists now | What remains / gate note |
+| --- | --- | --- | --- |
+| Phase 0: Foundations | **Complete** | Package layout, Typer CLI, models, plugin interface, SQLite v2, config/logging, quarantine, dummy check, tests/Ruff baseline. | Exit tests met. |
+| Phase 1: Trust management and execution boundary | **Complete with documented residual** | Trusted/pending states, `tools.lock` v1, checklist, Defender pin, `tools list`/`verify`, built-in/external trust classes, worker subprocess, generalized methods (`authenticode`, `gpg`, `minisign`, `cosign`, weak `sha256-pin`), re-pin runbook, worker-boundary tests. | OS-level sandbox is not implemented and is recorded as a residual risk in the TCB; worker is process-isolated as the same user. |
+| Phase 2: Intake, provenance and artifact verification | **Complete with documented limits** | HTTPS/manual redirects/size limits/quarantine, expectations CLI + manifest, checksum, Authenticode for artifacts, detached GPG/minisign/cosign, safe ZIP/tar recursion with limits, TOCTOU re-hash, snapshot, CLI `--scan-archives`, child report aggregation, schema v2. | Only ZIP/tar; 7z/RAR/encrypted/corrupt are INCOMPLETE. Detached verifier binaries are not yet pinned/worker-routed. |
+| Phase 3A: Local scanning engines | **Not started** | Pinned Defender `MpCmdRun.exe` in `tools.lock`; generic worker boundary is ready. | No shared scanner-adapter framework, no Defender/ClamAV/YARA wrappers, no EICAR two-engine integration test. |
+| Phase 3B: Reputation | **Partial** | VirusTotal hash-only lookup, cache/TTLs, local throttle, `Retry-After`, strict validation, fail-closed errors. | Per-file confidential skip, MalwareBazaar, OSV, generic provider cache keys/versioning still pending. |
+| Phase 3C: Package and repo provenance | **Not started** | None. | No `vet package`/`vet repo`, registry/repo intake, package provenance. |
+| Phase 4: Advanced static analysis | **Not started** | None. | No capa/FLOSS/DIE, source scanning, dependency/SBOM/Grype, custom YARA/Semgrep rules or fixtures. |
+| Phase 5: Risk engine, policy and reports | **Partial** | Severity normalization, hard rules, separate `complete`, `vet approve`, `vet history`, terminal/JSON/HTML reports with versions/timestamps/reasons, report schema version 2. | No weighted score/policy, allow/blocklists, full-coverage PASS guard (`coverage=partial`), `policy_version`, `score_breakdown`, `rule_id`/`fingerprint`, scoped suppression, deterministic-score golden tests or golden JSON/HTML reports. |
+| Phase 6: Dynamic analysis | **Not started** | None. | Deferred until Phases 0-5 are stable; no VM harness/network capture/fake internet. |
+| Phase 7: Automation, rescanning and hardening | **Not started / early partial** | Optional desktop GUI delivered early. | No Downloads-folder monitor, scanner/signature update scheduling, rescan jobs/runs, notifications, backup/restore/permission checks or CI matrix. |
+| §6.1 GUI | **Partial** | Working scan UI delivered early (see §6.13). | Presentation of new Phase 1/2 data and approval/progress/cancel items pending. |
+
+### 11.3 Implementation deltas and known stale plan items
+
+- **Coverage rule:** §1/Phase 5 asks for full-coverage PASS semantics; current
+  PASS only reflects the checks that ran. Treat this as a security-relevant
+  open item, not a wording nuance.
+- **`report_schema_version`:** already implemented even though the Phase 5
+  bullet that groups it with `policy_version`/coverage/score is still
+  unchecked. The other three fields are absent.
+- **Provenance model:** the code uses separate `SourceInfo` (where bytes came
+  from) and `ProvenanceExpectation` (what the human supplied) instead of one
+  `Artifact.provenance` object. This keeps observed source separate from
+  unverified expectations.
+- **Children storage:** archive children are embedded in
+  `scans.children_json`; the plan's `archive_children` table does not exist.
+- **Approval rendering:** approvals are not part of `Report`; they are
+  attached from the latest approval row by SHA-256 at read/presentation time.
+- **Defender:** the pin exists but no plugin calls `MpCmdRun.exe`; the Phase 3
+  exit test is therefore not met.
+- **Detached signatures:** verification is implemented directly by
+  `ArtifactProvenancePlugin` using `trust/signatures.py`, not through the
+  worker; `gpg`/`minisign`/`cosign` are resolved from `PATH`.
+- **Plan checklist ticks:** the plan is a working requirements document, and
+  some checkboxes (for example parts of §6.2) were not ticked as behavior
+  landed. Use the code/tests, README, TCB and this document for current
+  status, then update the checklist separately.
+- **Old plan:** `vet build plan and checklist.md` is the original plan and
+  Sprint 1 note; the “new” plan is the active requirement document.
+
+The dependency order for remaining work stays as the plan's §7: detection
+adapters first, then reputation/package work, static analysis, policy, and
+automation, with OS sandboxing as a cross-cutting hardening gate.
+
+## 12. Verification and test map
+
+### 12.1 Commands and baseline
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\ruff.exe check .
+```
+
+The recorded baseline at this document's date is **749 passed, 1 warning**
+(Windows 11, CPython 3.12.10) with Ruff clean. The warning is intentional in
+the test suite (invalid-input/expected-warning path), not a failed check.
+These commands were not re-run for this documentation-only change. Follow
+the README Development section for the environment.
+
+### 12.2 Test architecture
+
+- Unit tests use synthetic files created in temporary directories, fixed or
+  injected clocks (`clock`, `now_fn`), fake inspectors/signature verifiers,
+  fake worker runners and fake HTTP transports. No test requires a live
+  network or executes a real artifact.
+- Integration tests drive the real Typer CLI through its test runner and the
+  real `ScanEngine`/`Database` against temporary config/quarantine paths.
+- GUI service tests run the real service with the core; GUI app tests use a
+  hidden Tk root (shared) and skip if Tk cannot be created. Presentation
+  helpers are tested without Tk.
+- Windows-specific tests cover PowerShell Authenticode inspection and pinned
+  tool verification; they skip on other platforms. The worker-boundary tests
+  exercise the child process and the allowlist without a real external
+  scanner.
+
+### 12.3 Test file map
+
+| Area | Unit tests | Integration tests and focus |
+| --- | --- | --- |
+| Models, verdict rules | `test_models.py`, `test_risk.py` | Schema round-trips, severity/status coercion, no-findings REVIEW, reject dominance, completeness/reason formatting |
+| Config, logging, errors | `test_config.py` | YAML/env precedence, path resolution, redaction, validation failures |
+| Hashing, file type | `test_hashing.py`, `test_filetype.py` | Streaming hashes, magic detection, text heuristic, extension mismatch flags |
+| Expectations and manifests | `test_expectations.py` | YAML keys/unknown keys, CLI override, signature-type rules, validation before scan/network |
+| Download and quarantine | `test_download.py`, `test_quarantine.py` | HTTPS/redirects/size caps, error cleanup, URL redaction, duplicate/repair, sidecar rollback, ACL behavior (platform-gated) |
+| Archive extraction and recursion | `test_archive.py` | Traversal/absolute/drive/ADS/symlink/hardlink/duplicate/encrypted/zip-bomb/depth/size cases, partial tree cleanup, nested aggregation |
+| Pipeline and TOCTOU | `test_pipeline.py`, `test_pipeline_phase2.py` | Plugin selection/order, auto `artifact`, integrity invalidation, snapshot, archive children, signature enrichment, schema v2 |
+| Plugin boundary and worker | `test_plugin_boundary.py`, `test_worker.py` | Trust classes, no DB/API-key leakage, untrusted tool never starts worker, timeout/crash/malformed/empty/flood, environment/cwd, protocol validation |
+| Provenance plugin | `test_artifact_provenance.py` | Checksum match/missing/mismatch, Authenticode status mapping/publisher match, detached valid/invalid/identity mismatch/unavailable, signature info details |
+| Tool trust | `test_trust.py`, `test_trust_methods.py`, `test_lockfile.py`, `test_signatures.py` | Strict TOML validation, Authenticode 9-check behavior, generalized methods, weak hash-only labeling, per-check failures/priority, detached verifier status parsing |
+| Storage | `test_storage.py`, `test_storage_migration.py` | Save/get/list/history, cascade, approvals latest, cache TTL, tool verification audit, v1→v2 migration idempotency, storage error translation |
+| Reporting | `test_reporting.py`, `test_reporting_phase2.py` | Terminal/HTML escaping, sections, children flattening, JSON schema v2 round-trip, approval overlay, no raw HTML injection |
+| VirusTotal | `test_virustotal.py` | No upload path, hash-only request, disabled/missing key, 404/401/403/429/5xx/network/malformed, cache/TTLs, throttle/backoff, severity mapping |
+| GUI helpers and service | `test_gui_presentation.py` | Drop target selection, badge/title/detail/meta, approval summary, file-type text, reason tone; `test_gui_service.py` runs the pipeline and HTML export |
+| GUI window | — | `test_gui_app.py`: hidden-root drop/browse/scan/render/error/actions, no concurrent scan, HTML open path, fallback behavior |
+| CLI commands | — | `test_cli_scan.py`, `test_cli_download.py`, `test_cli_reports.py` (report + history), `test_cli_approve.py`, `test_cli_provenance.py`, `test_cli_gui.py`, `test_cli_tools.py` |
+| Windows-specific | — | `test_windows_authenticode.py` (PowerShell inspector and live Defender pin verification; skipped off Windows) |
+
+### 12.4 Gaps and what to test when changing code
+
+Not yet covered or only partially covered: live Defender/ClamAV/YARA
+adapters (not built), real malicious-sample detections, EICAR two-engine
+integration, deterministic weighted-score/golden report tests, CI on
+Windows and Linux, backup/restore and permission checks, and GUI scenarios
+for data not yet displayed (provenance, signature, archive children).
+
+When changing behavior, run the full suite and Ruff, then add or update tests
+at the lowest layer that can prove the rule, plus an end-to-end CLI/GUI test
+when the user-visible contract changes. For a new failure path, assert both
+the finding's severity/status and the resulting verdict/complete/reason; for
+a new worker adapter, assert that an untrusted tool leaves the worker
+unstarted and that leaked environment variables/DB paths are absent.
+
+## 13. Related documents and cross-reference map
+
+### 13.1 Document map
+
+| Document | Audience | Role | Authority / sync state |
+| --- | --- | --- | --- |
+| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-2; user-facing entry point |
+| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, Sprint 1 design snapshot | **Stale snapshot 2026-12-22** at “Sprint 1 + GUI”; see §1.3. Do not use its status lists as current Phase 1/2 truth. |
+| [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; checklists can lag actual code. Now links here from §3 and §6.4. |
+| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-2; update with behavior/schema changes |
+| [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; update when trust assumptions change |
+| [`docs/tool-repin-runbook.md`](tool-repin-runbook.md) | Maintainers/operators | Re-pin procedure when a scanner updates | Update with trust/workflow changes |
+| [`docs/tool-verification/microsoft-defender.md`](tool-verification/microsoft-defender.md) | Maintainers/auditors | Hand-verification evidence for the pinned Defender build | Update when the pin changes |
+| [`config/default.yaml`](../config/default.yaml) | Operators | Default repository configuration | Keep defaults documented in §6.1 |
+| [`tools.lock`](../tools.lock) | Maintainers/auditors | Pinned tool trust anchors | Reviewed like code; never trust by popularity |
+| `vet build plan and checklist.md` | Historical | Original plan and Sprint 1 notes | Historical only |
+
+### 13.2 Chinese guide section map
+
+The guide remains a valid *how-to* reference where it does not contradict
+current behavior; this table points to the current explanation and flags
+where the snapshot is stale.
+
+| Guide section (Chinese) | Topic | Current counterpart in this document | Snapshot note |
+| --- | --- | --- | --- |
+| 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | PASS wording needs the §2.4 coverage caveat |
+| 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | §2.3 “尚未实现” list is outdated for Phases 1/2 |
+| 3 (总体架构与数据流) | Layered architecture, `scan`/`download` flows | §3, §4, §5.1–§5.2 | Stale baseline: lacks worker, provenance, archives, auto `artifact` plugin, TOCTOU |
+| 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Add schema v2, `children`, expectations/signature, `PluginRun` worker fields |
+| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | Plugin table incomplete (missing `artifact`/`archive`); execution classes/worker absent in snapshot |
+| 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Still Authenticode-only nine-check description; generalized methods and worker gating are current |
+| 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Mostly current; keep the note that scanning a quarantine file directly does not read the download sidecar |
+| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | Add archive config section and schema v2 details if absent |
+| 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Commands gained Phase 2 flags; GUI remains read/scan-only |
+| 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Good operational workflow; note current coverage/limit caveats |
+| 11 (命令参考) | CLI reference | §6.12 | Add expectation flags, `--snapshot`, `--scan-archives`, `--force` semantics as needed |
+| 12 (退出码、stdout/stderr、脚本) | Exit codes and scripting | §6.12, §5.1 | 0/1/2/3 semantics unchanged; usage errors are remapped to 3 |
+| 13 (SQLite 存储与审计记录) | SQLite schema and audit | §6.10, §7.3 | Snapshot may predate schema v2 (`children_json`, `verification_method` migration) |
+| 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Snapshot says archives are not unpacked and omits worker/detached-verifier residuals |
+| 15 (故障排查 FAQ) | Troubleshooting | §8, §9, §12 | Use the failure catalogue for current behavior |
+| 16 (开发、测试与扩展) | Development, tests, extension | §10, §12, §13 | Add worker adapter/trust-method extension path |
+| Appendix A (术语表) | Glossary | §2, §7, §9 | Terms remain valid; add coverage gap, worker, provenance expectation |
+| Appendix B (源码与文档索引) | Source/doc index | §4.2, §13.1 | Add Phase 1/2 modules/docs listed here |
+
+### 13.3 Documentation synchronization matrix
+
+| If you change... | Update at least... |
+| --- | --- |
+| A verdict rule, severity mapping, invariant or PASS meaning | `core/risk.py` tests, README safety/verdict text, TCB if trust assumptions change, this document §2/§8/§11, plan §1/Phase 5, Chinese guide §4/§12/§14 |
+| A plugin or adapter | `scanners/registry.py` and worker `ADAPTERS`, README plugin/VT sections, this document §6/§10/§11/§12, plan checklist and exit-test notes, Chinese guide §5/§16 |
+| A tool pin or verification method | `tools.lock`, tool-verification record, `docs/tool-repin-runbook.md`, TCB, this document §6.7/§9, plan Phase 1, README tool trust section |
+| A schema, report or JSON field | `storage/db.py` migration + version, serialization/HTML/terminal renderers, round-trip/migration tests, this document §7, Chinese guide §13, plan §4 |
+| A CLI command, flag, exit code or stdout contract | README commands/quick start, this document §5/§6.12/§8, Chinese guide §11/§12, integration tests |
+| A security boundary, residual risk or accepted limitation | `docs/trusted-computing-base.md`, README safety notes, this document §3/§9/§11, plan §6.2/§11 exception record, Chinese guide §14 |
+| A phase item completed | Plan checkbox/Current state, README Project status, this document §11, the Chinese guide if it is being maintained |
+
+### 13.4 Final mental model
+
+Think of `vet` as **one narrow waist with guards on both sides**:
+
+- **Before the waist:** entrypoints parse intent; intake turns untrusted
+  bytes and human expectations into a well-defined immutable `Artifact`
+  without executing anything.
+- **At the waist:** `ScanEngine` alone decides which checks may run, guards
+  execution with tool trust and a worker boundary, guards integrity with
+  re-hashing, and coordinates archive recursion; `evaluate()` alone turns
+  the collected findings into a verdict with explicit completeness.
+- **After the waist:** the core stores a versioned report in SQLite, renders
+  it safely with the latest human approval overlaid, and maps the verdict to
+  predictable exit codes. The GUI reuses this same path rather than owning a
+  second decision process.
+
+Everything else — `tools.lock`, the worker protocol, safe extraction,
+quarantine layout, short SQLite transactions, the reporting escaping rules
+and the callable plugin registry — exists to keep that narrow waist
+fail-closed, auditable and hard to bypass. The open items in §9 and
+§11 are deliberate, tracked gaps in that story, not hidden assumptions.
+

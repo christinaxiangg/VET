@@ -13,7 +13,7 @@ Defender's real-time protection enabled.
 
 ## Project status
 
-This repository contains the first sprint and the foundations it needs.
+Phases 0-2 of the revised plan are implemented.
 
 **Working now**
 
@@ -22,36 +22,60 @@ This repository contains the first sprint and the foundations it needs.
 - Desktop GUI (Tkinter): drag a downloaded file onto the window (or use
   Browse) to run the same read-only scan, store the report and show an
   explained verdict; `vet-gui.cmd` launches it without the command line
-- Immutable data model (`Artifact`, `Finding`, `Report`, ...), SQLite storage
-  for scans, findings, approvals, reputation cache, tool verification history
-  and key/value state
+- Immutable data model (`Artifact`, `Finding`, `Report`, `PluginRun`,
+  `Approval`, expectations and signature records), SQLite storage schema v2
+  (idempotent migration from v1) for scans, findings, approvals, reputation
+  cache, tool verification history and key/value state
 - HTTPS-only download with manual redirect recording, size limits, streaming
   hashes and a read-only, hash-addressed quarantine with provenance sidecars
 - Local file intake: SHA-256/SHA-1/MD5, magic-byte file type detection and
   extension-mismatch flags
-- Tool trust: `tools.lock`, Authenticode + version-resource inspection through
-  Windows PowerShell, `vet tools list` / `vet tools verify`, and fail-closed
-  gating of any plugin that declares a required tool
+- Provenance expectations from CLI flags or a YAML manifest (expected SHA-256,
+  publisher, release page, signature file/type and signing identity) recorded
+  in the report; release pages are shown as evidence only, never proof
+- Artifact verification: constant-time checksum comparison, Windows
+  Authenticode for scanned artifacts, and detached GPG / minisign / cosign
+  signatures against an expected identity
+- Safe ZIP and tar (gz/bz2/xz) archive expansion into quarantine with
+  traversal, symlink/hardlink, encrypted, size, entry-count and compression
+  ratio guards; extracted members become recursively scanned child artifacts
+  embedded in the parent report
+- Local TOCTOU protection: re-hash before plugins and after every external
+  plugin (bytes changed means INCOMPLETE), or copy verified bytes into
+  quarantine first with `--snapshot`
+- Plugin trust classes: built-in plugins are TCB and run in-process; external
+  scanner adapters run out-of-process through the worker protocol with an
+  allowlisted environment, temporary working directory, timeout, output cap
+  and process-tree termination; third-party in-process plugin loading is
+  disabled in code
+- Generalized tool trust: `tools.lock` verification methods `authenticode`,
+  `gpg`, `minisign`, `cosign` and explicit weak `sha256-pin`; `vet tools
+  list` / `vet tools verify`, fail-closed gating of any plugin that declares a
+  required tool, and a re-pin runbook
 - Microsoft Defender (`MpCmdRun.exe`) hand-verified and pinned in `tools.lock`
 - VirusTotal hash-only reputation lookup with local caching, rate limiting and
   fail-closed handling of every error path
 - Risk engine with PASS / REVIEW / REJECT, separate `complete` state and
   human-readable reasons
-- Terminal, JSON and self-contained escaped HTML reports
+- Terminal, JSON (report schema v2) and self-contained escaped HTML reports,
+  including supplied expectations, signature summary and flattened archive
+  member results
 - Approvals tied to an exact SHA-256
 
 **Not built yet** (later phases of the plan)
 
 - Defender, ClamAV, YARA, MalwareBazaar, OSV and other scanner plugins
 - `vet package` / `vet repo` commands
-- Archive unpacking, artifact Authenticode/checksum/GPG/cosign verification
 - Weighted scoring, hash allowlist/blocklist, downloads-folder monitor and
   dynamic analysis
-- OS-level sandboxing of plugins (the plugin API withholds database access and
-  verdict control, but plugins run in-process)
+- OS-level sandboxing for external scanners: the worker is process-isolated
+  as the same user, and detached-signature verifier binaries
+  (`gpg`/`minisign`/`cosign`) are not yet pinned in `tools.lock` or routed
+  through the worker
+- GUI presentation of the new provenance, signature and archive child sections
 
-See [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)
-for the full roadmap.
+See [`vet_build_plan_and_checklist_new.md`](vet_build_plan_and_checklist_new.md)
+for the full revised roadmap.
 
 ## Requirements
 
@@ -188,6 +212,16 @@ vet scan .\Downloads\tool-setup.exe
 $env:VET_VIRUSTOTAL_API_KEY = "<your key>"
 vet scan .\Downloads\tool-setup.exe --format html --output .\report.html
 
+# Verify supplied provenance expectations (flags or --manifest file.yaml)
+vet scan .\Downloads\tool-setup.exe --plugin dummy `
+    --expected-sha256 <full-sha256> `
+    --expected-publisher "Example Corporation" `
+    --release-page https://example.com/releases/1.2.3
+
+# Scan an archive safely, or snapshot an unstable local file before scanning
+vet scan .\Downloads\bundle.zip --plugin dummy --scan-archives
+vet scan .\Downloads\tool-setup.exe --plugin dummy --snapshot
+
 # Download over HTTPS into quarantine, record redirects, then scan
 vet download https://example.com/tool-setup.exe --plugin dummy
 
@@ -208,13 +242,57 @@ vet tools verify
 
 ## Commands
 
-### `vet scan <file> [--plugin NAME] [--format terminal|json|html] [--output FILE]`
+### `vet scan <file> [provenance options] [--plugin NAME] [--scan-archives] [--snapshot] [--format terminal|json|html] [--output FILE]`
 
 Inspects a local file **read-only**: the file is hashed and classified in place,
-never copied, moved, modified or executed. Runs the default-enabled plugins
-(currently `virustotal`) unless `--plugin` is given. `--plugin` is repeatable
-and accepts comma-separated names; `dummy` is the opt-in self-check. Reports
-are always stored in SQLite.
+never executed or installed. Runs the default-enabled plugins (currently
+`virustotal`) unless `--plugin` is given. `--plugin` is repeatable and accepts
+comma-separated names; `dummy` is the opt-in self-check. Reports are always
+stored in SQLite.
+
+Provenance and archive options:
+
+- `--expected-sha256 HEX` - expected SHA-256 of the artifact (64 hex chars;
+  mismatch is a hard REJECT, missing leaves the checksum check INCOMPLETE).
+- `--expected-publisher NAME` - expected Authenticode publisher (or with an
+  explicit `--signature-type`); valid-but-different publisher is REJECT.
+- `--release-page URL` - official HTTPS release page to show as supplied
+  evidence. It is never fetched or treated as proof.
+- `--signature FILE` with `--signature-type gpg|minisign|cosign` and
+  `--signing-identity VALUE` (plus `--signing-issuer URL` for `cosign`) -
+  verify a detached signature over the artifact against that exact identity.
+  With `--signature-type authenticode` (or with `--expected-publisher` and no
+  explicit type; no `--signature` file is used), Windows Authenticode is
+  checked instead.
+- `--manifest FILE` - YAML mapping supplying the same fields: `sha256`,
+  `publisher`, `release_page`, `signature`, `signature_type`,
+  `signing_identity`, `signing_issuer`. Unknown keys are rejected. A relative
+  `signature` path is resolved against the manifest directory; CLI values
+  override manifest values field by field. Explicit CLI `--signature` paths
+  are resolved against the current directory.
+- Supplying any expectation automatically adds the built-in `artifact`
+  provenance plugin after the selected plugins; it records checksum,
+  signature expectation, release-page and signature findings and the
+  `Artifact.signature` summary in the report.
+- `--snapshot` first copies the bytes into quarantine while verifying size
+  and SHA-256, then scans that immutable copy. Without it, a local in-place
+  scan re-hashes before plugins and after every external plugin; changed bytes
+  discard all findings and produce only an INCOMPLETE integrity finding
+  (never PASS).
+- `--scan-archives` adds the built-in `archive` plugin (without duplicating
+  it if already selected). ZIP and tar (gz/bz2/xz) archives are unpacked only
+  into a fresh read-only quarantine subdirectory; extracted members become
+  `archive_member` child reports scanned with the same plugins and embedded
+  in the parent report. Unsafe archives (path traversal, absolute/drive paths,
+  links, special files, duplicate names) and size/entry/ratio limit
+  violations are rejected; encrypted, corrupt, unsupported or too-deeply
+  nested archives are INCOMPLETE (REVIEW), never PASS. Depth, entry, size and
+  compression limits live under `archive` in the config.
+
+Expectation options are validated before the file is read or any network call
+is made; invalid values (bad SHA-256, non-HTTPS release page, unknown signature
+type, missing signature file/identity/issuer combination, malformed manifest)
+exit 3.
 
 Exit code is the verdict code (0 PASS, 1 REVIEW, 2 REJECT) or 3 on an
 operational error. Operational errors are printed to **stderr** and leave stdout
@@ -232,12 +310,21 @@ launcher. The process exits 0 after the window closes normally, regardless of
 the verdict shown in the window; it never executes the scanned file, never
 approves it and never prints a verdict to the console.
 
-### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [--format ...] [--output FILE]`
+### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [provenance options] [--scan-archives] [--format ...] [--output FILE]`
 
 Downloads an HTTPS URL into quarantine, hashing while streaming, then scans the
 quarantined artifact with the same pipeline as `vet scan`. `--no-scan` only
 downloads and prints a provenance summary (exit 0 on success); combining it
 with `--format` or `--output` is rejected before any request is made.
+
+`download` accepts the same expectation options as `scan` (`--expected-sha256`,
+`--expected-publisher`, `--release-page`, `--signature`, `--signature-type`,
+`--signing-identity`, `--signing-issuer`, `--manifest`) and `--scan-archives`.
+Expectations are validated before any network request is made; the
+expectations then apply to the quarantined artifact scan, and the binary's
+signature can be checked with Authenticode or a detached signature just like a
+local scan. Quarantined downloads are already immutable, so `--snapshot` is
+not needed.
 
 Download policy:
 
@@ -322,33 +409,56 @@ Windows message box.
 ## How it works
 
 ```text
-artifact ──► plugins (run(artifact) -> list[Finding]) ──► risk engine ──► SQLite report
-                  ▲
-                  └── core verifies any required tool against tools.lock first
+artifact ──► intake / safe archive expansion ──► plugins ──► risk engine ──► SQLite report
+                                                  ▲
+             core verifies any required tool in tools.lock first;
+             external scanners run in the worker, built-ins in-process
 ```
 
 1. **Intake** produces an immutable `Artifact` (path, name, size, SHA-256,
-   SHA-1, MD5, magic-byte file type, provenance).
-2. **Plugins** receive only the `Artifact` and a namespaced expiring
-   `PluginCache`. They cannot decide verdicts or write reports. If a plugin
-   declares `requires_tool`, the pipeline verifies that tool first and skips
-   the plugin as INCOMPLETE unless it is trusted.
-3. **Risk engine** normalizes findings to INFO / LOW / MEDIUM / HIGH / CRITICAL
-   and applies the rules above, producing reasons that explain the verdict.
-4. **Reporting** stores the report in SQLite and renders terminal, JSON or
-   HTML.
+   SHA-1, MD5, magic-byte file type, provenance). Supplied provenance
+   expectations from the CLI or a manifest are recorded on the artifact with
+   their source. With `--snapshot` the verified bytes are copied to quarantine
+   first.
+2. **Provenance and archives.** Supplying any expectation automatically runs
+   the built-in `artifact` plugin: checksum match/mismatch, Authenticode or
+   detached-signature result, and release-page evidence. `--scan-archives`
+   safely expands ZIP/tar archives, scans every member recursively as a
+   child artifact, and embeds children in the parent report; the parent
+   verdict aggregates the worst child result and any incomplete child.
+3. **Plugins** receive only the `Artifact` and a namespaced expiring
+   `PluginCache`. They cannot decide verdicts or write reports. Built-in
+   plugins (`dummy`, `virustotal`, `artifact`, `archive`) are part of the TCB
+   and run in-process. External adapters (`execution="external"`) must
+   declare their pinned tool; the pipeline verifies it against `tools.lock`
+   first, then runs the adapter through the worker subprocess with an
+   allowlisted environment, temporary working directory, timeout, output cap
+   and process-tree termination. Third-party in-process plugin loading is
+   disabled.
+4. **TOCTOU.** For local in-place scans the core re-hashes before plugins and
+   after every external plugin; if the bytes change, all findings are
+   discarded and only an INCOMPLETE integrity finding remains.
+5. **Risk engine** normalizes findings to INFO / LOW / MEDIUM / HIGH / CRITICAL
+   and applies the fixed rules above, producing reasons that explain the
+   verdict.
+6. **Reporting** stores the report (and any archive children) in SQLite and
+   renders terminal, JSON or HTML.
 
-A plugin exception or an empty result is converted to an INCOMPLETE finding
-("fail closed"), never silently treated as clean.
+A plugin exception, worker crash/timeout, malformed/empty worker response or
+an empty plugin result is converted to an INCOMPLETE finding ("fail closed"),
+never silently treated as clean.
 
 ### Adding a plugin
 
 Implement `ScannerPlugin` in `src/vet/scanners/<name>.py` with a
 `PluginMetadata`, then register its metadata and builder in
-`src/vet/scanners/registry.py`. Set `default_enabled=False` for opt-in checks.
-If the plugin shells out to an external tool, set `requires_tool` to the tool
-name in `tools.lock`; the core will not run it until that tool verifies as
-trusted.
+`src/vet/scanners/registry.py`. Built-in plugins are first-party TCB code and
+declare `execution="builtin"`. Set `default_enabled=False` for opt-in checks.
+If the plugin shells out to an external tool, subclass
+`ExternalScannerPlugin` with `execution="external"` and set `requires_tool` to
+the tool name in `tools.lock`; the core will not start the worker until that
+tool verifies as trusted. Arbitrary third-party plugin modules are not loaded
+in-process (there is no registration path for them).
 
 ## VirusTotal hash-only lookup
 
@@ -385,14 +495,36 @@ trusted.
 
 Every external scanner that may influence a verdict must be pinned in
 [`tools.lock`](tools.lock). A pin records the tool name and kind, pinned
-version, SHA-256, path, publisher, signer subject and thumbprint, signature
-type, approval date/author, the seven-question review checklist and evidence.
-The lockfile reader rejects malformed pins: `approved_at` must be an ISO-8601
-timestamp, `signature_type` must be non-empty, and `evidence` must contain at
-least one non-blank note.
+version, SHA-256, path, approval date/author, the seven-question review
+checklist, evidence and the fields for its verification method. The lockfile
+stays at version 1: an entry without `verification_method` keeps the original
+Authenticode pin semantics, and existing entries remain readable.
 
-`vet tools verify` checks all of the following on the live file and marks the
-tool trusted only if **every** check passes:
+| `verification_method` | Required signer/signature fields | Default `signature_type` | Checks run |
+| --- | --- | --- | --- |
+| `authenticode` (default) | `publisher`, `signer_subject`, `signer_thumbprint` | `Authenticode` | `file`, `sha256`, `inspection`, `signature`, `version`, `signer`, `publisher`, `checklist`, `approval` |
+| `gpg` | `signing_identity` (full fingerprint), `detached_signature` | `GPG` | `file`, `sha256`, `signature`, `checklist`, `approval` |
+| `minisign` | `signing_identity` (base64 public key), `detached_signature` | `minisign` | `file`, `sha256`, `signature`, `checklist`, `approval` |
+| `cosign` | `signing_identity`, `signing_issuer`, `detached_signature` | `cosign` | `file`, `sha256`, `signature`, `checklist`, `approval` |
+| `sha256-pin` (weak) | none (hash-only) | `sha256-pin` | `file`, `sha256`, `method`, `checklist`, `approval` |
+
+The lockfile reader rejects malformed pins: `approved_at` must be an ISO-8601
+timestamp, `signature_type` may not be blank when written, `evidence` must
+contain at least one non-blank note, and an unknown `verification_method` is an
+error. A relative `detached_signature` path resolves against the directory
+containing `tools.lock`; environment variables and `~` are expanded. Detached
+signature verification runs `gpg --status-fd 1 --verify` (comparing the
+`VALIDSIG` fingerprint), `minisign -V -P ...`, or `cosign verify-blob` with the
+expected certificate identity and OIDC issuer; it never fetches keys from a
+keyserver.
+
+`sha256-pin` is deliberately weaker: its `method` check passes with a WEAK
+content-hash-only warning, and the checklist, evidence and human approval
+requirements still apply. Use a signature method whenever the vendor provides
+one.
+
+`vet tools verify` marks a tool trusted only if **every** check for its method
+passes. For `authenticode` all nine checks must pass:
 
 1. `file` - pinned path exists
 2. `sha256` - file hash equals the pin (constant-time comparison)
@@ -405,16 +537,54 @@ tool trusted only if **every** check passes:
 8. `checklist` - all seven review answers are present
 9. `approval` - a human approval date is recorded
 
+`sha256-pin` requires `file`, `sha256`, `method` (which passes while labelling
+the pin WEAK), `checklist` and `approval`. The detached methods require `file`,
+`sha256`, `signature` (a `valid` detached result for the expected identity),
+`checklist` and `approval`.
+
 An unpinned tool is `pending`; a mismatched or missing file is
 `hash_mismatch` / `version_mismatch` / `signer_mismatch` / `file_missing` /
-`signature_invalid` / `inspection_failed` / `checklist_incomplete`. None of
-these can contribute to a PASS. When a scanner updates itself, its binary no
-longer matches the pin, so it automatically becomes untrusted until a human
-re-verifies it and updates `tools.lock`. That is intentional.
+`signature_invalid` / `inspection_failed` / `checklist_incomplete` /
+`approval_missing`. None of these can contribute to a PASS. When a scanner
+updates itself, its binary no longer matches the pin, so it automatically
+becomes untrusted until a human re-verifies it and updates `tools.lock`. That
+is intentional.
 
 The first pinned scanner is Microsoft Defender's `MpCmdRun.exe`. The hand
-verification record, environment, commands and re-pinning procedure are in
-[`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md).
+verification record, environment, commands and Defender-specific steps are in
+[`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md);
+the general re-pin procedure is in
+[`docs/tool-repin-runbook.md`](docs/tool-repin-runbook.md).
+
+### Plugin and worker boundary
+
+- **Built-in plugins** (`dummy`, `virustotal`, `artifact`, `archive`) are
+  first-party TCB code with `metadata.execution="builtin"` and run in-process.
+- **External scanner adapters** subclass `ExternalScannerPlugin` with
+  `metadata.execution="external"`. Their `run` method is never called; the
+  pipeline checks any `requires_tool` pin, then sends a JSON request
+  (`protocol`, `adapter`, `artifact`, `tool`, `options`, `timeout_seconds`)
+  to `python -m vet.scanners.worker` in a child process.
+- The worker gets an allowlisted environment only (`SYSTEMROOT`, `WINDIR`,
+  `PATH`, `PATHEXT`, `TEMP`, `TMP`, `COMSPEC`, `OS`,
+  `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `LANG`, `LC_ALL`), with
+  `TEMP`/`TMP`/`TMPDIR` forced to a fresh temporary working directory. It
+  never receives `VET_*` variables, API keys or the database path, and it has
+  no database handle: the parent validates its JSON response, forces the
+  finding's check name to the adapter, and writes any report.
+- The parent enforces a default 30s timeout, a 256 KiB combined stdout+stderr
+  cap, and kills the whole process tree (Windows Job Object with
+  `taskkill /F /T /PID` fallback; POSIX process group). Timeout, crash,
+  malformed/empty output, output flood or an untrusted tool becomes an
+  INCOMPLETE finding.
+- This is **process isolation, same user**, not an OS sandbox. A compromised
+  external scanner could still read or write files available to the current
+  non-admin user; AppContainer/restricted-token/low-privilege-account
+  sandboxing is still future hardening (see the
+  [trusted computing base](docs/trusted-computing-base.md)).
+- Third-party in-process plugin loading is disabled: the registry exposes
+  only built-in plugins and there is no loader for arbitrary plugin files or
+  packages.
 
 ## Configuration
 
@@ -438,6 +608,7 @@ current directory.
 | `quarantine` | `path` - quarantine root |
 | `logging` | `level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`), `file` (empty/`null` disables) |
 | `download` | `max_size_mb`, `max_redirects`, `timeout_seconds`, `user_agent` |
+| `archive` | `max_depth`, `max_entries`, `max_entry_size_mb`, `max_total_size_mb`, `max_compression_ratio` |
 | `virustotal` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds` |
 | `tools` | `lockfile`, `powershell`, `inspect_timeout_seconds` |
 
@@ -462,9 +633,10 @@ with a clear error (exit 3) rather than ignored. Logs go to a rotating file
 
 ```text
 quarantine/
-  files/<sha256>          downloaded artifact, read-only
-  meta/<sha256>.json      provenance sidecar
-  .incoming/              partial downloads, always cleaned up
+  files/<sha256>                      downloaded or --snapshot artifact, read-only
+  meta/<sha256>.json                  download provenance sidecar
+  .extracted/<parent_sha>/<nonce>/    safely extracted archive members, read-only
+  .incoming/                          partial downloads/snapshots, always cleaned up
 ```
 
 The root is restricted to the current user: on Windows, inherited ACLs are
@@ -473,24 +645,38 @@ removed with `icacls` and only the current user is granted full control
 files `0444`. The sidecar records SHA-256, SHA-1, MD5, size, original
 filename, original URL, the full redirect chain, final URL, final domain,
 content type, download time and quarantine time. `vet scan` on a local file
-never copies it into quarantine.
+never copies it into quarantine unless `--snapshot` is given (verified bytes
+are then stored under `files/<sha256>` and scanned there). Archive expansion
+creates a fresh `.extracted/<parent_sha>/<nonce>/` tree with read-only member
+files; extracted members are `archive_member` child artifacts (with
+`parent_sha256`, `container_path` and `depth`) embedded in the parent report,
+and the parent case is never executed.
 
 ## Reports
 
 - **Terminal** - artifact identity and provenance, verdict with reasons,
-  findings, redirect chain, checks run with plugin/tool versions, approval
-  status and the PASS disclaimer.
-- **JSON** - the complete report plus the latest `approval`, suitable for
-  scripting.
+  findings, supplied expectations (clearly marked human input, not proof),
+  signature summary, flattened archive members with depth, redirect chain,
+  checks run with plugin/tool versions, extended worker fields (sandbox mode,
+  exit code, worker version, TIMED OUT), approval status and the PASS
+  disclaimer.
+- **JSON** - the complete report (`report_schema_version: 2`, including
+  `expectation`, `signature`, nested `children` and extended plugin-run
+  fields) plus the latest `approval`, suitable for scripting. Reports written
+  before schema v2 load with empty/default values for the new fields.
 - **HTML** - one self-contained file with inline CSS, no scripts or external
-  resources, every dynamic value HTML-escaped. The GUI's **Open HTML report**
-  button writes the same document to `<db folder>/reports/<scan_id>.html` and
-  opens it with the default browser.
+  resources, every dynamic value HTML-escaped; includes escaped expectation,
+  signature and archive-member sections. The GUI's **Open HTML report** button
+  writes the same document to `<db folder>/reports/<scan_id>.html` and opens
+  it with the default browser.
 
 Reports include scan ID, timestamps, vet version, plugin versions, tool name
-and verified version where applicable, and the reason for the verdict. The
-schema also carries `signature_db_version` for scanners that report signature
-database versions (the Defender plugin will populate it).
+and verified version where applicable, signature-database version where
+reported, worker version/sandbox mode/exit code/timeout for external runs, and
+the reason for the verdict. Archive children are embedded in the parent report
+rather than stored as separate top-level scans. A valid signature or matching
+expectation appears as evidence only; it does not change the PASS disclaimer
+that no known problems were found.
 
 ## Development
 
@@ -499,15 +685,20 @@ database versions (the Defender plugin will populate it).
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The current baseline is **329 passed** (Windows 11, CPython 3.12.10). The suite
+The current baseline is **749 passed** (Windows 11, CPython 3.12.10). The suite
 covers unit tests (models, risk rules, hashing, file type, config, quarantine,
-download, VirusTotal, storage, lockfile, trust verifier, pipeline, reporting,
-GUI presentation helpers) and integration tests (CLI scan/download/report/
-history/approve/gui/tools, GUI scan service, hidden-window Tk tests for the
-drop/scan/render/error/action flows, `python -m vet.gui`, mocked VirusTotal
-transport, Windows Authenticode and live Defender pin verification).
-Windows-only tests are skipped on other platforms; the Tk tests use a shared
-hidden root and skip if Tk cannot be created in the environment.
+download, VirusTotal, storage and v1 -> v2 migration, lockfile and generalized
+trust methods, detached signatures, expectations and manifests, artifact
+provenance, safe archive extraction, pipeline TOCTOU/snapshot/archive
+recursion, worker protocol and plugin boundary, reporting and
+report-schema-v2 roundtrips, GUI presentation helpers) and integration tests
+(CLI scan/download/report/history/approve/gui/tools, provenance flags and
+manifests, snapshots, archive scans, generalized `tools verify`, GUI scan
+service, hidden-window Tk tests for the drop/scan/render/error/action flows,
+`python -m vet.gui`, mocked VirusTotal transport, Windows Authenticode and
+live Defender pin verification). Windows-only tests are skipped on other
+platforms; the Tk tests use a shared hidden root and skip if Tk cannot be
+created in the environment.
 
 Layout:
 
@@ -517,17 +708,17 @@ src/vet/
   cli/          Typer app and commands (including `vet gui`)
   core/         models, config, logging, errors, risk engine, scan pipeline
   gui/          Tkinter desktop window, scan service and presentation helpers
-  intake/       hashing, file type, local files, download, quarantine
-  scanners/     plugin interface, registry, dummy check, VirusTotal
+  intake/       hashing, file type, local files, download, quarantine, expectations, safe archives
+  scanners/     plugin interface, registry, dummy, VirusTotal, artifact provenance, archive, worker
   reporting/    terminal, JSON, HTML
-  storage/      SQLite repository and plugin cache
-  trust/        Authenticode inspection, tools.lock parser, trust verifier
+  storage/      SQLite repository (schema v2 migration) and plugin cache
+  trust/        Authenticode inspection, detached signatures, tools.lock parser, trust verifier
 scripts/setup.ps1  one-command Windows setup (venv, .[dev,gui] install, optional PATH, smoke + GUI checks)
 vet.cmd            repo-root launcher for .venv\Scripts\vet.exe
 vet-gui.cmd        repo-root desktop GUI launcher (forwards dropped-file/CLI args)
 config/default.yaml
 tools.lock
-docs/           trusted computing base, tool verification records and the Chinese guide
+docs/           trusted computing base, re-pin runbook, tool verification records and the Chinese guide
 tests/          unit/, integration/, fixtures/
 quarantine/     default quarantine root (contents gitignored)
 ```
@@ -543,13 +734,28 @@ quarantine/     default quarantine root (contents gitignored)
   as a non-admin user.
 - **Signed is not safe.** A valid signature shows who signed a file and that it
   was not modified afterwards; it does not show the software is harmless.
-- **Plugin isolation is not an OS sandbox.** Plugins are first-party,
-  in-process Python; the API denies database and verdict access, but a
-  malicious plugin would run with your user's rights.
+- **Supplied expectations are not proof.** A release page URL, checksum,
+  publisher or signing identity comes from you (or your manifest). `vet` shows
+  a release page as evidence only and never fetches or infers "official" from
+  a domain name. A matching expectation completes a check; it does not raise
+  the guarantee of a PASS.
+- **Archives are untrusted input.** ZIP/tar members are unpacked only by the
+  guarded extractor into read-only quarantine storage and scanned without
+  being executed. Encrypted, unsupported or corrupt archives remain INCOMPLETE
+  (REVIEW), and nested archives stop at the configured depth limit.
+- **Process isolation is not an OS sandbox.** Built-in plugins are reviewed
+  first-party Python and run in-process; third-party in-process plugin loading
+  is disabled. External scanner adapters run in a worker child process with an
+  allowlisted environment, temporary working directory, timeout, output cap
+  and process-tree termination, but as the **same non-admin user**; an
+  AppContainer/restricted-token/low-privilege-account sandbox is not
+  implemented. Detached-signature verifier binaries (`gpg`, `minisign`,
+  `cosign`) are resolved from `PATH` and are not yet pinned in `tools.lock` or
+  routed through the worker.
 - **Local state is not tamper-evident.** A local user with your rights can edit
-  `.vet/vet.db`, `tools.lock` or `.venv`. See
-  [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md) for the
-  full list of assumptions and gaps.
+  `.vet/vet.db`, `tools.lock`, `.venv` or replace verifier executables on
+  `PATH`. See [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md)
+  for the full list of assumptions and gaps.
 - **Downloads do not block private or loopback hosts.** `vet download` accepts
   any syntactically valid HTTPS URL, including `localhost`, loopback, LAN or
   cloud-metadata addresses. It performs no server-side request forgery
@@ -576,7 +782,10 @@ quarantine/     default quarantine root (contents gitignored)
 
 ## Further reading
 
+- [`docs/architecture_design.md`](docs/architecture_design.md) (architecture and implementation companion to the Chinese guide and requirement plan)
 - [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md)
+- [`docs/tool-repin-runbook.md`](docs/tool-repin-runbook.md)
 - [`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md)
 - [`docs/系统设计与使用指南.md`](docs/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) (detailed design and usage guide in Chinese)
+- [`vet_build_plan_and_checklist_new.md`](vet_build_plan_and_checklist_new.md) (revised plan)
 - [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)

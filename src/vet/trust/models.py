@@ -31,6 +31,20 @@ SIGNATURE_INVALID = "signature_invalid"
 SIGNER_MISMATCH = "signer_mismatch"
 INSPECTION_FAILED = "inspection_failed"
 
+VERIFICATION_AUTHENTICODE = "authenticode"
+VERIFICATION_SHA256_PIN = "sha256-pin"
+VERIFICATION_GPG = "gpg"
+VERIFICATION_MINISIGN = "minisign"
+VERIFICATION_COSIGN = "cosign"
+VERIFICATION_METHODS = (
+    VERIFICATION_AUTHENTICODE,
+    VERIFICATION_SHA256_PIN,
+    VERIFICATION_GPG,
+    VERIFICATION_MINISIGN,
+    VERIFICATION_COSIGN,
+)
+DETACHED_SIGNATURE_METHODS = (VERIFICATION_GPG, VERIFICATION_MINISIGN, VERIFICATION_COSIGN)
+
 
 @dataclass(frozen=True)
 class ToolChecklist:
@@ -57,14 +71,18 @@ class ToolPin:
     pinned_version: str
     sha256: str
     path: str
-    publisher: str
-    signer_subject: str
-    signer_thumbprint: str
+    publisher: str = ""
+    signer_subject: str = ""
+    signer_thumbprint: str = ""
     signature_type: str = "Authenticode"
     approved_at: str | None = None
     approved_by: str | None = None
     checklist: ToolChecklist = field(default_factory=ToolChecklist)
     evidence: tuple[str, ...] = ()
+    verification_method: str = VERIFICATION_AUTHENTICODE
+    signing_identity: str = ""
+    signing_issuer: str = ""
+    detached_signature: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,12 +117,14 @@ class ToolVerification:
     checks: tuple[CheckResult, ...]
     reasons: tuple[str, ...]
     verified_at: datetime
+    verification_method: str = VERIFICATION_AUTHENTICODE
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "tool": self.tool,
             "status": self.status,
             "trusted": self.trusted,
+            "verification_method": self.verification_method,
             "pinned_version": self.pinned_version,
             "observed_version": self.observed_version,
             "expected_sha256": self.expected_sha256,

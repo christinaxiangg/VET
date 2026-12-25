@@ -5,6 +5,7 @@ Layout::
     <root>/files/<sha256>        the artifact (read-only, no execute bit)
     <root>/meta/<sha256>.json    provenance sidecar written at download time
     <root>/.incoming/            partial downloads, removed after commit
+    <root>/.extracted/<sha256>/<nonce>/  safe archive extraction (read-only files)
 
 Permissions:
   * Windows: inherited ACEs are removed with icacls and only the current user
@@ -19,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import uuid
@@ -87,6 +89,28 @@ def harden_directory(path: Path) -> None:
             raise QuarantineError(f"Failed to restrict permissions on {path}: {exc}") from exc
 
 
+def remove_tree(path: str | Path) -> None:
+    """Best-effort removal of a tree that may contain read-only files."""
+    target = Path(path)
+    if target.is_symlink() or target.is_file():
+        with contextlib.suppress(OSError):
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        with contextlib.suppress(OSError):
+            target.unlink()
+        return
+    if not target.exists():
+        return
+
+    def _on_error(func: Any, failed_path: str, _exc: Any) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+        with contextlib.suppress(OSError):
+            func(failed_path)
+
+    with contextlib.suppress(OSError):
+        shutil.rmtree(target, onerror=_on_error)
+
+
 @dataclass(frozen=True)
 class QuarantineEntry:
     sha256: str
@@ -128,6 +152,28 @@ class Quarantine:
     @property
     def incoming_dir(self) -> Path:
         return self.root / ".incoming"
+
+    @property
+    def extracted_dir(self) -> Path:
+        return self.root / ".extracted"
+
+    def new_extraction_dir(self, parent_sha256: str) -> Path:
+        """Create a fresh extraction directory for one archive scan."""
+        self.ensure()
+        parent = self.extracted_dir / parent_sha256
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(parent, 0o700)
+            candidate = parent / uuid.uuid4().hex
+            candidate.mkdir(mode=0o700)
+            if os.name != "nt":
+                os.chmod(candidate, 0o700)
+        except OSError as exc:
+            raise QuarantineError(
+                f"Cannot create archive extraction directory under {parent}: {exc}"
+            ) from exc
+        return candidate
 
     def ensure(self) -> None:
         """Create the quarantine tree and restrict it to the current user."""

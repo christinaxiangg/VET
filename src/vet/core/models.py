@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+REPORT_SCHEMA_VERSION = 2
+
 
 def utc_now() -> datetime:
     """Return the current time as a timezone-aware UTC datetime.
@@ -169,6 +171,117 @@ class FileTypeInfo:
 
 
 @dataclass(frozen=True)
+class ProvenanceExpectation:
+    """Explicit expectations supplied by a human (CLI flags or YAML manifest).
+
+    These are inputs to verification, never proof: a release page is shown as
+    evidence to the user and a checksum only proves the bytes match.
+    """
+
+    expected_sha256: str = ""
+    expected_publisher: str = ""
+    release_page: str = ""
+    signature_path: str = ""
+    signature_type: str = ""
+    signing_identity: str = ""
+    signing_issuer: str = ""
+    expectation_source: str = ""
+    manifest_source: str = ""
+
+    @property
+    def is_empty(self) -> bool:
+        return not any(
+            (
+                self.expected_sha256,
+                self.expected_publisher,
+                self.release_page,
+                self.signature_path,
+                self.signature_type,
+                self.signing_identity,
+                self.signing_issuer,
+            )
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "expected_sha256": self.expected_sha256,
+            "expected_publisher": self.expected_publisher,
+            "release_page": self.release_page,
+            "signature_path": self.signature_path,
+            "signature_type": self.signature_type,
+            "signing_identity": self.signing_identity,
+            "signing_issuer": self.signing_issuer,
+            "expectation_source": self.expectation_source,
+            "manifest_source": self.manifest_source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProvenanceExpectation:
+        return cls(
+            expected_sha256=str(data.get("expected_sha256") or ""),
+            expected_publisher=str(data.get("expected_publisher") or ""),
+            release_page=str(data.get("release_page") or ""),
+            signature_path=str(data.get("signature_path") or ""),
+            signature_type=str(data.get("signature_type") or ""),
+            signing_identity=str(data.get("signing_identity") or ""),
+            signing_issuer=str(data.get("signing_issuer") or ""),
+            expectation_source=str(data.get("expectation_source") or ""),
+            manifest_source=str(data.get("manifest_source") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class SignatureInfo:
+    """What vet observed about an artifact's signature (never a trust proof alone)."""
+
+    method: str = ""
+    status: str = ""
+    signer_subject: str = ""
+    signer_thumbprint: str = ""
+    issuer: str = ""
+    chain_trusted: bool = False
+    timestamp_present: bool = False
+    publisher_company: str = ""
+    signature_type: str = ""
+    identity: str = ""
+    detail: str = ""
+    verified: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "method": self.method,
+            "status": self.status,
+            "signer_subject": self.signer_subject,
+            "signer_thumbprint": self.signer_thumbprint,
+            "issuer": self.issuer,
+            "chain_trusted": self.chain_trusted,
+            "timestamp_present": self.timestamp_present,
+            "publisher_company": self.publisher_company,
+            "signature_type": self.signature_type,
+            "identity": self.identity,
+            "detail": self.detail,
+            "verified": self.verified,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SignatureInfo:
+        return cls(
+            method=str(data.get("method") or ""),
+            status=str(data.get("status") or ""),
+            signer_subject=str(data.get("signer_subject") or ""),
+            signer_thumbprint=str(data.get("signer_thumbprint") or ""),
+            issuer=str(data.get("issuer") or ""),
+            chain_trusted=bool(data.get("chain_trusted", False)),
+            timestamp_present=bool(data.get("timestamp_present", False)),
+            publisher_company=str(data.get("publisher_company") or ""),
+            signature_type=str(data.get("signature_type") or ""),
+            identity=str(data.get("identity") or ""),
+            detail=str(data.get("detail") or ""),
+            verified=bool(data.get("verified", False)),
+        )
+
+
+@dataclass(frozen=True)
 class Artifact:
     """A file under inspection, with its identity and provenance."""
 
@@ -181,6 +294,12 @@ class Artifact:
     file_type: FileTypeInfo
     source: SourceInfo = field(default_factory=SourceInfo)
     quarantined: bool = False
+    expectation: ProvenanceExpectation = field(default_factory=ProvenanceExpectation)
+    signature: SignatureInfo | None = None
+    subject_kind: str = "file"
+    parent_sha256: str | None = None
+    container_path: str | None = None
+    depth: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,10 +312,17 @@ class Artifact:
             "file_type": self.file_type.to_dict(),
             "source": self.source.to_dict(),
             "quarantined": self.quarantined,
+            "expectation": self.expectation.to_dict(),
+            "signature": self.signature.to_dict() if self.signature is not None else None,
+            "subject_kind": self.subject_kind,
+            "parent_sha256": self.parent_sha256,
+            "container_path": self.container_path,
+            "depth": self.depth,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Artifact:
+        raw_signature = data.get("signature")
         return cls(
             path=str(data["path"]),
             name=str(data["name"]),
@@ -207,6 +333,16 @@ class Artifact:
             file_type=FileTypeInfo.from_dict(data.get("file_type") or {}),
             source=SourceInfo.from_dict(data.get("source") or {}),
             quarantined=bool(data.get("quarantined", False)),
+            expectation=ProvenanceExpectation.from_dict(data.get("expectation") or {}),
+            signature=(
+                SignatureInfo.from_dict(raw_signature)
+                if isinstance(raw_signature, dict)
+                else None
+            ),
+            subject_kind=str(data.get("subject_kind") or "file"),
+            parent_sha256=data.get("parent_sha256"),
+            container_path=data.get("container_path"),
+            depth=int(data.get("depth") or 0),
         )
 
 
@@ -271,6 +407,10 @@ class PluginRun:
     tool_version: str | None = None
     signature_db_version: str | None = None
     tool_verified: bool | None = None
+    exit_code: int | None = None
+    timed_out: bool = False
+    worker_version: str | None = None
+    sandbox_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -282,6 +422,10 @@ class PluginRun:
             "tool_version": self.tool_version,
             "signature_db_version": self.signature_db_version,
             "tool_verified": self.tool_verified,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "worker_version": self.worker_version,
+            "sandbox_mode": self.sandbox_mode,
         }
 
     @classmethod
@@ -295,6 +439,10 @@ class PluginRun:
             tool_version=data.get("tool_version"),
             signature_db_version=data.get("signature_db_version"),
             tool_verified=data.get("tool_verified"),
+            exit_code=data.get("exit_code"),
+            timed_out=bool(data.get("timed_out", False)),
+            worker_version=data.get("worker_version"),
+            sandbox_mode=data.get("sandbox_mode"),
         )
 
 
@@ -311,9 +459,12 @@ class Report:
     complete: bool
     reasons: tuple[str, ...]
     plugins: tuple[PluginRun, ...] = ()
+    children: tuple[Report, ...] = ()
+    report_schema_version: int = REPORT_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "report_schema_version": self.report_schema_version,
             "scan_id": self.scan_id,
             "created_at": to_iso(self.created_at),
             "vet_version": self.vet_version,
@@ -323,6 +474,7 @@ class Report:
             "artifact": self.artifact.to_dict(),
             "findings": [finding.to_dict() for finding in self.findings],
             "plugins": [plugin.to_dict() for plugin in self.plugins],
+            "children": [child.to_dict() for child in self.children],
         }
 
     @classmethod
@@ -337,6 +489,8 @@ class Report:
             complete=bool(data["complete"]),
             reasons=tuple(str(item) for item in data.get("reasons", [])),
             plugins=tuple(PluginRun.from_dict(item) for item in data.get("plugins", [])),
+            children=tuple(Report.from_dict(item) for item in data.get("children", [])),
+            report_schema_version=int(data.get("report_schema_version", 2)),
         )
 
 

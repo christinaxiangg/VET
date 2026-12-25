@@ -1,6 +1,8 @@
 """Trust manager: verify a tool against its pin before it may be used.
 
-A tool is trusted only when every check passes:
+A tool is trusted only when every check for its verification method passes.
+
+Authenticode pins (the default) keep the original nine checks:
   file        the pinned path exists
   sha256      the file's SHA-256 equals the pinned digest
   inspection  signature and version metadata could be read
@@ -11,9 +13,17 @@ A tool is trusted only when every check passes:
   checklist   all seven review-checklist answers are present
   approval    approved_at is set (a human signed off)
 
-An unpinned tool is "pending" and can never contribute to a PASS.
-Any mismatch (for example, after a scanner self-updates) makes the tool
-untrusted until a human re-verifies and updates tools.lock.
+Generalized methods:
+  sha256-pin  a weak, content-hash-only pin: file, sha256, method, checklist,
+              approval. It proves bytes, not who published them, and the
+              ``method`` check says so explicitly.
+  gpg / minisign / cosign
+              file, sha256, signature (detached signature checked against the
+              pinned signing identity / issuer), checklist, approval.
+
+An unpinned tool is "pending" and can never contribute to a PASS. Any mismatch
+(for example, after a scanner self-updates) makes the tool untrusted until a
+human re-verifies and updates tools.lock. Unknown methods fail closed.
 """
 
 from __future__ import annotations
@@ -35,6 +45,7 @@ from vet.trust.authenticode import (
 )
 from vet.trust.models import (
     CHECKLIST_INCOMPLETE,
+    DETACHED_SIGNATURE_METHODS,
     FILE_MISSING,
     HASH_MISMATCH,
     INSPECTION_FAILED,
@@ -42,21 +53,25 @@ from vet.trust.models import (
     SIGNATURE_INVALID,
     SIGNER_MISMATCH,
     TRUSTED,
+    VERIFICATION_AUTHENTICODE,
+    VERIFICATION_SHA256_PIN,
     VERSION_MISMATCH,
     CheckResult,
     Lockfile,
     ToolPin,
     ToolVerification,
 )
+from vet.trust.signatures import DetachedSignatureResult
 
 logger = logging.getLogger(__name__)
 
 Inspector = Callable[..., FileSignatureInfo]
+SignatureVerifier = Callable[..., DetachedSignatureResult]
 
-# First failing check (in this order) decides the reported status. File
-# integrity problems outrank paperwork problems so tampering is never hidden
-# behind "pending".
-_FAILURE_PRIORITY: tuple[tuple[str, str], ...] = (
+# First failing check (in this order) decides the reported status for an
+# Authenticode pin. File integrity problems outrank paperwork problems so
+# tampering is never hidden behind "pending".
+_AUTHENTICODE_PRIORITY: tuple[tuple[str, str], ...] = (
     ("file", FILE_MISSING),
     ("sha256", HASH_MISMATCH),
     ("inspection", INSPECTION_FAILED),
@@ -67,6 +82,21 @@ _FAILURE_PRIORITY: tuple[tuple[str, str], ...] = (
     ("checklist", CHECKLIST_INCOMPLETE),
     ("approval", PENDING),
 )
+
+_HASH_ONLY_PRIORITY: tuple[tuple[str, str], ...] = (
+    ("file", FILE_MISSING),
+    ("sha256", HASH_MISMATCH),
+    ("method", INSPECTION_FAILED),
+    ("checklist", CHECKLIST_INCOMPLETE),
+    ("approval", PENDING),
+)
+
+_DETACHED_STATUS = {
+    "valid": INSPECTION_FAILED,  # never used when the check passed
+    "invalid": SIGNATURE_INVALID,
+    "identity_mismatch": SIGNER_MISMATCH,
+    "unavailable": INSPECTION_FAILED,
+}
 
 
 def _normalize(value: str) -> str:
@@ -86,10 +116,12 @@ class TrustManager:
         *,
         inspector: Inspector = inspect_pe_windows,
         timeout: float = 30.0,
+        signature_verifier: SignatureVerifier | None = None,
     ) -> None:
         self.lockfile = lockfile
         self._inspector = inspector
         self._timeout = timeout
+        self._signature_verifier = signature_verifier
 
     @property
     def pinned_names(self) -> list[str]:
@@ -119,11 +151,26 @@ class TrustManager:
                 verified_at=verified_at,
             )
 
-        expanded = os.path.expandvars(os.path.expanduser(pin.path))
-        target = Path(expanded)
-        checks: list[CheckResult] = []
+        method = (pin.verification_method or "").strip().lower()
+        if method == VERIFICATION_AUTHENTICODE:
+            return self._verify_authenticode(tool_name, pin, verified_at)
+        if method == VERIFICATION_SHA256_PIN:
+            return self._verify_sha256_pin(tool_name, pin, verified_at)
+        if method in DETACHED_SIGNATURE_METHODS:
+            return self._verify_detached(tool_name, pin, method, verified_at)
+        return self._unknown_method(tool_name, pin, pin.verification_method, verified_at)
 
-        # --- file and hash -------------------------------------------------
+    def verify_all(self, *, now: datetime | None = None) -> list[ToolVerification]:
+        stamp = now or utc_now()
+        return [self.verify(name, now=stamp) for name in self.pinned_names]
+
+    # --------------------------------------------------------------- helpers
+    @staticmethod
+    def _target(pin: ToolPin) -> Path:
+        return Path(os.path.expandvars(os.path.expanduser(pin.path)))
+
+    def _file_and_hash_checks(self, pin: ToolPin, target: Path) -> tuple[list[CheckResult], bool, str | None]:
+        checks: list[CheckResult] = []
         exists = target.is_file()
         checks.append(
             CheckResult(
@@ -132,7 +179,6 @@ class TrustManager:
                 f"Pinned file present at {target}" if exists else f"Pinned file not found: {target}",
             )
         )
-
         observed_sha256: str | None = None
         if exists:
             try:
@@ -152,6 +198,87 @@ class TrustManager:
                 )
         else:
             checks.append(CheckResult("sha256", False, "File is not available to hash."))
+        return checks, exists, observed_sha256
+
+    @staticmethod
+    def _paperwork_checks(pin: ToolPin) -> list[CheckResult]:
+        checks: list[CheckResult] = []
+        missing = pin.checklist.missing_fields()
+        checks.append(
+            CheckResult(
+                "checklist",
+                not missing,
+                "All checklist answers are present"
+                if not missing
+                else f"Checklist is missing: {', '.join(missing)}",
+            )
+        )
+        approved = bool(pin.approved_at)
+        checks.append(
+            CheckResult(
+                "approval",
+                approved,
+                f"Approved {pin.approved_at}"
+                + (f" by {pin.approved_by}" if pin.approved_by else "")
+                if approved
+                else "Pin has no approval date (approved_at); the tool is pending.",
+            )
+        )
+        return checks
+
+    def _finalize(
+        self,
+        tool_name: str,
+        pin: ToolPin,
+        *,
+        method: str,
+        checks: list[CheckResult],
+        priority: tuple[tuple[str, str], ...],
+        verified_at: datetime,
+        observed_sha256: str | None,
+        observed_version: str | None,
+        path: str | None,
+    ) -> ToolVerification:
+        failed = {check.name: check for check in checks if not check.passed}
+        if not failed:
+            status = TRUSTED
+            reasons: tuple[str, ...] = (
+                f"All {len(checks)} trust checks passed for {tool_name} {pin.pinned_version}.",
+            )
+        else:
+            status = PENDING
+            for check_name, failure_status in priority:
+                if check_name in failed:
+                    status = failure_status
+                    break
+            reasons = tuple(f"{check.name}: {check.detail}" for check in checks if not check.passed)
+
+        trusted = status == TRUSTED
+        if trusted:
+            logger.info("tool trusted: %s %s (%s)", tool_name, pin.pinned_version, pin.sha256[:16])
+        else:
+            logger.warning("tool NOT trusted: %s status=%s reasons=%s", tool_name, status, reasons)
+        return ToolVerification(
+            tool=tool_name,
+            status=status,
+            trusted=trusted,
+            pinned_version=pin.pinned_version,
+            observed_version=observed_version,
+            expected_sha256=pin.sha256,
+            observed_sha256=observed_sha256,
+            path=path,
+            checks=tuple(checks),
+            reasons=reasons,
+            verified_at=verified_at,
+            verification_method=method,
+        )
+
+    # ---------------------------------------------------------- authenticode
+    def _verify_authenticode(
+        self, tool_name: str, pin: ToolPin, verified_at: datetime
+    ) -> ToolVerification:
+        target = self._target(pin)
+        checks, exists, observed_sha256 = self._file_and_hash_checks(pin, target)
 
         # --- signature and version metadata --------------------------------
         info: FileSignatureInfo | None = None
@@ -269,65 +396,164 @@ class TrustManager:
                 )
             )
 
-        # --- paperwork ------------------------------------------------------
-        missing = pin.checklist.missing_fields()
-        checks.append(
-            CheckResult(
-                "checklist",
-                not missing,
-                "All checklist answers are present"
-                if not missing
-                else f"Checklist is missing: {', '.join(missing)}",
-            )
-        )
-        approved = bool(pin.approved_at)
-        checks.append(
-            CheckResult(
-                "approval",
-                approved,
-                f"Approved {pin.approved_at}"
-                + (f" by {pin.approved_by}" if pin.approved_by else "")
-                if approved
-                else "Pin has no approval date (approved_at); the tool is pending.",
-            )
+        checks.extend(self._paperwork_checks(pin))
+        return self._finalize(
+            tool_name,
+            pin,
+            method=VERIFICATION_AUTHENTICODE,
+            checks=checks,
+            priority=_AUTHENTICODE_PRIORITY,
+            verified_at=verified_at,
+            observed_sha256=observed_sha256,
+            observed_version=observed_version,
+            path=str(target),
         )
 
-        failed = {check.name: check for check in checks if not check.passed}
-        if not failed:
-            status = TRUSTED
-            reasons: tuple[str, ...] = (
-                f"All {len(checks)} trust checks passed for {tool_name} {pin.pinned_version}.",
+    # -------------------------------------------------------------- sha256-pin
+    def _verify_sha256_pin(
+        self, tool_name: str, pin: ToolPin, verified_at: datetime
+    ) -> ToolVerification:
+        target = self._target(pin)
+        checks, _exists, observed_sha256 = self._file_and_hash_checks(pin, target)
+        checks.append(
+            CheckResult(
+                "method",
+                True,
+                "verification_method 'sha256-pin' is a WEAK content-hash-only pin: it proves "
+                "the pinned bytes match, not who published or signed them. Checklist, evidence "
+                "and human approval are still required.",
             )
-        else:
-            status = PENDING
-            for check_name, failure_status in _FAILURE_PRIORITY:
-                if check_name in failed:
-                    status = failure_status
-                    break
-            reasons = tuple(f"{check.name}: {check.detail}" for check in checks if not check.passed)
+        )
+        checks.extend(self._paperwork_checks(pin))
+        return self._finalize(
+            tool_name,
+            pin,
+            method=VERIFICATION_SHA256_PIN,
+            checks=checks,
+            priority=_HASH_ONLY_PRIORITY,
+            verified_at=verified_at,
+            observed_sha256=observed_sha256,
+            observed_version=None,
+            path=str(target),
+        )
 
-        trusted = status == TRUSTED
-        if trusted:
-            logger.info("tool trusted: %s %s (%s)", tool_name, pin.pinned_version, pin.sha256[:16])
+    # -------------------------------------------------------- detached methods
+    def _signature_path(self, pin: ToolPin) -> Path:
+        raw = os.path.expandvars(os.path.expanduser(pin.detached_signature.strip()))
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.lockfile.path.parent / candidate
+        return candidate
+
+    def _run_signature_verifier(
+        self,
+        method: str,
+        target: Path,
+        signature_path: Path,
+        pin: ToolPin,
+    ) -> DetachedSignatureResult:
+        verifier = self._signature_verifier
+        if verifier is None:
+            # Resolve at call time so tests and callers can inject or patch
+            # the detached verifier without rebuilding the TrustManager.
+            from vet.trust import signatures as signature_module
+
+            verifier = signature_module.verify_detached_signature
+        try:
+            result = verifier(
+                method,
+                target,
+                signature_path,
+                identity=pin.signing_identity,
+                issuer=pin.signing_issuer,
+                timeout=self._timeout,
+            )
+        except Exception as exc:  # a broken verifier must never crash verification
+            return DetachedSignatureResult(
+                method=method,
+                status="unavailable",
+                valid=False,
+                detail=f"Signature verifier raised {type(exc).__name__}: {exc}",
+            )
+        if not isinstance(result, DetachedSignatureResult):
+            return DetachedSignatureResult(
+                method=method,
+                status="unavailable",
+                valid=False,
+                detail="Signature verifier returned an unexpected result type.",
+            )
+        return result
+
+    def _verify_detached(
+        self, tool_name: str, pin: ToolPin, method: str, verified_at: datetime
+    ) -> ToolVerification:
+        target = self._target(pin)
+        checks, exists, observed_sha256 = self._file_and_hash_checks(pin, target)
+        signature_status = INSPECTION_FAILED
+
+        if not exists:
+            checks.append(CheckResult("signature", False, "File is not available to verify."))
         else:
-            logger.warning("tool NOT trusted: %s status=%s reasons=%s", tool_name, status, reasons)
+            result = self._run_signature_verifier(method, target, self._signature_path(pin), pin)
+            outcome = (result.status or "").strip().lower()
+            signature_status = _DETACHED_STATUS.get(outcome, INSPECTION_FAILED)
+            passed = outcome == "valid" and result.valid
+            if passed:
+                signature_status = SIGNATURE_INVALID  # unused when the check passes
+            detail = result.detail.strip() if result.detail else ""
+            if not detail:
+                if passed:
+                    detail = f"{method} signature verified for the expected identity."
+                else:
+                    detail = f"{method} signature verification failed ({outcome or 'unknown'})."
+            checks.append(CheckResult("signature", passed, detail))
+
+        checks.extend(self._paperwork_checks(pin))
+        priority = (
+            ("file", FILE_MISSING),
+            ("sha256", HASH_MISMATCH),
+            ("signature", signature_status),
+            ("checklist", CHECKLIST_INCOMPLETE),
+            ("approval", PENDING),
+        )
+        return self._finalize(
+            tool_name,
+            pin,
+            method=method,
+            checks=checks,
+            priority=priority,
+            verified_at=verified_at,
+            observed_sha256=observed_sha256,
+            observed_version=None,
+            path=str(target),
+        )
+
+    def _unknown_method(
+        self, tool_name: str, pin: ToolPin, method: str, verified_at: datetime
+    ) -> ToolVerification:
+        checks = (
+            CheckResult(
+                "method",
+                False,
+                f"Unknown verification_method {method!r}; failing closed.",
+            ),
+        )
+        reasons = (f"method: Unknown verification_method {method!r}; failing closed.",)
+        logger.warning("tool NOT trusted: %s status=%s reasons=%s", tool_name, INSPECTION_FAILED, reasons)
         return ToolVerification(
             tool=tool_name,
-            status=status,
-            trusted=trusted,
+            status=INSPECTION_FAILED,
+            trusted=False,
             pinned_version=pin.pinned_version,
-            observed_version=observed_version,
+            observed_version=None,
             expected_sha256=pin.sha256,
-            observed_sha256=observed_sha256,
-            path=str(target),
-            checks=tuple(checks),
+            observed_sha256=None,
+            path=None,
+            checks=checks,
             reasons=reasons,
             verified_at=verified_at,
+            verification_method=method,
         )
-
-    def verify_all(self, *, now: datetime | None = None) -> list[ToolVerification]:
-        stamp = now or utc_now()
-        return [self.verify(name, now=stamp) for name in self.pinned_names]
 
     @staticmethod
     def _observed_version(info: FileSignatureInfo | None) -> str | None:

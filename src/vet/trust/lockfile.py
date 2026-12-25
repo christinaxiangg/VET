@@ -2,9 +2,13 @@
 
 tools.lock is TOML so it can be reviewed in diffs and parsed with the
 standard library (tomllib). Each [[tool]] entry records the pinned version,
-SHA-256, expected signer, approval date, the per-tool review checklist and
-free-form evidence notes. Editing the file is a human decision; vet only
-reads it.
+SHA-256, verification method, expected signer/publisher or signing identity,
+approval date, the per-tool review checklist and free-form evidence notes.
+Editing the file is a human decision; vet only reads it.
+
+Version 1 remains readable. The generalized verification fields are optional:
+an entry without ``verification_method`` keeps the original Authenticode pin
+semantics. ``sha256-pin`` is a weaker hash-only pin and is labelled as such.
 """
 
 from __future__ import annotations
@@ -16,7 +20,18 @@ from pathlib import Path
 from typing import Any
 
 from vet.core.errors import LockfileError
-from vet.trust.models import CHECKLIST_FIELDS, Lockfile, ToolChecklist, ToolPin
+from vet.trust.models import (
+    CHECKLIST_FIELDS,
+    VERIFICATION_AUTHENTICODE,
+    VERIFICATION_COSIGN,
+    VERIFICATION_GPG,
+    VERIFICATION_METHODS,
+    VERIFICATION_MINISIGN,
+    VERIFICATION_SHA256_PIN,
+    Lockfile,
+    ToolChecklist,
+    ToolPin,
+)
 
 LOCKFILE_VERSION = 1
 
@@ -34,6 +49,10 @@ _TOOL_KEYS = {
     "approved_by",
     "evidence",
     "checklist",
+    "verification_method",
+    "signing_identity",
+    "signing_issuer",
+    "detached_signature",
 }
 _REQUIRED_TOOL_KEYS = (
     "name",
@@ -41,10 +60,15 @@ _REQUIRED_TOOL_KEYS = (
     "pinned_version",
     "sha256",
     "path",
-    "publisher",
-    "signer_subject",
-    "signer_thumbprint",
 )
+_AUTHENTICODE_REQUIRED_KEYS = ("publisher", "signer_subject", "signer_thumbprint")
+_DEFAULT_SIGNATURE_TYPES = {
+    VERIFICATION_AUTHENTICODE: "Authenticode",
+    VERIFICATION_SHA256_PIN: "sha256-pin",
+    VERIFICATION_GPG: "GPG",
+    VERIFICATION_MINISIGN: "minisign",
+    VERIFICATION_COSIGN: "cosign",
+}
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -52,6 +76,15 @@ def _require_str(entry: dict[str, Any], key: str, index: int) -> str:
     value = entry.get(key)
     if not isinstance(value, str) or not value.strip():
         raise LockfileError(f"tools.lock: tool entry #{index + 1} is missing a non-empty '{key}'.")
+    return value.strip()
+
+
+def _optional_str(entry: dict[str, Any], key: str, name: str) -> str:
+    value = entry.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise LockfileError(f"tools.lock: tool '{name}' {key} must be a string.")
     return value.strip()
 
 
@@ -70,6 +103,18 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
     if not _SHA256_RE.match(sha256):
         raise LockfileError(f"tools.lock: tool '{name}' has an invalid SHA-256: {entry['sha256']!r}")
 
+    raw_method = entry.get("verification_method", VERIFICATION_AUTHENTICODE)
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        raise LockfileError(
+            f"tools.lock: tool '{name}' verification_method must be a non-empty string."
+        )
+    verification_method = raw_method.strip().lower()
+    if verification_method not in VERIFICATION_METHODS:
+        raise LockfileError(
+            f"tools.lock: tool '{name}' has unknown verification_method "
+            f"{raw_method!r} (expected one of: {', '.join(VERIFICATION_METHODS)})."
+        )
+
     approved_at = entry.get("approved_at")
     if approved_at is not None and not isinstance(approved_at, str):
         raise LockfileError(f"tools.lock: tool '{name}' approved_at must be a string.")
@@ -85,12 +130,56 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
     if approved_by is not None and not isinstance(approved_by, str):
         raise LockfileError(f"tools.lock: tool '{name}' approved_by must be a string.")
 
-    raw_signature_type = entry.get("signature_type", "Authenticode")
-    if not isinstance(raw_signature_type, str) or not raw_signature_type.strip():
-        raise LockfileError(
-            f"tools.lock: tool '{name}' signature_type must be a non-empty string."
-        )
-    signature_type = raw_signature_type.strip()
+    if "signature_type" in entry:
+        raw_signature_type = entry["signature_type"]
+        if not isinstance(raw_signature_type, str) or not raw_signature_type.strip():
+            raise LockfileError(
+                f"tools.lock: tool '{name}' signature_type must be a non-empty string."
+            )
+        signature_type = raw_signature_type.strip()
+    else:
+        signature_type = _DEFAULT_SIGNATURE_TYPES[verification_method]
+
+    publisher = _optional_str(entry, "publisher", name)
+    signer_subject = _optional_str(entry, "signer_subject", name)
+    signer_thumbprint = _optional_str(entry, "signer_thumbprint", name).replace(" ", "").upper()
+    signing_identity = _optional_str(entry, "signing_identity", name)
+    signing_issuer = _optional_str(entry, "signing_issuer", name)
+    detached_signature = _optional_str(entry, "detached_signature", name)
+
+    if verification_method == VERIFICATION_AUTHENTICODE:
+        required_fields = {
+            "publisher": publisher,
+            "signer_subject": signer_subject,
+            "signer_thumbprint": signer_thumbprint,
+        }
+        for key in _AUTHENTICODE_REQUIRED_KEYS:
+            if not required_fields[key]:
+                raise LockfileError(
+                    f"tools.lock: tool '{name}' requires a non-empty '{key}' for "
+                    "verification_method 'authenticode'."
+                )
+    elif verification_method == VERIFICATION_SHA256_PIN:
+        # A hash-only pin is intentionally allowed without signer fields. The
+        # checklist, evidence and approval requirements still apply, and the
+        # verifier labels this method as weaker than a signature pin.
+        pass
+    else:
+        if not signing_identity:
+            raise LockfileError(
+                f"tools.lock: tool '{name}' requires a non-empty 'signing_identity' for "
+                f"verification_method '{verification_method}'."
+            )
+        if verification_method == VERIFICATION_COSIGN and not signing_issuer:
+            raise LockfileError(
+                f"tools.lock: tool '{name}' requires a non-empty 'signing_issuer' for "
+                "verification_method 'cosign'."
+            )
+        if not detached_signature:
+            raise LockfileError(
+                f"tools.lock: tool '{name}' requires a non-empty 'detached_signature' for "
+                f"verification_method '{verification_method}'."
+            )
 
     raw_checklist = entry.get("checklist", {})
     if not isinstance(raw_checklist, dict):
@@ -129,14 +218,18 @@ def _parse_tool(entry: Any, index: int) -> ToolPin:
         pinned_version=_require_str(entry, "pinned_version", index),
         sha256=sha256,
         path=_require_str(entry, "path", index),
-        publisher=_require_str(entry, "publisher", index),
-        signer_subject=_require_str(entry, "signer_subject", index),
-        signer_thumbprint=_require_str(entry, "signer_thumbprint", index).replace(" ", "").upper(),
+        publisher=publisher,
+        signer_subject=signer_subject,
+        signer_thumbprint=signer_thumbprint,
         signature_type=signature_type,
         approved_at=approved_at.strip() if isinstance(approved_at, str) and approved_at.strip() else None,
         approved_by=approved_by.strip() if isinstance(approved_by, str) and approved_by.strip() else None,
         checklist=ToolChecklist(**checklist_values),
         evidence=evidence,
+        verification_method=verification_method,
+        signing_identity=signing_identity,
+        signing_issuer=signing_issuer,
+        detached_signature=detached_signature,
     )
 
 

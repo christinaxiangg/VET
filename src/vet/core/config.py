@@ -63,6 +63,25 @@ class DownloadConfig:
 
 
 @dataclass(frozen=True)
+class ArchiveConfig:
+    """Safety limits for unpacking downloaded archives before scanning."""
+
+    max_depth: int = 2
+    max_entries: int = 1000
+    max_entry_size_mb: int = 64
+    max_total_size_mb: int = 256
+    max_compression_ratio: float = 100.0
+
+    @property
+    def max_entry_bytes(self) -> int:
+        return self.max_entry_size_mb * 1024 * 1024
+
+    @property
+    def max_total_bytes(self) -> int:
+        return self.max_total_size_mb * 1024 * 1024
+
+
+@dataclass(frozen=True)
 class VirusTotalConfig:
     enabled: bool = True
     api_key: str = field(default="", repr=False)
@@ -86,6 +105,7 @@ class Config:
     quarantine: QuarantineConfig = field(default_factory=QuarantineConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     download: DownloadConfig = field(default_factory=DownloadConfig)
+    archive: ArchiveConfig = field(default_factory=ArchiveConfig)
     virustotal: VirusTotalConfig = field(default_factory=VirusTotalConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     source_path: Path | None = None
@@ -105,6 +125,13 @@ class Config:
                 "max_redirects": self.download.max_redirects,
                 "timeout_seconds": self.download.timeout_seconds,
                 "user_agent": self.download.user_agent,
+            },
+            "archive": {
+                "max_depth": self.archive.max_depth,
+                "max_entries": self.archive.max_entries,
+                "max_entry_size_mb": self.archive.max_entry_size_mb,
+                "max_total_size_mb": self.archive.max_total_size_mb,
+                "max_compression_ratio": self.archive.max_compression_ratio,
             },
             "virustotal": {
                 "enabled": self.virustotal.enabled,
@@ -242,7 +269,15 @@ def _resolve(value: str | Path, base_dir: Path) -> Path:
 
 
 def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
-    known_sections = {"storage", "quarantine", "logging", "download", "virustotal", "tools"}
+    known_sections = {
+        "storage",
+        "quarantine",
+        "logging",
+        "download",
+        "archive",
+        "virustotal",
+        "tools",
+    }
     unknown_sections = set(raw) - known_sections
     if unknown_sections:
         raise ConfigError(
@@ -294,6 +329,40 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
             0.1,
         ),
         user_agent=_as_str(download.get("user_agent", dl_defaults.user_agent), "download.user_agent"),
+    )
+
+    archive = _section(
+        raw,
+        "archive",
+        {
+            "max_depth",
+            "max_entries",
+            "max_entry_size_mb",
+            "max_total_size_mb",
+            "max_compression_ratio",
+        },
+    )
+    ar_defaults = defaults.archive
+    ar = ArchiveConfig(
+        max_depth=_as_int(archive.get("max_depth", ar_defaults.max_depth), "archive.max_depth", 0),
+        max_entries=_as_int(
+            archive.get("max_entries", ar_defaults.max_entries), "archive.max_entries", 1
+        ),
+        max_entry_size_mb=_as_int(
+            archive.get("max_entry_size_mb", ar_defaults.max_entry_size_mb),
+            "archive.max_entry_size_mb",
+            1,
+        ),
+        max_total_size_mb=_as_int(
+            archive.get("max_total_size_mb", ar_defaults.max_total_size_mb),
+            "archive.max_total_size_mb",
+            1,
+        ),
+        max_compression_ratio=_as_float(
+            archive.get("max_compression_ratio", ar_defaults.max_compression_ratio),
+            "archive.max_compression_ratio",
+            1.0,
+        ),
     )
 
     vt = _section(
@@ -353,6 +422,7 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         quarantine=QuarantineConfig(path=quarantine_path),
         logging=LoggingConfig(level=log_level, file=log_file),
         download=dl,
+        archive=ar,
         virustotal=vt_cfg,
         tools=tools_cfg,
     )

@@ -38,7 +38,7 @@ def test_initialize_creates_database_and_schema(tmp_path):
         "kv",
         "schema_meta",
     } <= tables
-    assert version == ("1",)
+    assert version == ("2",)
 
 
 def test_save_and_get_report_roundtrip(tmp_path):

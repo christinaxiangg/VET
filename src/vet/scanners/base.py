@@ -11,15 +11,30 @@ Contract:
   * A plugin that needs an external tool declares it in
     ``metadata.requires_tool``. The core verifies that tool against
     tools.lock and skips the plugin (as INCOMPLETE) unless it is trusted.
+
+Trust classes (``metadata.execution``):
+  * ``builtin``  vet's own code (the trusted computing base), run in-process.
+  * ``external`` adapters around external tools; the pipeline never calls
+    their ``run``. It verifies ``requires_tool`` first and then executes a
+    worker subprocess (``vet.scanners.worker``) in a fresh temporary working
+    directory with an allowlisted environment, timeout and bounded output.
+    This is process isolation under the same user account, not an OS sandbox.
+
+Third-party in-process plugin loading is disabled; see
+``vet.scanners.registry.load_third_party_plugin``.
 """
 
 from __future__ import annotations
 
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from vet.core.errors import PluginError
 from vet.core.models import Artifact, Finding
+
+PLUGIN_EXECUTION_CLASSES = ("builtin", "external")
 
 
 @dataclass(frozen=True)
@@ -27,10 +42,13 @@ class PluginMetadata:
     name: str
     version: str
     description: str
-    kind: str = "check"  # "check" | "scanner" | "reputation" | "static"
+    kind: str = "check"  # "check" | "scanner" | "reputation" | "static" | "archive" | "provenance"
     default_enabled: bool = True
     requires_tool: str | None = None
     external_lookup: bool = False
+    execution: str = "builtin"  # "builtin" (TCB, in-process) | "external" (worker)
+    applicability: str = "all"
+    timeout_seconds: float | None = None
 
 
 @runtime_checkable
@@ -54,3 +72,26 @@ class ScannerPlugin(ABC):
     def run(self, artifact: Artifact) -> list[Finding]:
         """Inspect an artifact and return one or more findings."""
         raise NotImplementedError
+
+
+class ExternalScannerPlugin(ScannerPlugin):
+    """Adapter around an external scanner tool, executed only by the worker.
+
+    Subclasses build a JSON-serializable worker request. They must not do any
+    inspection in-process: the pipeline verifies ``metadata.requires_tool``,
+    routes the request to ``vet.scanners.worker`` and validates the response.
+    """
+
+    def build_worker_request(self, artifact: Artifact) -> dict[str, Any]:
+        """Return the worker request for this artifact (protocol 1)."""
+        raise NotImplementedError
+
+    def worker_command(self) -> list[str]:
+        """The argv used to start the worker process."""
+        return [sys.executable, "-m", "vet.scanners.worker"]
+
+    def run(self, artifact: Artifact) -> list[Finding]:
+        raise PluginError(
+            f"External plugin '{self.metadata.name}' cannot run in-process; "
+            "the pipeline must execute it through the worker boundary."
+        )

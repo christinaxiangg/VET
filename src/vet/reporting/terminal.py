@@ -6,6 +6,8 @@ All dynamic values are wrapped in rich.text.Text so that untrusted strings
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -16,6 +18,7 @@ from vet.core.models import (
     PluginRun,
     Report,
     Severity,
+    SignatureInfo,
     Verdict,
     to_iso,
 )
@@ -101,6 +104,45 @@ def render_terminal(
     console.print(Text("Artifact", style="bold"))
     console.print(details)
 
+    # --- supplied expectations --------------------------------------------
+    expectation = artifact.expectation
+    if not expectation.is_empty:
+        expectation_grid = Table.grid(padding=(0, 2))
+        expectation_grid.add_column(style="dim", no_wrap=True)
+        expectation_grid.add_column(overflow="fold")
+        if expectation.expectation_source:
+            expectation_grid.add_row("Source", Text(expectation.expectation_source))
+        if expectation.manifest_source:
+            expectation_grid.add_row("Manifest", Text(expectation.manifest_source))
+        if expectation.expected_sha256:
+            expectation_grid.add_row("Expected SHA-256", Text(expectation.expected_sha256))
+        if expectation.expected_publisher:
+            expectation_grid.add_row("Expected publisher", Text(expectation.expected_publisher))
+        if expectation.release_page:
+            expectation_grid.add_row(
+                "Release page",
+                Text(
+                    f"{expectation.release_page}  (supplied as evidence only, not proof)"
+                ),
+            )
+        if expectation.signature_type:
+            expectation_grid.add_row("Signature type", Text(expectation.signature_type))
+        if expectation.signing_identity:
+            expectation_grid.add_row("Signing identity", Text(expectation.signing_identity))
+        if expectation.signing_issuer:
+            expectation_grid.add_row("Signing issuer", Text(expectation.signing_issuer))
+        if expectation.signature_path:
+            expectation_grid.add_row("Signature file", Text(expectation.signature_path))
+        console.print()
+        console.print(Text("Supplied expectations (human input, not proof)", style="bold"))
+        console.print(expectation_grid)
+
+    # --- signature summary ------------------------------------------------
+    if artifact.signature is not None:
+        console.print()
+        console.print(Text("Signature", style="bold"))
+        console.print(Text(_signature_summary(artifact.signature)))
+
     # --- verdict ----------------------------------------------------------
     console.print()
     console.print(Text("Verdict", style="bold"))
@@ -167,6 +209,32 @@ def render_terminal(
             )
         console.print(plugin_table)
 
+    # --- archive children -------------------------------------------------
+    flattened_children = list(_flatten_children(report))
+    if flattened_children:
+        console.print()
+        console.print(Text("Archive members", style="bold"))
+        child_table = Table(box=None, pad_edge=False, expand=True)
+        child_table.add_column("Depth", no_wrap=True, justify="right", style="dim")
+        child_table.add_column("Verdict", no_wrap=True)
+        child_table.add_column("Member", ratio=1, overflow="fold")
+        child_table.add_column("SHA-256", no_wrap=True)
+        child_table.add_column("Findings", no_wrap=True, justify="right")
+        for depth, child in flattened_children:
+            child_artifact = child.artifact
+            member = Text(
+                f"{child_artifact.container_path or child_artifact.name}"
+                f"  ({child_artifact.name})"
+            )
+            child_table.add_row(
+                Text(str(depth)),
+                verdict_label(child.verdict, child.complete),
+                member,
+                Text(child_artifact.sha256[:16]),
+                Text(str(len(child.findings))),
+            )
+        console.print(child_table)
+
     # --- approval ---------------------------------------------------------
     console.print()
     console.print(Text("Approval", style="bold"))
@@ -186,14 +254,50 @@ def render_terminal(
     console.print(Text(DISCLAIMER, style="dim italic"))
 
 
+def _signature_summary(info: SignatureInfo) -> str:
+    parts = [f"{info.method or 'signature'}: {info.status or 'unknown'}"]
+    if info.signer_subject:
+        parts.append(f"signer {info.signer_subject}")
+    if info.signer_thumbprint:
+        parts.append(f"thumbprint {info.signer_thumbprint}")
+    if info.issuer:
+        parts.append(f"issuer {info.issuer}")
+    if info.identity and info.identity != info.signer_subject:
+        parts.append(f"identity {info.identity}")
+    if info.publisher_company:
+        parts.append(f"publisher {info.publisher_company}")
+    parts.append(f"chain trusted: {'yes' if info.chain_trusted else 'no'}")
+    parts.append(f"timestamp: {'yes' if info.timestamp_present else 'no'}")
+    parts.append(f"verified: {'yes' if info.verified else 'no'}")
+    if info.detail:
+        parts.append(info.detail)
+    return "  |  ".join(parts)
+
+
+def _flatten_children(report: Report, depth: int = 1) -> Iterator[tuple[int, Report]]:
+    """Yield ``(depth, child)`` for every nested archive member report."""
+    for child in report.children:
+        yield depth, child
+        yield from _flatten_children(child, depth + 1)
+
+
 def _tool_summary(run: PluginRun) -> str:
     if not run.tool:
-        return "not required" if run.tool_verified is None else f"verified={run.tool_verified}"
-    state = "verified" if run.tool_verified else "NOT VERIFIED"
-    version = run.tool_version or "version unknown"
-    summary = f"{run.tool} {version} ({state})"
-    if run.signature_db_version:
-        summary += f", signature db {run.signature_db_version}"
+        summary = "not required" if run.tool_verified is None else f"verified={run.tool_verified}"
+    else:
+        state = "verified" if run.tool_verified else "NOT VERIFIED"
+        version = run.tool_version or "version unknown"
+        summary = f"{run.tool} {version} ({state})"
+        if run.signature_db_version:
+            summary += f", signature db {run.signature_db_version}"
+    if run.sandbox_mode:
+        summary += f", sandbox {run.sandbox_mode}"
+    if run.exit_code is not None:
+        summary += f", exit {run.exit_code}"
+    if run.worker_version:
+        summary += f", worker {run.worker_version}"
+    if run.timed_out:
+        summary += ", TIMED OUT"
     return summary
 
 
