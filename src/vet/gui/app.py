@@ -723,7 +723,6 @@ class VetApp:
             path = filedialog.askopenfilename(
                 parent=self.root,
                 title="Choose a file to scan",
-                mustexist=True,
             )
         except tk.TclError as exc:  # pragma: no cover - dialog failure
             self._set_status(f"Could not open the file picker: {exc}", tone="error")

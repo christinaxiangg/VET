@@ -345,9 +345,13 @@ def test_browse_scans_the_selected_file_and_ignores_cancel(
     chosen = tmp_path / "chosen.bin"
     chosen.write_bytes(b"content")
     answers = iter(["", str(chosen)])
-    monkeypatch.setattr(
-        app_module.filedialog, "askopenfilename", lambda **_kwargs: next(answers)
-    )
+    picker_calls: list[dict[str, object]] = []
+
+    def fake_picker(**kwargs):
+        picker_calls.append(kwargs)
+        return next(answers)
+
+    monkeypatch.setattr(app_module.filedialog, "askopenfilename", fake_picker)
     service = FakeService(make_outcome(tmp_path, "pass"))
     root, app = app_factory(service)
     try:
@@ -360,6 +364,20 @@ def test_browse_scans_the_selected_file_and_ignores_cancel(
         pump_until_idle(root, app)
         assert service.calls == [str(chosen)]
         assert "Scan complete" in app.status_label.cget("text")
+        # tk_getOpenFile rejects options outside this set (notably -mustexist).
+        valid_tk_options = {
+            "defaultextension",
+            "filetypes",
+            "initialdir",
+            "initialfile",
+            "multiple",
+            "parent",
+            "title",
+            "typevariable",
+        }
+        assert picker_calls
+        for call in picker_calls:
+            assert set(call).issubset(valid_tk_options), call
     finally:
         app.close()
 
