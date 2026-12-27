@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import json
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -474,6 +474,40 @@ class Database:
                     to_iso(expires),
                 ),
             )
+
+    @_translate_storage_errors("clear cached reputation results")
+    def cache_clear_results(self, providers: Sequence[str]) -> int:
+        """Delete cached lookup results for providers, keeping rate-limit metadata.
+
+        Both current version/config-scoped result keys and legacy plain keys
+        are removed so the next lookup is fetched fresh. The ``last_request``
+        and ``not_before`` metadata rows are retained so refreshing cannot
+        bypass local throttling or a server-requested back-off.
+        """
+        names = sorted({str(provider) for provider in providers if str(provider)})
+        if not names:
+            return 0
+        legacy_meta = {"_meta:last_request", "_meta:not_before"}
+        meta_suffixes = (":_meta:last_request", ":_meta:not_before")
+        with self._connect() as connection:
+            placeholders = ",".join("?" for _ in names)
+            rows = connection.execute(
+                f"SELECT provider, cache_key FROM reputation_cache "
+                f"WHERE provider IN ({placeholders})",
+                names,
+            ).fetchall()
+            doomed = [
+                (row["provider"], row["cache_key"])
+                for row in rows
+                if row["cache_key"] not in legacy_meta
+                and not row["cache_key"].endswith(meta_suffixes)
+            ]
+            if doomed:
+                connection.executemany(
+                    "DELETE FROM reputation_cache WHERE provider = ? AND cache_key = ?",
+                    doomed,
+                )
+        return len(doomed)
 
     # -------------------------------------------------------- tool verifications
     @_translate_storage_errors("record a tool verification")

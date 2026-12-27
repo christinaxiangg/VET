@@ -301,15 +301,26 @@ class VirusTotalPlugin(ScannerPlugin):
         )
 
     def _not_found_finding(self, artifact: Artifact, *, cached: bool) -> Finding:
+        if cached:
+            evidence = (
+                "This is a cached VirusTotal 'no record' answer from an earlier lookup. It "
+                "may be stale if the file was uploaded to VirusTotal afterwards. Run again "
+                "with --refresh-lookups (GUI: Refresh cached lookups) to query VirusTotal "
+                "again. vet only looks up hashes and never uploads files."
+            )
+        else:
+            evidence = (
+                "VirusTotal has no report for this SHA-256. The file may be new or has never "
+                "been submitted. If it was uploaded recently, run again with "
+                "--refresh-lookups (GUI: Refresh cached lookups) to bypass an earlier cached "
+                "answer. vet only looks up hashes and never uploads files."
+            )
         return Finding(
             check=self.metadata.name,
             severity=Severity.LOW,
             status=CheckStatus.INCOMPLETE,
             title="No VirusTotal record for this hash" + (" (cached)" if cached else ""),
-            evidence=(
-                "VirusTotal has no report for this SHA-256. The file may be new or has never "
-                "been submitted. vet only looks up hashes and never uploads files."
-            ),
+            evidence=evidence,
             details={
                 "found": False,
                 "cached": cached,

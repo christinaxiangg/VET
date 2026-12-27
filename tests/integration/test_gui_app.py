@@ -577,6 +577,7 @@ class RecordingService:
         *,
         confidential=None,
         scan_archives=False,
+        refresh_lookups=False,
         cancel_event=None,
         expectation=None,
     ) -> ScanOutcome:
@@ -588,6 +589,7 @@ class RecordingService:
                     "plugin_names": list(plugin_names) if plugin_names is not None else None,
                     "confidential": confidential,
                     "scan_archives": scan_archives,
+                    "refresh_lookups": refresh_lookups,
                     "cancel_event": cancel_event,
                     "expectation": expectation,
                 },
@@ -604,6 +606,7 @@ class RecordingService:
         plugin_names=None,
         confidential=None,
         scan_archives=False,
+        refresh_lookups=False,
         cancel_event=None,
     ) -> ScanOutcome:
         self.calls.append(
@@ -616,6 +619,7 @@ class RecordingService:
                     "plugin_names": list(plugin_names) if plugin_names is not None else None,
                     "confidential": confidential,
                     "scan_archives": scan_archives,
+                    "refresh_lookups": refresh_lookups,
                     "cancel_event": cancel_event,
                 },
             )
@@ -630,6 +634,7 @@ class RecordingService:
         plugin_names=None,
         confidential=None,
         scan_archives=False,
+        refresh_lookups=False,
         cancel_event=None,
     ) -> ScanOutcome:
         self.calls.append(
@@ -641,6 +646,7 @@ class RecordingService:
                     "plugin_names": list(plugin_names) if plugin_names is not None else None,
                     "confidential": confidential,
                     "scan_archives": scan_archives,
+                    "refresh_lookups": refresh_lookups,
                     "cancel_event": cancel_event,
                 },
             )
@@ -756,9 +762,11 @@ def test_local_scan_options_are_read_and_forwarded_through_the_shared_workflow(
     service = RecordingService(first, second)
     root, app = app_factory(service)
     try:
+        assert any("Refresh cached lookups" in text for text in checkbutton_texts(root))
         app.plugins_var.set(" dummy, defender ")
         app.confidential_var.set(True)
         app.scan_archives_var.set(True)
+        app.refresh_lookups_var.set(True)
         app.request_scan(tmp_path / "first.bin")
         pump_until_idle(root, app)
 
@@ -768,6 +776,7 @@ def test_local_scan_options_are_read_and_forwarded_through_the_shared_workflow(
         assert payload["plugin_names"] == ["dummy", "defender"]
         assert payload["confidential"] is True
         assert payload["scan_archives"] is True
+        assert payload["refresh_lookups"] is True
         assert isinstance(payload["cancel_event"], threading.Event)
         assert payload["expectation"] is None
         assert app._outcome is first
@@ -775,12 +784,14 @@ def test_local_scan_options_are_read_and_forwarded_through_the_shared_workflow(
         app.plugins_var.set("  ")
         app.confidential_var.set(False)
         app.scan_archives_var.set(False)
+        app.refresh_lookups_var.set(False)
         app.request_scan(tmp_path / "second.bin")
         pump_until_idle(root, app)
         kind, payload = service.calls[1]
         assert payload["plugin_names"] is None
         assert payload["confidential"] is None
         assert payload["scan_archives"] is False
+        assert payload["refresh_lookups"] is False
         assert isinstance(payload["cancel_event"], threading.Event)
         assert app._outcome is second
     finally:
@@ -803,6 +814,7 @@ def test_package_button_requests_package_scan_and_renders_provenance(app_factory
         app.plugins_var.set("package_provenance")
         app.confidential_var.set(True)
         app.scan_archives_var.set(True)
+        app.refresh_lookups_var.set(True)
         app.request_package_scan()
         assert app.status_label.cget("text") == "Scanning package pypi:alpha 1.0.0\u2026"
         pump_until_idle(root, app)
@@ -815,6 +827,7 @@ def test_package_button_requests_package_scan_and_renders_provenance(app_factory
         assert payload["plugin_names"] == ["package_provenance"]
         assert payload["confidential"] is True
         assert payload["scan_archives"] is True
+        assert payload["refresh_lookups"] is True
         assert isinstance(payload["cancel_event"], threading.Event)
         assert app.status_label.cget("text") == "Scan complete \u2014 PASS"
 
@@ -852,6 +865,7 @@ def test_repo_button_requests_repo_scan_and_renders_provenance(app_factory, tmp_
 
         app.repo_url_var.set("https://github.com/acme/widget")
         app.repo_ref_var.set("main")
+        app.refresh_lookups_var.set(True)
         app.repo_url_entry.focus_set()
         app.request_repo_scan()
         pump_until_idle(root, app)
@@ -863,6 +877,7 @@ def test_repo_button_requests_repo_scan_and_renders_provenance(app_factory, tmp_
         assert payload["plugin_names"] is None
         assert payload["confidential"] is None
         assert payload["scan_archives"] is False
+        assert payload["refresh_lookups"] is True
         assert isinstance(payload["cancel_event"], threading.Event)
         assert app.status_label.cget("text") == "Scan complete \u2014 PASS"
 

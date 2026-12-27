@@ -220,6 +220,7 @@ class VetApp:
         self.plugins_var = tk.StringVar(master=self.root, value="")
         self.confidential_var = tk.BooleanVar(master=self.root, value=False)
         self.scan_archives_var = tk.BooleanVar(master=self.root, value=False)
+        self.refresh_lookups_var = tk.BooleanVar(master=self.root, value=False)
         self.package_registry_var = tk.StringVar(master=self.root, value="pypi")
         self.package_name_var = tk.StringVar(master=self.root, value="")
         self.package_version_var = tk.StringVar(master=self.root, value="")
@@ -462,12 +463,23 @@ class VetApp:
             selectcolor=CARD,
             anchor="w",
         ).grid(row=1, column=2, columnspan=3, sticky="w", pady=px(2))
+        tk.Checkbutton(
+            inner,
+            text="Refresh cached lookups (fetch fresh external results)",
+            variable=self.refresh_lookups_var,
+            font="VetSmall",
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD,
+            selectcolor=CARD,
+            anchor="w",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=px(2))
 
         tk.Label(inner, text="Package", font="VetSmall", bg=CARD, fg=MUTED).grid(
-            row=2, column=0, sticky="w", pady=px(2)
+            row=3, column=0, sticky="w", pady=px(2)
         )
         package_row = tk.Frame(inner, bg=CARD)
-        package_row.grid(row=2, column=1, columnspan=4, sticky="ew", pady=px(2))
+        package_row.grid(row=3, column=1, columnspan=4, sticky="ew", pady=px(2))
         self.package_registry_box = ttk.Combobox(
             package_row,
             textvariable=self.package_registry_var,
@@ -504,10 +516,10 @@ class VetApp:
         self.package_button.pack(side="left")
 
         tk.Label(inner, text="GitHub repo", font="VetSmall", bg=CARD, fg=MUTED).grid(
-            row=3, column=0, sticky="w", pady=(px(2), 0)
+            row=4, column=0, sticky="w", pady=(px(2), 0)
         )
         repo_row = tk.Frame(inner, bg=CARD)
-        repo_row.grid(row=3, column=1, columnspan=4, sticky="ew", pady=(px(2), 0))
+        repo_row.grid(row=4, column=1, columnspan=4, sticky="ew", pady=(px(2), 0))
         self.repo_url_entry = tk.Entry(
             repo_row,
             textvariable=self.repo_url_var,
@@ -762,6 +774,8 @@ class VetApp:
             kwargs["confidential"] = True if self.confidential_var.get() else None
         if accepts("scan_archives"):
             kwargs["scan_archives"] = bool(self.scan_archives_var.get())
+        if accepts("refresh_lookups"):
+            kwargs["refresh_lookups"] = bool(self.refresh_lookups_var.get())
         if accepts("cancel_event"):
             kwargs["cancel_event"] = self._cancel_event
         return kwargs

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 
+from helpers import make_finding, make_report
 from vet.cli.main import app
 from vet.core.config import load_config
 from vet.core.models import Verdict
@@ -165,6 +166,45 @@ def test_download_html_report_to_file(runner, app_config, tmp_path, monkeypatch)
     assert "Redirect chain" in html
     assert START in html
     assert "quarantined, read-only" in html
+
+
+def test_download_forwards_refresh_lookups_to_the_scan_engine(runner, app_config, monkeypatch):
+    install_transport(monkeypatch, redirect_handler)
+    captured: list[dict] = []
+
+    class RecordingEngine:
+        def __init__(self, config, db):
+            self.config = config
+            self.db = db
+
+        def scan_artifact(self, artifact, plugin_names=None, **kwargs):
+            captured.append(
+                {
+                    "artifact": artifact,
+                    "plugin_names": list(plugin_names or []),
+                    **kwargs,
+                }
+            )
+            return make_report(
+                [make_finding(check="dummy", title="Dummy check completed")],
+                artifact=artifact,
+            )
+
+    monkeypatch.setattr("vet.cli.cmd_download.ScanEngine", RecordingEngine)
+    result = invoke(
+        runner,
+        app_config,
+        "download",
+        START,
+        "--plugin",
+        "dummy",
+        "--refresh-lookups",
+        "--format",
+        "json",
+    )
+    assert result.exit_code == 0, result.output
+    assert captured[-1]["plugin_names"] == ["dummy"]
+    assert captured[-1]["refresh_lookups"] is True
 
 
 def test_download_refuses_http_without_making_a_request(runner, app_config, monkeypatch):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -436,6 +437,70 @@ def test_scan_with_virustotal_not_found_is_review_incomplete(runner, tmp_path, s
     assert cached.exit_code == 1
     assert len(calls) == 1
     assert json.loads(cached.stdout)["findings"][0]["details"]["cached"] is True
+
+
+def test_scan_refresh_lookups_bypasses_cached_negative_result(
+    runner, tmp_path, sample_file, monkeypatch
+):
+    config = vt_config(tmp_path)
+    sample_sha = hash_file(sample_file).sha256
+    request_count = {"value": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        request_count["value"] += 1
+        if request_count["value"] == 1:
+            return httpx.Response(404, json={"error": {"code": "NotFoundError"}})
+        return httpx.Response(200, json=vt_response(sha256=sample_sha))
+
+    calls = install_vt_transport(monkeypatch, handler)
+    first = invoke(runner, config, "scan", str(sample_file), "--format", "json")
+    assert first.exit_code == 1, first.output
+    first_finding = json.loads(first.stdout)["findings"][0]
+    assert "No VirusTotal record" in first_finding["title"]
+    assert first_finding["details"]["cached"] is False
+    assert "--refresh-lookups" in first_finding["evidence"]
+
+    cached = invoke(runner, config, "scan", str(sample_file), "--format", "json")
+    assert cached.exit_code == 1, cached.output
+    cached_finding = json.loads(cached.stdout)["findings"][0]
+    assert cached_finding["details"]["cached"] is True
+    assert "(cached)" in cached_finding["title"]
+    assert "Refresh cached lookups" in cached_finding["evidence"]
+    assert len(calls) == 1
+
+    db = db_for(config)
+    with sqlite3.connect(db.path) as connection:
+        keys = {
+            row[0]
+            for row in connection.execute(
+                "SELECT cache_key FROM reputation_cache WHERE provider = 'virustotal'"
+            )
+        }
+    last_request_key = next(key for key in keys if key.endswith("last_request"))
+    not_before_key = last_request_key[: -len("last_request")] + "not_before"
+    db.cache_set("virustotal", not_before_key, {"ts": 0.0}, 3600)
+
+    refreshed = invoke(
+        runner, config, "scan", str(sample_file), "--refresh-lookups", "--format", "json"
+    )
+    assert refreshed.exit_code == 0, refreshed.output
+    data = json.loads(refreshed.stdout)
+    assert data["verdict"] == "PASS"
+    assert data["complete"] is True
+    assert data["findings"][0]["details"]["cached"] is False
+    assert "no detections" in data["findings"][0]["title"].lower()
+    assert len(calls) == 2
+    assert "api key" not in refreshed.output.lower()
+
+    with sqlite3.connect(db.path) as connection:
+        keys_after = {
+            row[0]
+            for row in connection.execute(
+                "SELECT cache_key FROM reputation_cache WHERE provider = 'virustotal'"
+            )
+        }
+    assert last_request_key in keys_after
+    assert not_before_key in keys_after
 
 
 @pytest.mark.parametrize("status", [401, 429, 500, 503])

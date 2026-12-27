@@ -141,6 +141,42 @@ def test_cache_is_namespaced_by_provider(tmp_path):
     assert db.cache_get("other", "k") is None
 
 
+def test_cache_clear_results_preserves_metadata_and_other_providers(tmp_path):
+    db = make_db(tmp_path)
+    current = "virustotal:v1:abc:result:aaaa"
+    legacy = "legacy-plain-sha-key"
+    meta_current = "virustotal:v1:abc:_meta:last_request"
+    meta_backoff = "virustotal:v1:abc:_meta:not_before"
+    meta_legacy = "_meta:last_request"
+    mb_key = "malwarebazaar:v1:abc:result:aaaa"
+    osv_key = "osv:v1:abc:result:aaaa"
+
+    db.cache_set("virustotal", current, {"found": False}, 600)
+    db.cache_set("virustotal", legacy, {"found": False}, 600)
+    db.cache_set("virustotal", meta_current, {"ts": 1.0}, 600)
+    db.cache_set("virustotal", meta_backoff, {"ts": 2.0}, 600)
+    db.cache_set("virustotal", meta_legacy, {"ts": 3.0}, 600)
+    db.cache_set("malwarebazaar", mb_key, {"found": True}, 600)
+    db.cache_set("osv", osv_key, {"found": True}, 600)
+
+    assert db.cache_clear_results(["virustotal"]) == 2
+    assert db.cache_get("virustotal", current) is None
+    assert db.cache_get("virustotal", legacy) is None
+    assert db.cache_get("virustotal", meta_current) == {"ts": 1.0}
+    assert db.cache_get("virustotal", meta_backoff) == {"ts": 2.0}
+    assert db.cache_get("virustotal", meta_legacy) == {"ts": 3.0}
+    assert db.cache_get("malwarebazaar", mb_key) == {"found": True}
+    assert db.cache_get("osv", osv_key) == {"found": True}
+
+    # Metadata-only rows are not counted as cleared results.
+    assert db.cache_clear_results(["virustotal"]) == 0
+    assert db.cache_clear_results([]) == 0
+    assert db.cache_clear_results(["malwarebazaar"]) == 1
+    assert db.cache_get("malwarebazaar", mb_key) is None
+    assert db.cache_get("osv", osv_key) == {"found": True}
+    assert db.cache_get("virustotal", meta_current) == {"ts": 1.0}
+
+
 def test_cache_ttl_zero_skips_writing(tmp_path):
     db = make_db(tmp_path)
     db.cache_set("virustotal", "k", {"a": 1}, 0)

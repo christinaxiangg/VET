@@ -11,6 +11,7 @@ from vet.core.config import load_config
 from vet.core.errors import UnknownPluginError
 from vet.core.models import CheckStatus, Finding, Severity, Verdict
 from vet.core.pipeline import ScanEngine
+from vet.intake.hashing import hash_file
 from vet.scanners.base import PluginMetadata, ScannerPlugin
 from vet.storage.db import Database
 from vet.trust.models import CheckResult, ToolVerification
@@ -113,6 +114,31 @@ def test_default_plugins_without_api_key_give_review_incomplete(tmp_path, sample
     assert finding.status is CheckStatus.INCOMPLETE
     assert "api key" in finding.title.lower()
     assert any(reason.startswith("INCOMPLETE: virustotal") for reason in report.reasons)
+
+
+def test_refresh_lookups_clears_only_selected_external_results(tmp_path, sample_file):
+    engine = make_engine(tmp_path)
+    digest = hash_file(sample_file).sha256
+    result_key = f"virustotal:v1:test:result:{digest}"
+    meta_key = "virustotal:v1:test:_meta:last_request"
+    other_key = f"malwarebazaar:v1:test:result:{digest}"
+    engine.db.cache_set("virustotal", result_key, {"found": False}, 600)
+    engine.db.cache_set("virustotal", "legacy-held-result", {"found": False}, 600)
+    engine.db.cache_set("virustotal", meta_key, {"ts": 1.0}, 3600)
+    engine.db.cache_set("malwarebazaar", other_key, {"found": True}, 600)
+
+    engine.scan_path(sample_file, ["virustotal"], refresh_lookups=True)
+    assert engine.db.cache_get("virustotal", result_key) is None
+    assert engine.db.cache_get("virustotal", "legacy-held-result") is None
+    assert engine.db.cache_get("virustotal", meta_key) == {"ts": 1.0}
+    assert engine.db.cache_get("malwarebazaar", other_key) == {"found": True}
+
+    # A confidential scan never clears caches because it never performs lookups.
+    engine.db.cache_set("virustotal", result_key, {"found": False}, 600)
+    engine.scan_path(
+        sample_file, ["virustotal"], confidential=True, refresh_lookups=True
+    )
+    assert engine.db.cache_get("virustotal", result_key) == {"found": False}
 
 
 def test_unknown_plugin_name_is_rejected(tmp_path, sample_file):

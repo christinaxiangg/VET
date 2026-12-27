@@ -39,6 +39,14 @@ def package(
         "--confidential",
         help="Skip every external lookup plugin (results are INCOMPLETE, never PASS).",
     ),
+    refresh_lookups: bool = typer.Option(
+        False,
+        "--refresh-lookups",
+        help=(
+            "Clear cached results for the selected external lookup plugins and fetch fresh "
+            "results (rate limits still apply; ignored for confidential scans)."
+        ),
+    ),
     output_format: str = typer.Option(
         "terminal", "--format", "-f", help="Report format: terminal, json or html."
     ),
@@ -60,6 +68,7 @@ def package(
             plugin_names=plugin,
             scan_archives=scan_archives,
             confidential=confidential or None,
+            refresh_lookups=refresh_lookups,
             expectation=expectation,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)

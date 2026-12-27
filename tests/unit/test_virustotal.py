@@ -202,7 +202,10 @@ def test_no_record_is_incomplete_and_cached():
     assert requests == []
     assert first[0].status is CheckStatus.INCOMPLETE
     assert "no virustotal record" in first[0].title.lower()
+    assert "--refresh-lookups" in first[0].evidence
     assert second[0].details["cached"] is True
+    assert "cached VirusTotal 'no record' answer" in second[0].evidence
+    assert "Refresh cached lookups" in second[0].evidence
 
 
 def test_invalid_api_key_is_incomplete_and_not_cached():

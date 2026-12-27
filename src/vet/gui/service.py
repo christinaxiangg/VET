@@ -102,6 +102,7 @@ class GuiScanService:
         snapshot: bool = False,
         confidential: bool | None = None,
         scan_archives: bool = False,
+        refresh_lookups: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Run the same steps as ``vet scan`` and return the stored outcome.
@@ -113,11 +114,13 @@ class GuiScanService:
         config = load_config(self.config_path)
         setup_logging(config.logging.level, config.logging.file)
         logger.info(
-            "GUI scan requested target=local path=%s plugins=%s confidential=%s archives=%s",
+            "GUI scan requested target=local path=%s plugins=%s confidential=%s archives=%s "
+            "refresh=%s",
             Path(path).name or path,
             list(plugin_names) if plugin_names else "default",
             confidential if confidential is not None else "config",
             scan_archives,
+            refresh_lookups,
         )
         # Validate the local target before opening the database so a missing
         # file or folder never leaves an empty state database behind.
@@ -141,6 +144,7 @@ class GuiScanService:
                 snapshot=snapshot,
                 confidential=confidential,
                 scan_archives=scan_archives,
+                refresh_lookups=refresh_lookups,
                 cancel_event=cancel_event,
             )
         except VetError as exc:
@@ -157,15 +161,17 @@ class GuiScanService:
         plugin_names: Sequence[str] | None = None,
         confidential: bool | None = None,
         scan_archives: bool = False,
+        refresh_lookups: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Fetch and statically scan one PyPI/npm package (never installs or runs it)."""
         config, db = self._bootstrap()
         logger.info(
-            "GUI scan requested target=package registry=%s name=%s version=%s",
+            "GUI scan requested target=package registry=%s name=%s version=%s refresh=%s",
             registry,
             name,
             version or "latest",
+            refresh_lookups,
         )
         try:
             report = scan_package(
@@ -177,6 +183,7 @@ class GuiScanService:
                 plugin_names=plugin_names,
                 confidential=confidential,
                 scan_archives=scan_archives,
+                refresh_lookups=refresh_lookups,
                 cancel_event=cancel_event,
             )
         except VetError as exc:
@@ -198,11 +205,17 @@ class GuiScanService:
         plugin_names: Sequence[str] | None = None,
         confidential: bool | None = None,
         scan_archives: bool = False,
+        refresh_lookups: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Fetch and statically scan one GitHub repository snapshot."""
         config, db = self._bootstrap()
-        logger.info("GUI scan requested target=repo url=%s ref=%s", url, ref or "default")
+        logger.info(
+            "GUI scan requested target=repo url=%s ref=%s refresh=%s",
+            url,
+            ref or "default",
+            refresh_lookups,
+        )
         try:
             report = scan_repo(
                 config,
@@ -212,6 +225,7 @@ class GuiScanService:
                 plugin_names=plugin_names,
                 confidential=confidential,
                 scan_archives=scan_archives,
+                refresh_lookups=refresh_lookups,
                 cancel_event=cancel_event,
             )
         except VetError as exc:

@@ -111,6 +111,87 @@ def test_gui_scan_rejects_missing_files_and_directories(app_config, tmp_path):
     assert not (app_config.parent / "state" / "vet.db").exists()
 
 
+def test_gui_scan_refresh_lookups_bypasses_cached_negative_result(
+    tmp_path, sample_file, monkeypatch
+):
+    config = write_config(
+        tmp_path,
+        {
+            "virustotal": {
+                "enabled": True,
+                "api_key": "test-key",
+                "min_interval_seconds": 0,
+                "cache_ttl_seconds": 3600,
+                "not_found_cache_ttl_seconds": 600,
+            }
+        },
+    )
+    sample_sha = hash_file(sample_file).sha256
+    clean_body = {
+        "data": {
+            "type": "file",
+            "id": sample_sha,
+            "attributes": {
+                "last_analysis_stats": {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "undetected": 10,
+                    "harmless": 0,
+                    "timeout": 0,
+                    "confirmed-timeout": 0,
+                    "failure": 0,
+                    "type-unsupported": 0,
+                },
+                "last_analysis_results": {},
+                "names": ["sample.txt"],
+                "meaningful_name": "sample.txt",
+            },
+        }
+    }
+    responses = iter(
+        [
+            httpx.Response(404, json={"error": {"code": "NotFoundError"}}),
+            httpx.Response(200, json=clean_body),
+        ]
+    )
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return next(responses)
+
+    transport = httpx.MockTransport(handler)
+
+    def fake_build_client(_config):
+        return httpx.Client(transport=transport, follow_redirects=False)
+
+    monkeypatch.setattr("vet.scanners.virustotal._build_client", fake_build_client)
+    service = GuiScanService(config)
+
+    first = service.scan(sample_file)
+    assert first.report.verdict is Verdict.REVIEW
+    assert first.report.complete is False
+    assert "No VirusTotal record" in first.report.findings[0].title
+    assert first.report.findings[0].details["cached"] is False
+    assert len(calls) == 1
+
+    cached = service.scan(sample_file)
+    assert len(calls) == 1
+    assert cached.report.verdict is Verdict.REVIEW
+    assert cached.report.findings[0].details["cached"] is True
+    assert "Refresh cached lookups" in cached.report.findings[0].evidence
+
+    refreshed = service.scan(sample_file, refresh_lookups=True)
+    assert len(calls) == 2
+    assert refreshed.report.verdict is Verdict.PASS
+    assert refreshed.report.complete is True
+    assert refreshed.report.findings[0].details["cached"] is False
+    assert "no detections" in refreshed.report.findings[0].title.lower()
+    log_text = (tmp_path / "state" / "vet.log").read_text(encoding="utf-8")
+    assert "GUI scan requested target=local" in log_text
+    assert "refresh=True" in log_text
+
+
 def test_gui_scan_reloads_config_on_every_scan(tmp_path, sample_file):
     config = write_config(tmp_path)
     service = GuiScanService(config)

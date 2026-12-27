@@ -200,8 +200,9 @@ bytes.
      URL and optional ref, then click **Scan package** / **Scan repo**.
    - **Options:** plugin names (optional; blank uses the normal default or the
      recommended package/repo profile), **Confidential (skip all external
-     lookups)** and **Scan archives** are forwarded to the same core workflow
-     as the CLI flags.
+     lookups)**, **Scan archives**, and **Refresh cached lookups (fetch fresh
+     external results)** are forwarded to the same core workflow as the CLI
+     flags.
    While a scan is running, new requests are refused; **Cancel scan** signals
    the core cancellation event, stops remaining checks, terminates a running
    worker process tree, and reports the scan as cancelled/INCOMPLETE.
@@ -240,6 +241,14 @@ Notes and limits:
 - Pinned local engines that are untrusted or pending (for example ClamAV/YARA
   before human approval) are shown as INCOMPLETE with an explicit notice; they
   never contribute to PASS.
+- External lookup results (VirusTotal, MalwareBazaar, OSV, Scorecard) are cached
+  for their configured TTLs. A cached "No ... record" answer can become stale
+  if the file or package was submitted to the provider afterwards. Tick
+  **Refresh cached lookups** (CLI: `--refresh-lookups`) to clear cached result
+  rows for the selected external lookup plugins and fetch fresh answers. Local
+  rate limits and any provider `Retry-After` back-off still apply, and
+  confidential scans never clear caches because they perform no external
+  lookup.
 - Configuration is reloaded on every scan, so edits to the config file take
   effect on the next scan. Edits to environment variables are process-wide and
   need a GUI restart. For a non-default config, run
@@ -275,6 +284,9 @@ vet scan .\Downloads\tool-setup.exe
 $env:VET_VIRUSTOTAL_API_KEY = "<your key>"
 vet scan .\Downloads\tool-setup.exe --format html --output .\report.html
 
+# Cached "no record" answer seems stale after a later upload? Query fresh
+vet scan .\Downloads\tool-setup.exe --refresh-lookups
+
 # Verify supplied provenance expectations (flags or --manifest file.yaml)
 vet scan .\Downloads\tool-setup.exe --plugin dummy `
     --expected-sha256 <full-sha256> `
@@ -305,7 +317,7 @@ vet tools verify
 
 ## Commands
 
-### `vet scan <file> [provenance options] [--plugin NAME] [--scan-archives] [--snapshot] [--confidential] [--format terminal|json|html] [--output FILE]`
+### `vet scan <file> [provenance options] [--plugin NAME] [--scan-archives] [--snapshot] [--confidential] [--refresh-lookups] [--format terminal|json|html] [--output FILE]`
 
 Inspects a local file **read-only**: the file is hashed and classified in place,
 never executed or installed. Runs the default-enabled plugins (currently
@@ -362,6 +374,13 @@ Provenance and archive options:
   available as `confidential: true` in a manifest, `privacy.default_confidential`
   in config, and the GUI Confidential checkbox. External plugins that are not
   lookups (for example cloud-independent local engines) are unaffected.
+- `--refresh-lookups` clears cached result rows for the selected
+  `external_lookup` plugins before scanning, so their next lookup queries the
+  provider again. Cache metadata used for local throttling and provider
+  `Retry-After` back-off is preserved, non-lookup plugins (and other providers'
+  caches) are untouched, and a confidential scan never clears caches because it
+  performs no external lookup. The GUI exposes the same option as **Refresh
+  cached lookups (fetch fresh external results)**.
 
 Expectation options are validated before the file is read or any network call
 is made; invalid values (bad SHA-256, non-HTTPS release page, unknown signature
@@ -386,7 +405,7 @@ approves it automatically and never prints a verdict to the console. Approval
 is only recorded through the explicit **Approve…** dialog (note +
 confirmation, force for REJECT), which calls the shared approval service.
 
-### `vet package <registry> <name> [--version VER] [--plugin NAME] [--scan-archives] [--confidential] [--manifest FILE] [--format ...] [--output FILE]`
+### `vet package <registry> <name> [--version VER] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--manifest FILE] [--format ...] [--output FILE]`
 
 Fetches a PyPI (`pypi`) or npm (`npm`, scoped `@scope/name` supported) package
 archive over HTTPS into quarantine, verifies the registry-provided digest
@@ -401,10 +420,11 @@ INCOMPLETE), suspicious install lifecycles (`preinstall`/`install`/
 Python) as **static evidence only**, and records the typed package subject
 (registry, name, version, integrity, scripts, artifact SHA-256) for reports.
 Nothing is installed, built or executed; no lifecycle script or `setup.py` is
-ever run. `guarddog` can be requested with `--plugin guarddog` but fails
-closed as pending until a human pins it in `tools.lock`.
+ever run. `--refresh-lookups` applies to the profile's external lookups exactly
+as in `vet scan`. `guarddog` can be requested with `--plugin guarddog` but
+fails closed as pending until a human pins it in `tools.lock`.
 
-### `vet repo <https-url> [--ref REF] [--plugin NAME] [--scan-archives] [--confidential] [--manifest FILE] [--format ...] [--output FILE]`
+### `vet repo <https-url> [--ref REF] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--manifest FILE] [--format ...] [--output FILE]`
 
 Accepts only `https://github.com/owner/repo` (optionally `.git` or
 `/tree/<ref>`) URLs. Fetches repository metadata, the resolved commit SHA and
@@ -414,18 +434,21 @@ normal pipeline. `--ref` selects a branch, tag or commit (overrides an embedded
 `/tree/<ref>`). `--scan-archives` safely expands the tarball and scans every
 member. The default profile is `virustotal, malwarebazaar, repo_provenance,
 scorecard, osv` (plus `artifact` if a manifest supplies expectations).
-`repo_provenance` reports repository age, archived state and maintainers;
+`--refresh-lookups` applies to the profile's external lookups exactly as in
+`vet scan`. `repo_provenance` reports repository age, archived state and maintainers;
 missing metadata is INCOMPLETE, never clean. `scorecard` queries the public
 OpenSSF Scorecard HTTP API for the commit (no pinned CLI; 404/API failure is
 INCOMPLETE). No `git` clone, hooks, submodules, build, install or repository
 code execution occurs.
 
-### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [provenance options] [--scan-archives] [--confidential] [--format ...] [--output FILE]`
+### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [provenance options] [--scan-archives] [--confidential] [--refresh-lookups] [--format ...] [--output FILE]`
 
 Downloads an HTTPS URL into quarantine, hashing while streaming, then scans the
 quarantined artifact with the same pipeline as `vet scan`. `--no-scan` only
 downloads and prints a provenance summary (exit 0 on success); combining it
 with `--format` or `--output` is rejected before any request is made.
+`--refresh-lookups` is forwarded to the post-download scan and has no effect
+with `--no-scan`.
 
 `download` accepts the same expectation options as `scan` (`--expected-sha256`,
 `--expected-publisher`, `--release-page`, `--signature`, `--signature-type`,
@@ -588,7 +611,12 @@ in-process (there is no registration path for them).
 - Free public API limits are 4 requests/minute and 500/day. `vet` spaces
   requests by `virustotal.min_interval_seconds` (default 15s), caches found
   reports for `cache_ttl_seconds` (default 24h) and "no record" for
-  `not_found_cache_ttl_seconds` (default 1h) in SQLite.
+  `not_found_cache_ttl_seconds` (default 1h) in SQLite. Cached "no record"
+  answers can become stale if the file is uploaded to VirusTotal afterwards;
+  the cached-negative evidence says so. Run again with `--refresh-lookups`
+  (GUI: **Refresh cached lookups**) to clear cached result rows for the
+  selected external lookup plugins while preserving the local throttle and
+  `Retry-After` metadata, then query VirusTotal fresh.
 - Privacy: hashes sent to VirusTotal may enter its dataset. Disable the lookup
   with `virustotal.enabled: false` / `VET_VIRUSTOTAL_ENABLED=false`, or mark a
   scan confidential with `--confidential` / `confidential: true` in a manifest
@@ -644,7 +672,9 @@ plugin field, or the package/repo recommended profiles).
   MalwareBazaar API. Never calls sample-download endpoints. `ok` is a CRITICAL
   complete detection; `hash_not_found`/`no_results` and API/auth/network
   failures are INCOMPLETE; found and not-found results use separate cache
-  TTLs; an optional `VET_MALWAREBAZAAR_API_KEY` is never logged or cached.
+  TTLs; cached not-found results explain that later uploads can make them
+  stale and point to `--refresh-lookups` / **Refresh cached lookups**; an
+  optional `VET_MALWAREBAZAAR_API_KEY` is never logged or cached.
 - `osv` — built-in OSV.dev batch/detail query over recognized lockfiles
   (`requirements.txt`, `poetry.lock`, `Pipfile.lock`, `package-lock.json`,
   `yarn.lock`, `pnpm-lock.yaml`, `go.mod`, `Cargo.lock`). Malformed/oversized/
@@ -914,7 +944,7 @@ found.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The current baseline is **1242 passed, 4 skipped, 1 warning** (Windows, CPython
+The current baseline is **1248 passed, 4 skipped, 1 warning** (Windows, CPython
 3.12.10, 2026-12-27) with Ruff clean. The four skips are the real-engine tests
 in `tests/integration/test_real_engines.py` that wait on human approval for the
 ClamAV/YARA pins plus the two-engine EICAR gate; all other real-engine tests
@@ -923,7 +953,7 @@ trusted engine) and every fake-worker test run. The warning is intentional in
 the test suite (invalid-input/expected-warning path), not a failed check. The
 suite covers unit tests (models, risk rules, hashing, file type, config,
 quarantine, download, VirusTotal, MalwareBazaar, OSV and lockfile parsers,
-provider cache, package/repository intake and plugins, pinned YARA manifest,
+provider cache and result-only lookup refresh, package/repository intake and plugins, pinned YARA manifest,
 external-engine fake-worker adapters, storage and v1 -> v2 migration, lockfile
 and generalized trust methods, detached signatures, expectations and manifests,
 artifact provenance, safe archive extraction, pipeline TOCTOU/snapshot/archive
@@ -991,8 +1021,10 @@ quarantine/     default quarantine root (contents gitignored)
   `--confidential`, the manifest `confidential: true`, the config
   `privacy.default_confidential`, or the GUI Confidential checkbox to skip
   every external lookup (recorded as INCOMPLETE, never PASS). External lookup
-  failures or missing keys are INCOMPLETE, never clean. `guarddog` is not yet
-  pinned and fails closed as pending.
+  failures or missing keys are INCOMPLETE, never clean. Cached provider answers
+  can be stale within their TTL; use `--refresh-lookups` / **Refresh cached
+  lookups** to fetch fresh external results when a cached no-record answer may
+  be outdated. `guarddog` is not yet pinned and fails closed as pending.
 - **Process isolation is not an OS sandbox.** Built-in plugins are reviewed
   first-party Python and run in-process; third-party in-process plugin loading
   is disabled. External scanner adapters run in a worker child process with an

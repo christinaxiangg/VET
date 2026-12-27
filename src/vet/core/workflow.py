@@ -79,6 +79,7 @@ def _scan_artifact(
     scan_archives: bool,
     expectation: ProvenanceExpectation | None,
     confidential: bool | None,
+    refresh_lookups: bool,
     cancel_event: threading.Event | None,
 ) -> Report:
     selected = resolve_scan_plugins(
@@ -88,7 +89,10 @@ def _scan_artifact(
         artifact, expectation=expectation, confidential=confidential, config=config
     )
     return ScanEngine(config, db).scan_artifact(
-        prepared, selected, cancel_event=cancel_event
+        prepared,
+        selected,
+        refresh_lookups=refresh_lookups,
+        cancel_event=cancel_event,
     )
 
 
@@ -102,6 +106,7 @@ def scan_local(
     snapshot: bool = False,
     confidential: bool | None = None,
     scan_archives: bool = False,
+    refresh_lookups: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> Report:
     """Scan one local file in place (or snapshot it) through the core pipeline."""
@@ -112,6 +117,7 @@ def scan_local(
         snapshot=snapshot,
         expectation=expectation,
         confidential=confidential,
+        refresh_lookups=refresh_lookups,
         cancel_event=cancel_event,
     )
 
@@ -126,15 +132,17 @@ def scan_package(
     plugin_names: Sequence[str] | None = None,
     scan_archives: bool = False,
     confidential: bool | None = None,
+    refresh_lookups: bool = False,
     cancel_event: threading.Event | None = None,
     expectation: ProvenanceExpectation | None = None,
 ) -> Report:
     """Fetch one registry package into quarantine and scan it without executing code."""
     logger.info(
-        "workflow package start registry=%s name=%s version=%s",
+        "workflow package start registry=%s name=%s version=%s refresh_lookups=%s",
         registry,
         name,
         version or "latest",
+        refresh_lookups,
     )
     artifact = fetch_package(
         registry,
@@ -152,6 +160,7 @@ def scan_package(
         scan_archives=scan_archives,
         expectation=expectation,
         confidential=confidential,
+        refresh_lookups=refresh_lookups,
         cancel_event=cancel_event,
     )
     logger.info(
@@ -174,11 +183,17 @@ def scan_repo(
     plugin_names: Sequence[str] | None = None,
     scan_archives: bool = False,
     confidential: bool | None = None,
+    refresh_lookups: bool = False,
     cancel_event: threading.Event | None = None,
     expectation: ProvenanceExpectation | None = None,
 ) -> Report:
     """Fetch one GitHub repository tarball into quarantine and scan it statically."""
-    logger.info("workflow repo start url=%s ref=%s", url, ref or "default")
+    logger.info(
+        "workflow repo start url=%s ref=%s refresh_lookups=%s",
+        url,
+        ref or "default",
+        refresh_lookups,
+    )
     artifact = fetch_repo(
         url,
         config=config,
@@ -194,6 +209,7 @@ def scan_repo(
         scan_archives=scan_archives,
         expectation=expectation,
         confidential=confidential,
+        refresh_lookups=refresh_lookups,
         cancel_event=cancel_event,
     )
     repository = artifact.repository

@@ -82,6 +82,14 @@ def download(
         "--confidential",
         help="Skip every external lookup plugin (results are INCOMPLETE, never PASS).",
     ),
+    refresh_lookups: bool = typer.Option(
+        False,
+        "--refresh-lookups",
+        help=(
+            "Clear cached results for the selected external lookup plugins and fetch fresh "
+            "results (rate limits still apply; ignored for confidential and no-scan runs)."
+        ),
+    ),
     max_size_mb: int | None = typer.Option(
         None, "--max-size-mb", min=1, help="Override the configured download size limit."
     ),
@@ -145,7 +153,9 @@ def download(
             confidential=bool(artifact.confidential or marker),
         )
         report = ScanEngine(config, state.db).scan_artifact(
-            expected_artifact, plugin_names=selected
+            expected_artifact,
+            plugin_names=selected,
+            refresh_lookups=refresh_lookups,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:

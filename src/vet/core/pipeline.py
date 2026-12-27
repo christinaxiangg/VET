@@ -108,6 +108,7 @@ class ScanEngine:
         snapshot: bool = False,
         expectation: ProvenanceExpectation | None = None,
         confidential: bool | None = None,
+        refresh_lookups: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Report:
         """Scan a local file read-only (never copied, moved or executed unless snapshot).
@@ -117,6 +118,8 @@ class ScanEngine:
         explicit provenance expectations to the artifact before scanning.
         ``confidential=True`` (or the configured privacy default) skips every
         external lookup plugin and records the skip as INCOMPLETE.
+        ``refresh_lookups=True`` clears cached results for the selected
+        external lookup plugins before scanning (never for confidential scans).
         """
         artifact = build_local_artifact(path)
         if expectation is not None:
@@ -135,13 +138,19 @@ class ScanEngine:
             artifact = snapshot_to_quarantine(
                 artifact, Quarantine(self.config.quarantine.path)
             )
-        return self.scan_artifact(artifact, plugin_names, cancel_event=cancel_event)
+        return self.scan_artifact(
+            artifact,
+            plugin_names,
+            refresh_lookups=refresh_lookups,
+            cancel_event=cancel_event,
+        )
 
     def scan_artifact(
         self,
         artifact: Artifact,
         plugin_names: Sequence[str] | None = None,
         *,
+        refresh_lookups: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Report:
         """Run the selected plugins on an artifact, evaluate it and persist the report."""
@@ -151,6 +160,24 @@ class ScanEngine:
         ):
             artifact = replace(artifact, confidential=True)
         plugins = list(build_plugins(self.config, self.db, plugin_names))
+        if refresh_lookups:
+            if artifact.confidential:
+                logger.info("scan refresh lookups skipped: artifact is confidential")
+            else:
+                providers = sorted(
+                    {
+                        plugin.metadata.name
+                        for plugin in plugins
+                        if plugin.metadata.external_lookup
+                    }
+                )
+                if providers:
+                    cleared = self.db.cache_clear_results(providers)
+                    logger.info(
+                        "scan refresh lookups providers=%s cleared=%d",
+                        providers,
+                        cleared,
+                    )
         report = self._scan_with_plugins(artifact, plugins, cancel_event)
         self.db.save_report(report)
         logger.info(

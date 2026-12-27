@@ -207,6 +207,7 @@ def test_scan_local_resolves_defaults_markers_and_forwards_options(
         snapshot=True,
         confidential=True,
         scan_archives=True,
+        refresh_lookups=True,
         cancel_event=cancel,
     )
     engine = fake_engine.instances[-1]
@@ -215,6 +216,7 @@ def test_scan_local_resolves_defaults_markers_and_forwards_options(
     assert call["plugin_names"] == ["dummy", "archive"]
     assert call["snapshot"] is True
     assert call["confidential"] is True
+    assert call["refresh_lookups"] is True
     assert call["cancel_event"] is cancel
     assert call["expectation"] is expectation
     assert report.verdict is Verdict.PASS
@@ -285,6 +287,7 @@ def test_scan_package_uses_recommended_profile_markers_and_logs(
             plugin_names=None,
             scan_archives=True,
             confidential=True,
+            refresh_lookups=True,
             cancel_event=cancel,
             expectation=expectation,
         )
@@ -305,6 +308,7 @@ def test_scan_package_uses_recommended_profile_markers_and_logs(
     assert call["artifact"].package == artifact.package
     assert call["artifact"].confidential is True
     assert call["artifact"].expectation == expectation
+    assert call["refresh_lookups"] is True
     assert call["cancel_event"] is cancel
     assert report.artifact.package.name == "alpha"
     assert "workflow package start registry=pypi name=alpha version=1.0.0" in caplog.text
@@ -390,6 +394,7 @@ def test_scan_repo_uses_repo_profile_forwards_ref_and_logs(
             "https://github.com/acme/widget",
             ref="release/1.0",
             scan_archives=True,
+            refresh_lookups=True,
             expectation=expectation,
         )
 
@@ -407,6 +412,7 @@ def test_scan_repo_uses_repo_profile_forwards_ref_and_logs(
     assert call["artifact"].repository == artifact.repository
     assert call["artifact"].confidential is False
     assert call["artifact"].expectation == expectation
+    assert call["refresh_lookups"] is True
     assert "workflow repo start url=https://github.com/acme/widget ref=release/1.0" in caplog.text
     assert "workflow repo finish repo=acme/widget commit=" + "c" * 40 in caplog.text
     assert f"sha256={artifact.sha256}" in caplog.text
