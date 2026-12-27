@@ -9,6 +9,9 @@
 #   VET_TOOLS_LOCK           Path to tools.lock
 #   VET_LOG_LEVEL            DEBUG / INFO / WARNING / ERROR
 #   VET_LOG_FILE             Log file path ("none" disables file logging)
+#   VET_MALWAREBAZAAR_API_KEY  Optional MalwareBazaar auth key (hash lookups only)
+#   VET_GITHUB_TOKEN         Optional GitHub API token for repository metadata
+#   VET_CLAMAV_DATABASE_DIR  ClamAV signature database directory
 
 storage:
   # SQLite database holding scans, findings, approvals, caches and tool checks.
@@ -20,7 +23,8 @@ quarantine:
   path: ../quarantine
 
 logging:
-  level: INFO
+  level: DEBUG
+  # Relative to this config file, keeping logs under the repository root.
   file: ../.vet/logs/vet.log
 
 download:
@@ -48,6 +52,72 @@ virustotal:
   # The free public API allows 4 requests per minute, so vet spaces requests
   # at least this many seconds apart. Set to 0 to disable local throttling.
   min_interval_seconds: 15
+
+malwarebazaar:
+  enabled: true
+  # Prefer the VET_MALWAREBAZAAR_API_KEY environment variable.
+  api_key: ""
+  base_url: "https://mb-api.abuse.ch/api/v1/"
+  timeout_seconds: 20
+  cache_ttl_seconds: 86400
+  not_found_cache_ttl_seconds: 3600
+  min_interval_seconds: 15
+  cache_version: 1
+
+osv:
+  enabled: true
+  base_url: "https://api.osv.dev"
+  timeout_seconds: 20
+  cache_ttl_seconds: 86400
+  min_interval_seconds: 0
+  cache_version: 1
+  max_lockfile_bytes: 2097152
+
+scorecard:
+  enabled: true
+  base_url: "https://api.securityscorecards.dev"
+  timeout_seconds: 20
+  cache_ttl_seconds: 86400
+  min_interval_seconds: 0
+  cache_version: 1
+
+defender:
+  timeout_seconds: 180
+
+clamav:
+  timeout_seconds: 180
+  max_file_size_mb: 64
+  max_scan_size_mb: 128
+  # Leave empty to use the database directory beside the pinned binary.
+  database_dir: ""
+
+yara:
+  timeout_seconds: 120
+  rules_manifest: ../rules/yara/manifest.yaml
+  max_rule_age_days: 365
+
+package:
+  pypi_base_url: "https://pypi.org/pypi"
+  npm_base_url: "https://registry.npmjs.org"
+  timeout_seconds: 30
+  cache_ttl_seconds: 300
+  max_metadata_bytes: 8388608
+
+repo:
+  github_api_base_url: "https://api.github.com"
+  codeload_base_url: "https://codeload.github.com"
+  # Prefer the VET_GITHUB_TOKEN environment variable for higher API rate limits.
+  token: ""
+  timeout_seconds: 30
+  cache_ttl_seconds: 300
+
+guarddog:
+  timeout_seconds: 180
+
+privacy:
+  # Set true to skip all external lookups by default. Per-scan --confidential
+  # or manifest "confidential: true" always overrides this.
+  default_confidential: false
 
 tools:
   # Pinned scanners and their verification evidence. Every scanner must be

@@ -27,6 +27,7 @@ import copy
 import hmac
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -106,28 +107,51 @@ class ScanEngine:
         *,
         snapshot: bool = False,
         expectation: ProvenanceExpectation | None = None,
+        confidential: bool | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Report:
         """Scan a local file read-only (never copied, moved or executed unless snapshot).
 
         With ``snapshot=True`` the file is copied into immutable quarantine
         storage first and the scan runs on that copy. ``expectation`` attaches
         explicit provenance expectations to the artifact before scanning.
+        ``confidential=True`` (or the configured privacy default) skips every
+        external lookup plugin and records the skip as INCOMPLETE.
         """
         artifact = build_local_artifact(path)
         if expectation is not None:
             artifact = replace(artifact, expectation=expectation)
+        marker = self.config.privacy.default_confidential if confidential is None else confidential
+        if marker or (expectation is not None and expectation.confidential):
+            artifact = replace(artifact, confidential=True)
+        logger.info(
+            "intake local artifact=%s sha256=%s size=%d confidential=%s",
+            artifact.name,
+            artifact.sha256,
+            artifact.size_bytes,
+            artifact.confidential,
+        )
         if snapshot:
             artifact = snapshot_to_quarantine(
                 artifact, Quarantine(self.config.quarantine.path)
             )
-        return self.scan_artifact(artifact, plugin_names)
+        return self.scan_artifact(artifact, plugin_names, cancel_event=cancel_event)
 
     def scan_artifact(
-        self, artifact: Artifact, plugin_names: Sequence[str] | None = None
+        self,
+        artifact: Artifact,
+        plugin_names: Sequence[str] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> Report:
         """Run the selected plugins on an artifact, evaluate it and persist the report."""
+        if (
+            (self.config.privacy.default_confidential or artifact.expectation.confidential)
+            and not artifact.confidential
+        ):
+            artifact = replace(artifact, confidential=True)
         plugins = list(build_plugins(self.config, self.db, plugin_names))
-        report = self._scan_with_plugins(artifact, plugins)
+        report = self._scan_with_plugins(artifact, plugins, cancel_event)
         self.db.save_report(report)
         logger.info(
             "scan stored id=%s verdict=%s complete=%s findings=%d children=%d",
@@ -141,7 +165,10 @@ class ScanEngine:
 
     # --------------------------------------------------------------- scanning
     def _scan_with_plugins(
-        self, artifact: Artifact, base_plugins: list[ScannerPlugin]
+        self,
+        artifact: Artifact,
+        base_plugins: list[ScannerPlugin],
+        cancel_event: threading.Event | None = None,
     ) -> Report:
         """Scan one artifact with the given explicit plugin list (no persistence)."""
         effective: list[ScannerPlugin] = list(base_plugins)
@@ -153,9 +180,10 @@ class ScanEngine:
             effective.append(build_builtin_plugin("artifact", self.config, self.db))
 
         logger.info(
-            "scan start artifact=%s sha256=%s plugins=%s",
+            "scan start artifact=%s sha256=%s confidential=%s plugins=%s",
             artifact.name,
             artifact.sha256,
+            artifact.confidential,
             [plugin.metadata.name for plugin in effective],
         )
 
@@ -181,15 +209,26 @@ class ScanEngine:
             findings = [self._integrity_finding(artifact, integrity_failure)]
         else:
             for plugin in effective:
+                if cancel_event is not None and cancel_event.is_set():
+                    logger.info(
+                        "scan cancelled artifact=%s sha256=%s before_plugin=%s",
+                        artifact.name,
+                        artifact.sha256,
+                        plugin.metadata.name,
+                    )
+                    findings.append(self._cancelled_finding(plugin.metadata.name))
+                    break
                 if isinstance(plugin, ArchivePlugin):
                     run, plugin_findings, plugin_children = self._run_archive_plugin(
-                        plugin, artifact, base_plugins
+                        plugin, artifact, base_plugins, cancel_event
                     )
                     runs.append(run)
                     findings.extend(plugin_findings)
                     children.extend(plugin_children)
                 else:
-                    run, plugin_findings = self._run_plugin(plugin, artifact)
+                    run, plugin_findings = self._run_plugin(
+                        plugin, artifact, cancel_event=cancel_event
+                    )
                     runs.append(run)
                     findings.extend(plugin_findings)
                 if in_place and plugin.metadata.execution == "external":
@@ -210,6 +249,18 @@ class ScanEngine:
 
         decision = evaluate(findings)
         now = self._clock()
+        if integrity_failure is None:
+            logger.info(
+                "verdict evaluated artifact=%s sha256=%s verdict=%s complete=%s "
+                "findings=%d children=%d reasons=%s",
+                artifact.name,
+                artifact.sha256,
+                decision.verdict.value,
+                decision.complete,
+                len(findings),
+                len(children),
+                list(decision.reasons),
+            )
         return Report(
             scan_id=new_scan_id(now),
             created_at=now,
@@ -258,6 +309,24 @@ class ScanEngine:
         )
 
     @staticmethod
+    def _cancelled_finding(plugin_name: str | None = None) -> Finding:
+        details: dict[str, object] = {"cancelled": True}
+        if plugin_name:
+            details["plugin"] = plugin_name
+        subject = f" before plugin '{plugin_name}'" if plugin_name else ""
+        return Finding(
+            check="cancelled",
+            severity=Severity.LOW,
+            status=CheckStatus.INCOMPLETE,
+            title="Scan cancelled by the user",
+            evidence=(
+                f"The scan was cancelled{subject}. Remaining checks did not run, so this "
+                "result is incomplete and cannot be PASS."
+            ),
+            details=details,
+        )
+
+    @staticmethod
     def _enrich_artifact_signature(artifact: Artifact, findings: list[Finding]) -> Artifact:
         for finding in findings:
             raw = finding.details.get("signature")
@@ -271,7 +340,11 @@ class ScanEngine:
 
     # --------------------------------------------------------------- plugins
     def _run_plugin(
-        self, plugin: ScannerPlugin, artifact: Artifact
+        self,
+        plugin: ScannerPlugin,
+        artifact: Artifact,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[PluginRun, list[Finding]]:
         meta = plugin.metadata
         started = time.perf_counter()
@@ -285,7 +358,32 @@ class ScanEngine:
         findings: list[Finding]
 
         execution = getattr(meta, "execution", "")
-        if execution not in PLUGIN_EXECUTION_CLASSES:
+        if cancel_event is not None and cancel_event.is_set():
+            findings = [self._cancelled_finding(meta.name)]
+        elif artifact.confidential and meta.external_lookup:
+            logger.info(
+                "plugin %s skipped: artifact is confidential (external lookups disabled)",
+                meta.name,
+            )
+            findings = [
+                Finding(
+                    check=meta.name,
+                    severity=Severity.LOW,
+                    status=CheckStatus.INCOMPLETE,
+                    title=f"External lookup skipped: {meta.name}",
+                    evidence=(
+                        "The artifact is marked confidential, so every external lookup plugin "
+                        "was skipped. No file bytes, hashes or metadata were sent to an "
+                        "external service."
+                    ),
+                    details={
+                        "confidential": True,
+                        "skipped": True,
+                        "external_lookup": True,
+                    },
+                )
+            ]
+        elif execution not in PLUGIN_EXECUTION_CLASSES:
             logger.warning(
                 "plugin %s not run: invalid execution class %r", meta.name, execution
             )
@@ -320,7 +418,12 @@ class ScanEngine:
                     )
                 ]
             else:
-                tool_verified, tool_version, reasons = self._verify_tool(meta.requires_tool)
+                (
+                    tool_verified,
+                    tool_version,
+                    reasons,
+                    tool_path,
+                ) = self._verify_tool(meta.requires_tool, plugin=meta.name)
                 if not tool_verified:
                     blocked_reason = "; ".join(reasons) or "the required tool is not trusted"
                     logger.warning("plugin %s skipped: %s", meta.name, blocked_reason)
@@ -338,46 +441,114 @@ class ScanEngine:
                 else:
                     request: dict[str, object] | None = None
                     command: list[str] | None = None
+                    preflight_problem: Finding | None = None
                     try:
-                        built = plugin.build_worker_request(artifact)
-                        if not isinstance(built, dict):
-                            raise TypeError("build_worker_request must return a dict")
-                        built_command = plugin.worker_command()
+                        preflight_problem = plugin.preflight(artifact)
                     except Exception as exc:
                         logger.exception(
-                            "external plugin %s could not build a worker request", meta.name
+                            "external plugin %s preflight raised an exception", meta.name
                         )
-                        findings = [
-                            Finding(
-                                check=meta.name,
-                                severity=Severity.LOW,
-                                status=CheckStatus.INCOMPLETE,
-                                title="External plugin failed to build a worker request",
-                                evidence=f"{type(exc).__name__}: {exc}",
-                            )
-                        ]
+                        preflight_problem = Finding(
+                            check=meta.name,
+                            severity=Severity.LOW,
+                            status=CheckStatus.INCOMPLETE,
+                            title="External plugin preflight failed",
+                            evidence=f"{type(exc).__name__}: {exc}",
+                        )
+                    if preflight_problem is not None:
+                        logger.warning(
+                            "external plugin %s preflight blocked the scan: %s",
+                            meta.name,
+                            preflight_problem.title,
+                        )
+                        findings = [preflight_problem]
                     else:
-                        request = built
-                        command = built_command
+                        try:
+                            built = plugin.build_worker_request(artifact)
+                            if not isinstance(built, dict):
+                                raise TypeError("build_worker_request must return a dict")
+                            built_command = plugin.worker_command()
+                        except Exception as exc:
+                            logger.exception(
+                                "external plugin %s could not build a worker request", meta.name
+                            )
+                            findings = [
+                                Finding(
+                                    check=meta.name,
+                                    severity=Severity.LOW,
+                                    status=CheckStatus.INCOMPLETE,
+                                    title="External plugin failed to build a worker request",
+                                    evidence=f"{type(exc).__name__}: {exc}",
+                                )
+                            ]
+                        else:
+                            request = dict(built)
+                            if plugin.needs_tool_path:
+                                # The verified path comes from tools.lock, never
+                                # from the plugin or from PATH inside the worker.
+                                request["tool"] = tool_path
+                            command = built_command
                     if request is not None:
                         sandbox_mode = "process"
-                        outcome = execute_worker(
-                            request,
-                            command=command,
-                            timeout_seconds=meta.timeout_seconds,
+                        logger.info(
+                            "external worker start plugin=%s adapter=%s tool=%s "
+                            "artifact_sha256=%s timeout=%s",
+                            meta.name,
+                            request.get("adapter"),
+                            meta.requires_tool,
+                            artifact.sha256,
+                            meta.timeout_seconds,
                         )
+                        worker_kwargs: dict[str, object] = {
+                            "command": command,
+                            "timeout_seconds": meta.timeout_seconds,
+                        }
+                        if cancel_event is not None:
+                            worker_kwargs["cancel_event"] = cancel_event
+                        outcome = execute_worker(request, **worker_kwargs)
                         exit_code = outcome.exit_code
                         timed_out = outcome.timed_out
                         worker_version = outcome.worker_version
                         signature_db_version = outcome.signature_db_version
                         if tool_version is None and outcome.tool_version:
                             tool_version = outcome.tool_version
-                        if not outcome.ok or not outcome.findings:
+                        if outcome.cancelled:
+                            logger.info(
+                                "external worker cancelled plugin=%s adapter=%s "
+                                "artifact_sha256=%s",
+                                meta.name,
+                                request.get("adapter"),
+                                artifact.sha256,
+                            )
+                            findings = [
+                                Finding(
+                                    check=meta.name,
+                                    severity=Severity.LOW,
+                                    status=CheckStatus.INCOMPLETE,
+                                    title="Scan cancelled by the user",
+                                    evidence=(
+                                        outcome.error
+                                        or "The worker process tree was terminated because "
+                                        "the scan was cancelled."
+                                    ),
+                                    details={
+                                        "cancelled": True,
+                                        "exit_code": outcome.exit_code,
+                                    },
+                                )
+                            ]
+                        elif not outcome.ok or not outcome.findings:
                             evidence = (
                                 outcome.error or "Worker returned no usable findings."
                             )
                             logger.warning(
-                                "external plugin %s worker failed: %s", meta.name, evidence
+                                "external worker failed plugin=%s adapter=%s exit=%s "
+                                "timed_out=%s error=%s",
+                                meta.name,
+                                request.get("adapter"),
+                                outcome.exit_code,
+                                outcome.timed_out,
+                                evidence,
                             )
                             findings = [
                                 Finding(
@@ -409,11 +580,28 @@ class ScanEngine:
                                         ),
                                     )
                                 ]
+                            logger.info(
+                                "external worker finish plugin=%s adapter=%s exit=%s "
+                                "duration_ms=%s findings=%d tool_version=%s "
+                                "signature_db_version=%s",
+                                meta.name,
+                                request.get("adapter"),
+                                outcome.exit_code,
+                                outcome.duration_ms,
+                                len(findings),
+                                outcome.tool_version,
+                                outcome.signature_db_version,
+                            )
         else:
             # Built-in plugin: part of vet's trusted computing base, run in-process.
             blocked_reason: str | None = None
             if meta.requires_tool:
-                tool_verified, tool_version, reasons = self._verify_tool(meta.requires_tool)
+                (
+                    tool_verified,
+                    tool_version,
+                    reasons,
+                    _,
+                ) = self._verify_tool(meta.requires_tool, plugin=meta.name)
                 if not tool_verified:
                     blocked_reason = "; ".join(reasons) or "the required tool is not trusted"
 
@@ -459,6 +647,15 @@ class ScanEngine:
                     ]
 
         duration_ms = int((time.perf_counter() - started) * 1000)
+        complete = all(finding.status is CheckStatus.COMPLETE for finding in findings)
+        logger.info(
+            "plugin finish plugin=%s artifact_sha256=%s complete=%s findings=%d duration_ms=%d",
+            meta.name,
+            artifact.sha256,
+            complete,
+            len(findings),
+            duration_ms,
+        )
         run = PluginRun(
             name=meta.name,
             version=meta.version,
@@ -475,14 +672,44 @@ class ScanEngine:
         )
         return run, findings
 
-    def _verify_tool(self, tool_name: str) -> tuple[bool, str | None, tuple[str, ...]]:
+    def _verify_tool(
+        self, tool_name: str, *, plugin: str | None = None
+    ) -> tuple[bool, str | None, tuple[str, ...], str | None]:
         try:
             manager = self._trust_manager()
         except LockfileError as exc:
-            return False, None, (f"Trust store unavailable: {exc}",)
+            logger.warning(
+                "tool verification failed tool=%s plugin=%s reason=trust store unavailable: %s",
+                tool_name,
+                plugin,
+                exc,
+            )
+            return False, None, (f"Trust store unavailable: {exc}",), None
         result = manager.verify(tool_name, now=self._clock())
         self.db.record_tool_verification(result)
-        return result.trusted, result.observed_version, result.reasons
+        if result.trusted:
+            logger.info(
+                "tool verified tool=%s plugin=%s status=%s version=%s path=%s",
+                tool_name,
+                plugin,
+                result.status,
+                result.observed_version,
+                result.path,
+            )
+        else:
+            logger.warning(
+                "tool verification failed tool=%s plugin=%s status=%s reasons=%s",
+                tool_name,
+                plugin,
+                result.status,
+                list(result.reasons),
+            )
+        return (
+            result.trusted,
+            result.observed_version,
+            result.reasons,
+            result.path,
+        )
 
     def _trust_manager(self) -> TrustManager:
         if self._trust is None:
@@ -500,11 +727,12 @@ class ScanEngine:
         plugin: ArchivePlugin,
         artifact: Artifact,
         base_plugins: list[ScannerPlugin],
+        cancel_event: threading.Event | None = None,
     ) -> tuple[PluginRun, list[Finding], list[Report]]:
         meta = plugin.metadata
         started = time.perf_counter()
         try:
-            findings, children = self._handle_archive(artifact, base_plugins)
+            findings, children = self._handle_archive(artifact, base_plugins, cancel_event)
         except Exception as exc:  # fail closed if archive coordination breaks
             logger.exception("archive handling raised an exception")
             findings = [
@@ -528,10 +756,20 @@ class ScanEngine:
         return run, findings, children
 
     def _handle_archive(
-        self, artifact: Artifact, base_plugins: list[ScannerPlugin]
+        self,
+        artifact: Artifact,
+        base_plugins: list[ScannerPlugin],
+        cancel_event: threading.Event | None = None,
     ) -> tuple[list[Finding], list[Report]]:
         limits = self.config.archive
+        if cancel_event is not None and cancel_event.is_set():
+            return [self._cancelled_finding("archive")], []
         if not looks_like_archive(artifact.path, artifact.file_type):
+            logger.info(
+                "archive check artifact=%s sha256=%s result=not_an_archive",
+                artifact.name,
+                artifact.sha256,
+            )
             return [
                 Finding(
                     check="archive",
@@ -547,6 +785,13 @@ class ScanEngine:
             ], []
 
         if artifact.depth >= limits.max_depth:
+            logger.warning(
+                "archive extraction skipped artifact=%s sha256=%s depth=%d max_depth=%d",
+                artifact.name,
+                artifact.sha256,
+                artifact.depth,
+                limits.max_depth,
+            )
             return [
                 Finding(
                     check="archive",
@@ -580,10 +825,23 @@ class ScanEngine:
                 )
             ], []
 
+        logger.info(
+            "archive detected artifact=%s sha256=%s type=%s depth=%d",
+            artifact.name,
+            artifact.sha256,
+            artifact.file_type.kind,
+            artifact.depth,
+        )
         try:
             entries = extract_archive(artifact.path, extraction_dir, limits)
         except (ArchiveUnsafeError, ArchiveLimitError) as exc:
             remove_tree(extraction_dir)
+            logger.warning(
+                "archive rejected artifact=%s sha256=%s reason=%s",
+                artifact.name,
+                artifact.sha256,
+                exc,
+            )
             return [
                 Finding(
                     check="archive",
@@ -596,6 +854,12 @@ class ScanEngine:
             ], []
         except ArchiveUnsupportedError as exc:
             remove_tree(extraction_dir)
+            logger.warning(
+                "archive unsupported artifact=%s sha256=%s reason=%s",
+                artifact.name,
+                artifact.sha256,
+                exc,
+            )
             return [
                 Finding(
                     check="archive",
@@ -608,6 +872,9 @@ class ScanEngine:
             ], []
         except Exception as exc:
             remove_tree(extraction_dir)
+            logger.exception(
+                "archive extraction failed artifact=%s sha256=%s", artifact.name, artifact.sha256
+            )
             return [
                 Finding(
                     check="archive",
@@ -619,6 +886,14 @@ class ScanEngine:
                 )
             ], []
 
+        logger.info(
+            "archive extracted artifact=%s sha256=%s entries=%d depth=%d dest=%s",
+            artifact.name,
+            artifact.sha256,
+            len(entries),
+            artifact.depth + 1,
+            extraction_dir,
+        )
         summary = Finding(
             check="archive",
             severity=Severity.INFO,
@@ -639,6 +914,15 @@ class ScanEngine:
         children: list[Report] = []
 
         for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.info(
+                    "archive child scans cancelled parent_sha256=%s scanned=%d total=%d",
+                    artifact.sha256,
+                    len(children),
+                    len(entries),
+                )
+                aggregate.append(self._cancelled_finding("archive"))
+                break
             try:
                 hashes = hash_file(entry.path)
                 file_type = detect_file_type(entry.path, entry.name)
@@ -677,11 +961,25 @@ class ScanEngine:
                 parent_sha256=artifact.sha256,
                 container_path=entry.container_path,
                 depth=artifact.depth + 1,
+                # A confidential parent makes every extracted member
+                # confidential too; external lookups are never sent for them.
+                confidential=artifact.confidential,
+            )
+            logger.info(
+                "archive child scan start parent_sha256=%s member=%s sha256=%s depth=%d",
+                artifact.sha256,
+                entry.container_path,
+                hashes.sha256,
+                artifact.depth + 1,
             )
             try:
-                child_report = self._scan_with_plugins(child_artifact, base_plugins)
+                child_report = self._scan_with_plugins(
+                    child_artifact, base_plugins, cancel_event
+                )
             except Exception as exc:
-                logger.exception("archive member scan raised an exception")
+                logger.exception(
+                    "archive member scan raised an exception member=%s", entry.container_path
+                )
                 aggregate.append(
                     Finding(
                         check="archive",
@@ -699,6 +997,15 @@ class ScanEngine:
                     )
                 )
                 continue
+            logger.info(
+                "archive child scan finish parent_sha256=%s member=%s sha256=%s "
+                "verdict=%s complete=%s",
+                artifact.sha256,
+                entry.container_path,
+                hashes.sha256,
+                child_report.verdict.value,
+                child_report.complete,
+            )
             children.append(child_report)
             aggregate.append(self._aggregate_child_finding(child_report))
 

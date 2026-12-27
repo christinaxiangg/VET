@@ -104,6 +104,90 @@ def render_terminal(
     console.print(Text("Artifact", style="bold"))
     console.print(details)
 
+    # --- package / repository subject -------------------------------------
+    package = artifact.package
+    if package is not None:
+        package_grid = Table.grid(padding=(0, 2))
+        package_grid.add_column(style="dim", no_wrap=True)
+        package_grid.add_column(overflow="fold")
+        package_grid.add_row("Registry", Text(package.registry or "unknown"))
+        package_grid.add_row("Package", Text(package.name or "unknown"))
+        package_grid.add_row("Version", Text(package.version or "unknown"))
+        if package.requested_name and package.requested_name != package.name:
+            package_grid.add_row("Requested name", Text(package.requested_name))
+        package_grid.add_row("Artifact SHA-256", Text(artifact.sha256))
+        integrity_state = "verified" if package.integrity_verified else "NOT VERIFIED"
+        package_grid.add_row("Registry integrity", Text(integrity_state))
+        if package.integrity_detail:
+            package_grid.add_row("Integrity detail", Text(package.integrity_detail))
+        if package.integrity:
+            package_grid.add_row("Registry digest", Text(package.integrity))
+        if package.expected_sha256:
+            package_grid.add_row("Expected SHA-256", Text(package.expected_sha256))
+        if package.install_scripts:
+            scripts = "\n".join(
+                f"{name}: {value}" for name, value in sorted(package.install_scripts.items())
+            )
+            package_grid.add_row(
+                "Install/build scripts (static, never run)", Text(scripts)
+            )
+        if package.maintainers:
+            package_grid.add_row("Maintainers", Text(", ".join(package.maintainers)))
+        if package.published_at:
+            package_grid.add_row("Published at", Text(package.published_at))
+        if package.repository_url:
+            package_grid.add_row("Repository", Text(package.repository_url))
+        if package.license:
+            package_grid.add_row("License", Text(package.license))
+        if package.source_url:
+            package_grid.add_row("Metadata URL", Text(package.source_url))
+        if package.download_url:
+            package_grid.add_row("Download URL", Text(package.download_url))
+        console.print()
+        console.print(Text("Package provenance", style="bold"))
+        console.print(package_grid)
+
+    repository = artifact.repository
+    if repository is not None:
+        repo_grid = Table.grid(padding=(0, 2))
+        repo_grid.add_column(style="dim", no_wrap=True)
+        repo_grid.add_column(overflow="fold")
+        repo_grid.add_row("Host", Text(repository.host or "unknown"))
+        repo_grid.add_row("Repository", Text(repository.full_name))
+        repo_grid.add_row("URL", Text(repository.url))
+        repo_grid.add_row(
+            "Commit SHA", Text(repository.commit_sha or "NOT RESOLVED")
+        )
+        repo_grid.add_row("Artifact SHA-256", Text(artifact.sha256))
+        if repository.requested_ref:
+            repo_grid.add_row("Requested ref", Text(repository.requested_ref))
+        if repository.default_branch:
+            repo_grid.add_row("Default branch", Text(repository.default_branch))
+        if repository.created_at:
+            repo_grid.add_row("Created at", Text(repository.created_at))
+        if repository.pushed_at:
+            repo_grid.add_row("Last push", Text(repository.pushed_at))
+        archived_text = (
+            "unknown" if repository.archived is None else ("yes" if repository.archived else "no")
+        )
+        repo_grid.add_row("Archived", Text(archived_text))
+        if repository.license:
+            repo_grid.add_row("License", Text(repository.license))
+        repo_grid.add_row(
+            "Maintainers",
+            Text(", ".join(repository.maintainers) if repository.maintainers else "none reported"),
+        )
+        repo_grid.add_row(
+            "Metadata complete", Text("yes" if repository.metadata_complete else "no")
+        )
+        if repository.missing_metadata:
+            repo_grid.add_row(
+                "Missing metadata", Text(", ".join(repository.missing_metadata))
+            )
+        console.print()
+        console.print(Text("Repository provenance", style="bold"))
+        console.print(repo_grid)
+
     # --- supplied expectations --------------------------------------------
     expectation = artifact.expectation
     if not expectation.is_empty:

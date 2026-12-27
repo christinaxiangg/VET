@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from vet.core.models import Finding
+from vet.scanners.external import ADAPTERS as EXTERNAL_ADAPTERS
 
 PROTOCOL_VERSION = 1
 WORKER_VERSION = "1.0.0"
@@ -65,6 +66,12 @@ ALLOWED_ENV_KEYS = (
     "NUMBER_OF_PROCESSORS",
     "LANG",
     "LC_ALL",
+    # Windows locations needed by pinned scanners and by PowerShell. These
+    # reveal installation roots, not user profile paths or secrets.
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
 )
 
 README_TEMPDIR_KEYS = ("TEMP", "TMP", "TMPDIR")
@@ -88,6 +95,7 @@ class WorkerOutcome:
     duration_ms: int = 0
     timed_out: bool = False
     worker_version: str | None = None
+    cancelled: bool = False
 
 
 def worker_environment(cwd: Path) -> dict[str, str]:
@@ -349,8 +357,16 @@ def execute_worker(
     command: list[str] | None = None,
     timeout_seconds: float | None = None,
     max_output_bytes: int = MAX_OUTPUT_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> WorkerOutcome:
-    """Run one worker request in a bounded subprocess and validate its output."""
+    """Run one worker request in a bounded subprocess and validate its output.
+
+    When ``cancel_event`` becomes set while the worker is running, the worker
+    process tree is terminated and the outcome is a cancellation failure (which
+    callers record as INCOMPLETE, never clean).
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return WorkerOutcome(ok=False, error="Scan cancelled before the worker started.", cancelled=True)
     adapter = str(request.get("adapter") or "").strip()
     if not adapter:
         return WorkerOutcome(ok=False, error="Worker request has no adapter name.")
@@ -377,6 +393,7 @@ def execute_worker(
     threads: list[threading.Thread] = []
     timed_out = False
     overflowed = False
+    cancelled = False
 
     def pump(pipe: Any, chunks: list[bytes]) -> None:
         try:
@@ -436,11 +453,14 @@ def execute_worker(
                 break
             if proc.poll() is not None:
                 break
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
             if time.monotonic() >= deadline:
                 timed_out = True
                 break
             time.sleep(0.01)
-        if overflowed or timed_out:
+        if overflowed or timed_out or cancelled:
             _terminate_process_tree(proc, job)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
@@ -456,6 +476,13 @@ def execute_worker(
         stderr = b"".join(stderr_chunks)
         returncode = proc.returncode
 
+        if cancelled:
+            return WorkerOutcome(
+                ok=False,
+                error="Scan cancelled; the worker process tree was terminated.",
+                exit_code=returncode,
+                cancelled=True,
+            )
         if timed_out:
             return WorkerOutcome(
                 ok=False,
@@ -580,6 +607,7 @@ def _selftest(request: dict[str, Any]) -> dict[str, Any] | None:
 
 ADAPTERS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | None]] = {
     "selftest": _selftest,
+    **EXTERNAL_ADAPTERS,
 }
 
 

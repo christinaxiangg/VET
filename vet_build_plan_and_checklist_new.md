@@ -235,17 +235,17 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 ### Phase 3: Scanning and reputation
 
-**Current state:** VirusTotal hash-only lookup is implemented with configurable enablement, local throttling, `Retry-After` handling, cache TTLs and fail-closed incomplete results. No Defender, ClamAV, YARA, MalwareBazaar, OSV, package or repository plugin exists. The Phase 3 exit test is not met.
+**Current state:** Phase 3 is implemented except for one exit-gate item blocked on human approval and the unpinned `guarddog` binary (see 3C). **3A:** shared external-scanner adapter framework plus real Defender, ClamAV and YARA plugins, all routed through the Phase 1 worker and gated by `tools.lock`. Defender `MpCmdRun.exe` is trusted. ClamAV 1.5.5 and YARA 4.6.0 are pinned in `tools.lock` with explicit weak `sha256-pin` entries because their Windows binaries are unsigned; both are `pending` human approval (`approved_at`/`approved_by` intentionally absent), so their real-engine tests skip and the two-engine EICAR gate is not yet met. **3B:** VirusTotal and MalwareBazaar hash-only lookups, OSV.dev over parsed lockfiles, generic provider cache with TTL/rate-limit/`Retry-After`/version keys and the per-file confidential skip. **3C:** `vet package` (PyPI/npm) and `vet repo` (GitHub tarballs) with registry integrity checks, static install-script inspection, package/repository provenance, typosquat detection, Scorecard HTTP API and a guarddog worker adapter. Exit-test status: EICAR by two trusted engines is blocked on ClamAV/YARA approval; known-clean, unavailable-scanner and no-execution checks pass. Full details and evidence are in `docs/architecture_design.md` §11 and `docs/trusted-computing-base.md`.
 
 #### 3A. Local scanning engines
 
-- [ ] Add a shared external-scanner adapter framework on top of the Phase 1 worker: command construction, timeout, exit-code handling, output parsing, finding normalization, tool/signature-database metadata.
-- [ ] Run Microsoft Defender on-demand scans through the pinned `MpCmdRun.exe` and collect results; keep real-time protection on; use non-remediating options where supported by the pinned build.
-- [ ] Add the ClamAV wrapper (`clamscan` or `clamdscan`) with signature-database version capture and explicit size/time limits.
-- [ ] Add the YARA wrapper with pinned `signature-base` rules, a rule manifest (source, commit, SHA-256, license) and rule-management tests.
-- [ ] Add EICAR integration tests: EICAR is caught by at least two engines.
-- [ ] Add a known-clean fixture test and an unavailable-scanner test that produces REVIEW/incomplete.
-- [ ] Add unit tests with fake workers for clean, detected, timeout, crash, malformed output, missing tool and untrusted tool.
+- [x] Add a shared external-scanner adapter framework on top of the Phase 1 worker: command construction, timeout, exit-code handling, output parsing, finding normalization, tool/signature-database metadata.
+- [x] Run Microsoft Defender on-demand scans through the pinned `MpCmdRun.exe` and collect results; keep real-time protection on; use non-remediating options where supported by the pinned build.
+- [x] Add the ClamAV wrapper (`clamscan` or `clamdscan`) with signature-database version capture and explicit size/time limits.
+- [x] Add the YARA wrapper with pinned `signature-base` rules, a rule manifest (source, commit, SHA-256, license) and rule-management tests.
+- [ ] Add EICAR integration tests: EICAR is caught by at least two engines. **Partial / blocked on human approval.** Runtime-EICAR tests exist in `tests/integration/test_real_engines.py` (no EICAR file is committed; the ZIP is generated in a temp directory). Defender catches EICAR (`Virus:DOS/EICAR_Test_File`, exit 2, archive unchanged). A throwaway temp-lockfile probe (outside the repo; no approval fields were written to `tools.lock`) confirmed ClamAV 1.5.5 catches EICAR (`Eicar-Test-Signature`, exit 1, database `28222`) and that Defender+ClamAV satisfy the two-engine gate; YARA's pinned signature-base rules match no EICAR rule. The repo ClamAV and YARA pins are still `pending` (unsigned binaries, explicit weak `sha256-pin`, no fabricated approval), so their tests and the two-engine gate skip until a human reviews `docs/tool-verification/clamav.md` / `yara.md`, records real approval fields in `tools.lock` and runs `vet tools verify`.
+- [x] Add a known-clean fixture test and an unavailable-scanner test that produces REVIEW/incomplete.
+- [x] Add unit tests with fake workers for clean, detected, timeout, crash, malformed output, missing tool and untrusted tool.
 
 **Technical notes:**
 
@@ -258,10 +258,10 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 #### 3B. Reputation and external lookups
 
 - [x] Add VirusTotal hash-only lookups, never uploading the file; make every external lookup configurable.
-- [ ] Skip external lookups for confidential files with a per-file marker/config, without disabling the plugin globally; a skipped lookup is INCOMPLETE/REVIEW.
-- [ ] Add MalwareBazaar hash lookups (hash-only; never download samples).
-- [ ] Add OSV-Scanner and OSV.dev dependency checks (shared with Phase 4; implement once).
-- [ ] Extend the cache to a generic provider cache with TTL, rate limits, `Retry-After`, config/version keys and no caching of malformed or incomplete results.
+- [x] Skip external lookups for confidential files with a per-file marker/config, without disabling the plugin globally; a skipped lookup is INCOMPLETE/REVIEW.
+- [x] Add MalwareBazaar hash lookups (hash-only; never download samples).
+- [x] Add OSV-Scanner and OSV.dev dependency checks (shared with Phase 4; implement once).
+- [x] Extend the cache to a generic provider cache with TTL, rate limits, `Retry-After`, config/version keys and no caching of malformed or incomplete results.
 - [x] Mark every result complete or incomplete.
 
 **Technical notes:**
@@ -272,10 +272,10 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 #### 3C. Package and repository provenance
 
-- [ ] Add repo and package provenance: OpenSSF Scorecard, repository age and maintainers, `guarddog` for npm and PyPI, typosquat detection.
-- [ ] Add `vet package <registry> <name>` for PyPI and npm.
-- [ ] Add `vet repo <https-url>` for GitHub repositories.
-- [ ] Add tests for package/repo intake, lockfile parsing, registry hash/integrity checks and no-execution guarantees.
+- [ ] Add repo and package provenance: OpenSSF Scorecard, repository age and maintainers, `guarddog` for npm and PyPI, typosquat detection. **Partial / guarddog unpinned.** Implemented and tested: package/repository subject model, registry integrity (PyPI SHA-256, npm SRI), static install-script evidence, repository age/archive/maintainer metadata from the GitHub API, typosquat heuristic (weak, REVIEW at most), Scorecard via the public HTTP API (design exception: no pinned CLI required; API failure/404 is INCOMPLETE) and a `guarddog` external-worker adapter (fake-worker tests cover clean, findings, timeout, crash, malformed, missing tool and non-package cases). The real `guarddog` binary is not installed or pinned in `tools.lock`, so the real plugin fails closed as pending and is not in the recommended package profile.
+- [x] Add `vet package <registry> <name>` for PyPI and npm.
+- [x] Add `vet repo <https-url>` for GitHub repositories.
+- [x] Add tests for package/repo intake, lockfile parsing, registry hash/integrity checks and no-execution guarantees.
 
 **Technical notes:**
 
@@ -285,11 +285,13 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 **Exit test:** EICAR is caught by at least two engines, a well-known clean tool scores clean, and an unavailable scanner produces REVIEW. Package and repository commands must never execute downloaded code.
 
+**Exit-test status (2026-12-27): Partial — blocked on human tool-pin approval.** A signed Windows system binary (`System32\whoami.exe`) is copied to a temp directory and scores clean (PASS, complete) with every trusted installed local engine (currently Defender; the test automatically includes ClamAV/YARA once their pins are trusted). An unavailable scanner and a pending pin both produce `REVIEW (incomplete)` without starting a worker. `vet package` / `vet repo` tests prove downloaded package and repository code is never executed or installed, install scripts are static evidence only, and lockfile parsing is fail-closed. EICAR is caught by Defender today, and a throwaway temp-lockfile probe confirmed Defender+ClamAV both catch EICAR; however the gate test in `tests/integration/test_real_engines.py` requires two pins actually trusted in `tools.lock` and skips until a human approves the pending ClamAV and/or YARA weak `sha256-pin` entries. YARA's pinned signature-base rules have no EICAR rule; Defender+ClamAV are the two engines for this gate after approval.
+
 ---
 
 ### Phase 4: Advanced static analysis
 
-**Current state:** Not started. Dependency scanning with OSV is listed in both Phase 3 and Phase 4 in the original plan; implement it once as a shared adapter and reference it from both.
+**Current state:** Not started. Dependency scanning with OSV is listed in both Phase 3 and Phase 4 in the original plan; it was implemented once in Phase 3B as the built-in `osv` plugin (OSV.dev batch/detail API over parsed lockfiles), so the remaining Phase 4 dependency item below is the separate `osv-scanner`/Trivy binary and SBOM/Lockfile breadth it adds.
 
 - [ ] Add `capa` to list binary capabilities (networking, persistence, keylogging).
 - [ ] Add `FLOSS` for suspicious strings and Detect It Easy for file formats and packers.
@@ -315,7 +317,7 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 ### Phase 5: Risk engine, policy and reports
 
-**Current state:** Hard verdict rules, severity normalization, clean-vs-incomplete states, approvals, history and terminal/JSON/HTML reports are implemented. There is no numeric weighted score, no hash allowlist/blocklist, no policy version in reports and no coverage/limited-scan guard. `PluginRun.signature_db_version` is plumbed through storage and reports, but no plugin emits it yet.
+**Current state:** Hard verdict rules, severity normalization, clean-vs-incomplete states, approvals, history and terminal/JSON/HTML reports are implemented. There is no numeric weighted score, no hash allowlist/blocklist, no policy version in reports and no coverage/limited-scan guard. `PluginRun.signature_db_version` is plumbed through storage and reports; the Defender and ClamAV plugins now populate it from their local scanner metadata. Reports also show package/repository subject details, tool/worker metadata and archive children.
 
 - [x] Normalize all findings to a common severity scale.
 - [ ] Implement the weighted score plus the hard rules from the verdict table. Partial: hard rules exist; numeric score does not.
@@ -395,34 +397,34 @@ The GUI is already implemented with Tkinter, optional `tkinterdnd2` drag-and-dro
 - [x] Drag a file onto a desktop window or browse to it; scan without a command line.
 - [x] Keep verdict, storage and rendering in the core; GUI never writes SQLite or approves automatically.
 - [x] Show verdict, findings, reasons, hashes and an HTML report action.
-- [ ] Show provenance, signature status, coverage, score breakdown and archive child results once the core provides them.
-- [ ] Add an explicit human approval action with a required note and confirmation; it must call the same approval service as the CLI and never auto-approve.
-- [ ] Add progress/cancel for long scans and clear messaging when a scanner is unavailable or a tool is pending.
-- [ ] Keep the Browse fallback when drag-and-drop is unavailable; test both paths and the launcher.
+- [ ] Show provenance, signature status, coverage, score breakdown and archive child results once the core provides them. **Partial.** Implemented: package/repository subject rows (registry, name/version, integrity, scripts; repo URL/commit/metadata gaps), artifact signature summary, archive child results, scanner/tool rows and explicit unavailable/pending-tool notices. Not yet available in the core: coverage and score breakdown (Phase 5).
+- [x] Add an explicit human approval action with a required note and confirmation; it must call the same approval service as the CLI and never auto-approve.
+- [x] Add progress/cancel for long scans and clear messaging when a scanner is unavailable or a tool is pending.
+- [x] Keep the Browse fallback when drag-and-drop is unavailable; test both paths and the launcher.
 
 ### 6.2 Security and privacy
 
-- [ ] Maintain a threat model and TCB document covering core code, dependencies, pinned tools, external services and residual risks.
-- [ ] Keep secrets in environment variables or a user-only config; never log API keys, URL credentials, query strings or fragments.
-- [ ] Document the accepted SSRF/private-host limitation for user-supplied download URLs; do not silently expand it.
-- [ ] Add a per-file confidential marker that skips all external lookups and records the skip as incomplete.
-- [ ] Review dependencies and pin/update them deliberately; run static checks on vet itself.
-- [ ] Verify quarantine and database permissions on Windows and document behavior on other platforms.
+- [x] Maintain a threat model and TCB document covering core code, dependencies, pinned tools, external services and residual risks.
+- [x] Keep secrets in environment variables or a user-only config; never log API keys, URL credentials, query strings or fragments.
+- [x] Document the accepted SSRF/private-host limitation for user-supplied download URLs; do not silently expand it.
+- [x] Add a per-file confidential marker that skips all external lookups and records the skip as incomplete.
+- [ ] Review dependencies and pin/update them deliberately; run static checks on vet itself. **Partial.** Ruff runs clean on `src` and `tests`; Python dependencies remain version-ranged rather than hash-pinned (recorded as a TCB gap).
+- [ ] Verify quarantine and database permissions on Windows and document behavior on other platforms. **Partial.** Quarantine ACL hardening and POSIX modes are implemented, documented and tested where the platform permits; database files rely on the same user-only state directory and are not separately permission-checked.
 
 ### 6.3 Testing strategy
 
 - Default suite: fast unit tests with fake workers, fake HTTP transports, fixed clocks and synthetic fixtures.
-- Windows integration suite: real pinned Defender, ClamAV, YARA and Authenticode checks; skipped only when the pinned tool is absent, never silently treated as PASS.
+- Windows integration suite: real pinned Defender, ClamAV, YARA and Authenticode checks; skipped only when the pinned tool is absent, never silently treated as PASS. (Current machine: ClamAV/YARA real-engine tests also skip while their pins await human approval; the unavailable/pending tests still run.)
 - EICAR generated at runtime; no live malware in the repository or on the host.
 - Golden tests for terminal/JSON/HTML reports, schema migrations, deterministic verdicts and fail-closed paths.
 - Every new plugin needs: clean fixture, detection fixture, missing-tool test, timeout/crash test, malformed-output test and severity-mapping test.
 
 ### 6.4 Documentation
 
-- Keep `README.md`, `docs/trusted-computing-base.md`, tool-verification records and `docs/系统设计与使用指南.md` in sync with behavior.
-- Add a re-pin runbook for updated scanners, an incident-response note, and a clear explanation of PASS/REVIEW/REJECT and incomplete checks.
-- Keep [`docs/architecture_design.md`](docs/architecture_design.md) in sync with the implemented architecture and mark every plan area it covers as implemented, partial or planned; it is the implementation-side companion to the Chinese user guide.
-- Record every design exception (for example, Defender and Scorecard) in the plan or TCB document.
+- [ ] Keep `README.md`, `docs/trusted-computing-base.md`, tool-verification records and `docs/系统设计与使用指南.md` in sync with behavior. **Partial.** README, TCB, tool records, runbook and architecture document reflect Phases 0-3; the Chinese guide remains a dated 2026-12-22 snapshot (see `docs/architecture_design.md` §1.3 / §13.2).
+- [x] Add a re-pin runbook for updated scanners, an incident-response note, and a clear explanation of PASS/REVIEW/REJECT and incomplete checks.
+- [x] Keep [`docs/architecture_design.md`](docs/architecture_design.md) in sync with the implemented architecture and mark every plan area it covers as implemented, partial or planned; it is the implementation-side companion to the Chinese user guide.
+- [x] Record every design exception (for example, Defender and Scorecard) in the plan or TCB document.
 
 ---
 

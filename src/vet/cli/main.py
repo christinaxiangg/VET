@@ -12,6 +12,8 @@ from vet.cli import (
     cmd_download,
     cmd_gui,
     cmd_history,
+    cmd_package,
+    cmd_repo,
     cmd_report,
     cmd_scan,
     cmd_tools,
@@ -82,6 +84,8 @@ def main_callback(
 
 app.command("scan")(cmd_scan.scan)
 app.command("download")(cmd_download.download)
+app.command("package")(cmd_package.package)
+app.command("repo")(cmd_repo.repo)
 app.command("report")(cmd_report.report)
 app.command("history")(cmd_history.history)
 app.command("approve")(cmd_approve.approve)

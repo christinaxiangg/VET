@@ -187,6 +187,9 @@ class ProvenanceExpectation:
     signing_issuer: str = ""
     expectation_source: str = ""
     manifest_source: str = ""
+    # A privacy marker, not a provenance expectation: it skips external
+    # lookups without making the artifact expectation non-empty.
+    confidential: bool = False
 
     @property
     def is_empty(self) -> bool:
@@ -213,6 +216,7 @@ class ProvenanceExpectation:
             "signing_issuer": self.signing_issuer,
             "expectation_source": self.expectation_source,
             "manifest_source": self.manifest_source,
+            "confidential": self.confidential,
         }
 
     @classmethod
@@ -227,6 +231,7 @@ class ProvenanceExpectation:
             signing_issuer=str(data.get("signing_issuer") or ""),
             expectation_source=str(data.get("expectation_source") or ""),
             manifest_source=str(data.get("manifest_source") or ""),
+            confidential=bool(data.get("confidential", False)),
         )
 
 
@@ -282,6 +287,166 @@ class SignatureInfo:
 
 
 @dataclass(frozen=True)
+class PackageSubject:
+    """Typed package identity for ``vet package`` artifacts.
+
+    The downloaded archive remains the artifact under inspection; this object
+    records which registry package/version it claims to be and the registry
+    integrity evidence observed at intake time.
+    """
+
+    registry: str
+    name: str
+    version: str
+    requested_name: str = ""
+    source_url: str = ""
+    download_url: str = ""
+    filename: str = ""
+    expected_sha256: str = ""
+    integrity: str = ""
+    integrity_verified: bool = False
+    integrity_detail: str = ""
+    install_scripts: dict[str, str] = field(default_factory=dict)
+    maintainers: tuple[str, ...] = ()
+    published_at: str = ""
+    repository_url: str = ""
+    license: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "registry": self.registry,
+            "name": self.name,
+            "version": self.version,
+            "requested_name": self.requested_name,
+            "source_url": self.source_url,
+            "download_url": self.download_url,
+            "filename": self.filename,
+            "expected_sha256": self.expected_sha256,
+            "integrity": self.integrity,
+            "integrity_verified": self.integrity_verified,
+            "integrity_detail": self.integrity_detail,
+            "install_scripts": copy.deepcopy(self.install_scripts),
+            "maintainers": list(self.maintainers),
+            "published_at": self.published_at,
+            "repository_url": self.repository_url,
+            "license": self.license,
+            "metadata": copy.deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PackageSubject:
+        raw_scripts = data.get("install_scripts") or {}
+        scripts = (
+            {str(key): str(value) for key, value in raw_scripts.items()}
+            if isinstance(raw_scripts, dict)
+            else {}
+        )
+        raw_maintainers = data.get("maintainers") or []
+        maintainers = (
+            tuple(str(item) for item in raw_maintainers)
+            if isinstance(raw_maintainers, list)
+            else ()
+        )
+        metadata = data.get("metadata")
+        return cls(
+            registry=str(data.get("registry") or ""),
+            name=str(data.get("name") or ""),
+            version=str(data.get("version") or ""),
+            requested_name=str(data.get("requested_name") or ""),
+            source_url=str(data.get("source_url") or ""),
+            download_url=str(data.get("download_url") or ""),
+            filename=str(data.get("filename") or ""),
+            expected_sha256=str(data.get("expected_sha256") or ""),
+            integrity=str(data.get("integrity") or ""),
+            integrity_verified=bool(data.get("integrity_verified", False)),
+            integrity_detail=str(data.get("integrity_detail") or ""),
+            install_scripts=scripts,
+            maintainers=maintainers,
+            published_at=str(data.get("published_at") or ""),
+            repository_url=str(data.get("repository_url") or ""),
+            license=str(data.get("license") or ""),
+            metadata=copy.deepcopy(metadata) if isinstance(metadata, dict) else {},
+        )
+
+
+@dataclass(frozen=True)
+class RepoSubject:
+    """Typed repository identity for ``vet repo`` artifacts."""
+
+    host: str
+    owner: str
+    name: str
+    url: str
+    commit_sha: str
+    requested_ref: str = ""
+    default_branch: str = ""
+    created_at: str = ""
+    pushed_at: str = ""
+    archived: bool | None = None
+    license: str = ""
+    maintainers: tuple[str, ...] = ()
+    metadata_complete: bool = False
+    missing_metadata: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host": self.host,
+            "owner": self.owner,
+            "name": self.name,
+            "url": self.url,
+            "commit_sha": self.commit_sha,
+            "requested_ref": self.requested_ref,
+            "default_branch": self.default_branch,
+            "created_at": self.created_at,
+            "pushed_at": self.pushed_at,
+            "archived": self.archived,
+            "license": self.license,
+            "maintainers": list(self.maintainers),
+            "metadata_complete": self.metadata_complete,
+            "missing_metadata": list(self.missing_metadata),
+            "metadata": copy.deepcopy(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RepoSubject:
+        raw_maintainers = data.get("maintainers") or []
+        maintainers = (
+            tuple(str(item) for item in raw_maintainers)
+            if isinstance(raw_maintainers, list)
+            else ()
+        )
+        raw_missing = data.get("missing_metadata") or []
+        missing = (
+            tuple(str(item) for item in raw_missing) if isinstance(raw_missing, list) else ()
+        )
+        metadata = data.get("metadata")
+        archived = data.get("archived")
+        return cls(
+            host=str(data.get("host") or ""),
+            owner=str(data.get("owner") or ""),
+            name=str(data.get("name") or ""),
+            url=str(data.get("url") or ""),
+            commit_sha=str(data.get("commit_sha") or ""),
+            requested_ref=str(data.get("requested_ref") or ""),
+            default_branch=str(data.get("default_branch") or ""),
+            created_at=str(data.get("created_at") or ""),
+            pushed_at=str(data.get("pushed_at") or ""),
+            archived=archived if isinstance(archived, bool) else None,
+            license=str(data.get("license") or ""),
+            maintainers=maintainers,
+            metadata_complete=bool(data.get("metadata_complete", False)),
+            missing_metadata=missing,
+            metadata=copy.deepcopy(metadata) if isinstance(metadata, dict) else {},
+        )
+
+
+@dataclass(frozen=True)
 class Artifact:
     """A file under inspection, with its identity and provenance."""
 
@@ -300,6 +465,9 @@ class Artifact:
     parent_sha256: str | None = None
     container_path: str | None = None
     depth: int = 0
+    confidential: bool = False
+    package: PackageSubject | None = None
+    repository: RepoSubject | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -318,11 +486,16 @@ class Artifact:
             "parent_sha256": self.parent_sha256,
             "container_path": self.container_path,
             "depth": self.depth,
+            "confidential": self.confidential,
+            "package": self.package.to_dict() if self.package is not None else None,
+            "repository": self.repository.to_dict() if self.repository is not None else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Artifact:
         raw_signature = data.get("signature")
+        raw_package = data.get("package")
+        raw_repository = data.get("repository")
         return cls(
             path=str(data["path"]),
             name=str(data["name"]),
@@ -343,6 +516,15 @@ class Artifact:
             parent_sha256=data.get("parent_sha256"),
             container_path=data.get("container_path"),
             depth=int(data.get("depth") or 0),
+            confidential=bool(data.get("confidential", False)),
+            package=(
+                PackageSubject.from_dict(raw_package) if isinstance(raw_package, dict) else None
+            ),
+            repository=(
+                RepoSubject.from_dict(raw_repository)
+                if isinstance(raw_repository, dict)
+                else None
+            ),
         )
 
 

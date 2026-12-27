@@ -336,7 +336,22 @@ def test_parse_response_success_uses_reported_exit_and_duration():
 # --------------------------------------------------------------------- registry
 def test_registry_metadata_for_builtin_plugins():
     plugins = available_plugins()
-    assert set(plugins) == {"archive", "artifact", "dummy", "virustotal"}
+    assert set(plugins) == {
+        "archive",
+        "artifact",
+        "clamav",
+        "defender",
+        "dummy",
+        "guarddog",
+        "malwarebazaar",
+        "osv",
+        "package_provenance",
+        "repo_provenance",
+        "scorecard",
+        "typosquat",
+        "virustotal",
+        "yara",
+    }
     assert plugins["archive"].kind == "archive"
     assert plugins["archive"].default_enabled is False
     assert plugins["archive"].execution == "builtin"
@@ -354,7 +369,11 @@ def test_resolve_plugin_names_handles_case_commas_and_defaults():
     assert resolve_plugin_names([" "]) == ["virustotal"]
     with pytest.raises(UnknownPluginError) as excinfo:
         resolve_plugin_names(["nope"])
-    assert "dummy, virustotal" in str(excinfo.value)
+    assert (
+        "Available: archive, artifact, clamav, defender, dummy, guarddog, "
+        "malwarebazaar, osv, package_provenance, repo_provenance, scorecard, "
+        "typosquat, virustotal, yara"
+    ) in str(excinfo.value)
 
 
 def test_build_builtin_plugin_constructs_each_plugin_and_rejects_unknown(tmp_path):

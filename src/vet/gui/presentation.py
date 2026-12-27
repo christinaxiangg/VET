@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from vet.core.models import Approval, Report, Verdict, to_iso
+from vet.core.models import (
+    Approval,
+    Artifact,
+    CheckStatus,
+    PluginRun,
+    Report,
+    Verdict,
+    to_iso,
+)
+
+_SCANNER_CHECKS = frozenset({"defender", "clamav", "yara", "guarddog"})
 
 
 @dataclass(frozen=True)
@@ -111,3 +121,125 @@ def reason_tone(reason: str) -> str:
     if prefix in {"REVIEW", "INCOMPLETE"}:
         return "review"
     return "neutral"
+
+
+def subject_rows(artifact: Artifact) -> list[tuple[str, str]]:
+    """Rows describing a package or repository subject for the file-details card."""
+    rows: list[tuple[str, str]] = []
+    package = artifact.package
+    if package is not None:
+        rows.append(("Registry", package.registry or "unknown"))
+        rows.append(("Package", f"{package.name} {package.version}".strip()))
+        rows.append(("Registry integrity", "verified" if package.integrity_verified else "NOT VERIFIED"))
+        if package.integrity_detail:
+            rows.append(("Integrity detail", package.integrity_detail))
+        if package.integrity:
+            rows.append(("Registry digest", package.integrity))
+        if package.install_scripts:
+            scripts = "; ".join(
+                f"{name}: {value}" for name, value in sorted(package.install_scripts.items())
+            )
+            rows.append(("Install/build scripts (static)", scripts))
+        if package.maintainers:
+            rows.append(("Maintainers", ", ".join(package.maintainers)))
+        if package.published_at:
+            rows.append(("Published at", package.published_at))
+        if package.repository_url:
+            rows.append(("Repository", package.repository_url))
+        if package.license:
+            rows.append(("License", package.license))
+    repository = artifact.repository
+    if repository is not None:
+        rows.append(("Host", repository.host or "unknown"))
+        rows.append(("Repository", repository.full_name))
+        rows.append(("Repository URL", repository.url))
+        rows.append(("Commit SHA", repository.commit_sha or "NOT RESOLVED"))
+        if repository.requested_ref:
+            rows.append(("Requested ref", repository.requested_ref))
+        if repository.default_branch:
+            rows.append(("Default branch", repository.default_branch))
+        if repository.created_at:
+            rows.append(("Created at", repository.created_at))
+        if repository.pushed_at:
+            rows.append(("Last push", repository.pushed_at))
+        archived = (
+            "unknown" if repository.archived is None else ("yes" if repository.archived else "no")
+        )
+        rows.append(("Archived", archived))
+        if repository.license:
+            rows.append(("License", repository.license))
+        rows.append(
+            (
+                "Maintainers",
+                ", ".join(repository.maintainers) if repository.maintainers else "none reported",
+            )
+        )
+        rows.append(("Metadata complete", "yes" if repository.metadata_complete else "no"))
+        if repository.missing_metadata:
+            rows.append(("Missing metadata", ", ".join(repository.missing_metadata)))
+    return rows
+
+
+def signature_text(report: Report) -> str | None:
+    """One-line signature summary when the core recorded signature evidence."""
+    info = report.artifact.signature
+    if info is None:
+        return None
+    parts = [f"{info.method or 'signature'}: {info.status or 'unknown'}"]
+    if info.signer_subject:
+        parts.append(f"signer {info.signer_subject}")
+    if info.publisher_company:
+        parts.append(f"publisher {info.publisher_company}")
+    if info.issuer:
+        parts.append(f"issuer {info.issuer}")
+    parts.append(f"chain trusted: {'yes' if info.chain_trusted else 'no'}")
+    parts.append(f"verified: {'yes' if info.verified else 'no'}")
+    if info.detail:
+        parts.append(info.detail)
+    return " | ".join(parts)
+
+
+def scanner_run_text(run: PluginRun) -> str:
+    """Tool and verification status for one plugin run."""
+    if run.tool:
+        state = "verified" if run.tool_verified else "NOT VERIFIED"
+        summary = f"{run.tool} {run.tool_version or 'version unknown'} ({state})"
+        if run.signature_db_version:
+            summary += f", signature db {run.signature_db_version}"
+    else:
+        summary = "built-in check; no external tool"
+    if run.sandbox_mode:
+        summary += f", sandbox {run.sandbox_mode}"
+    if run.exit_code is not None:
+        summary += f", exit {run.exit_code}"
+    if run.timed_out:
+        summary += ", TIMED OUT"
+    return summary
+
+
+def scanner_notices(report: Report) -> list[str]:
+    """Clear, user-facing notices for unavailable or pending scanners/tools."""
+    notices: list[str] = []
+    for finding in report.findings:
+        if finding.status is not CheckStatus.INCOMPLETE:
+            continue
+        evidence = finding.evidence or ""
+        pending_or_untrusted = (
+            finding.title.startswith("Skipped: required tool")
+            or "pending" in evidence.lower()
+            or "not trusted" in evidence.lower()
+            or "not approved" in evidence.lower()
+        )
+        if finding.check in _SCANNER_CHECKS or pending_or_untrusted:
+            detail = f"{finding.title}. {evidence}".strip()
+            notice = f"{finding.check}: {detail}"
+            if notice not in notices:
+                notices.append(notice)
+    return notices
+
+
+def archive_children(report: Report, depth: int = 1) -> Iterator[tuple[int, Report]]:
+    """Yield ``(depth, child_report)`` for every nested archive member."""
+    for child in report.children:
+        yield depth, child
+        yield from archive_children(child, depth + 1)

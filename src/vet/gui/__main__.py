@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from vet import VET_VERSION
+from vet.core.config import find_config_path, load_config
 from vet.core.errors import VetError
+from vet.core.logging import setup_logging
 from vet.gui.service import GuiScanService
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 class GuiUnavailableError(VetError):
     """The desktop window cannot be opened in this environment."""
+
+
+def _resolve_gui_config_path(config_path: str | Path | None) -> Path | None:
+    """Find the GUI config, including the checkout config when launched elsewhere."""
+    path = find_config_path(config_path)
+    if path is not None:
+        return path
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / "config" / "default.yaml"
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def enable_dpi_awareness() -> None:
@@ -65,6 +79,10 @@ def run_gui(
     target: str | Path | None = None, config_path: str | Path | None = None
 ) -> int:
     """Open the desktop window and block until it is closed."""
+    resolved_config_path = _resolve_gui_config_path(config_path)
+    config = load_config(resolved_config_path)
+    setup_logging(config.logging.level, config.logging.file)
+    logger.info("GUI starting")
     enable_dpi_awareness()
     try:
         from vet.gui.app import VetApp
@@ -77,7 +95,7 @@ def run_gui(
     root, drag_drop, reason = create_root()
     app = VetApp(
         root,
-        GuiScanService(config_path),
+        GuiScanService(resolved_config_path),
         drag_drop=drag_drop,
         drag_drop_unavailable_reason=reason,
     )

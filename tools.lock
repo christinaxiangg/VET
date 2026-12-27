@@ -41,3 +41,59 @@ security_policy = "Microsoft Security Response Center (MSRC): https://www.micros
 known_vulnerabilities = "CVE-2026-41091 (Microsoft Defender EoP, CVSS 7.8, exploited in the wild) affects engine builds before 1.1.26040.8; the installed engine 1.1.26110.10 is newer. Historical example: CVE-2023-36422 affected Windows Defender platform builds before 4.18.23100.2009. MSRC advisories are monitored before each re-pin."
 permissions_required = "Custom on-demand scans with MpCmdRun.exe -Scan -ScanType 3 -File run as the current non-admin user; vet never elevates. The Defender service itself runs as SYSTEM and is installed and serviced by Windows."
 network_behaviour = "MpCmdRun may contact Microsoft cloud protection (MAPS) and update services when updating or when cloud-delivered protection is enabled. vet only requests a local custom scan, does not change Defender settings, and never disables real-time protection."
+
+# Hand-verification record: docs/tool-verification/clamav.md
+# PENDING HUMAN APPROVAL: no approved_at/approved_by. The ClamAV Windows
+# binaries are not Authenticode-signed, so this is a weaker sha256-pin and
+# cannot contribute to a trusted verdict until a human approves it.
+[[tool]]
+name = "clamav-clamscan"
+kind = "scanner"
+pinned_version = "1.5.5"
+sha256 = "0662897fc4a4bdc2e27edc0a2740b78b94a5e78588af5cc60f6d04fe02d96be0"
+path = '%LOCALAPPDATA%\vet\tools\clamav-1.5.5\clamav-1.5.5.win.x64\clamscan.exe'
+verification_method = "sha256-pin"
+signature_type = "sha256-pin"
+evidence = [
+  "Observed on 2026-12-27 in the vet development environment: file size 292,352 bytes; Get-FileHash -Algorithm SHA256 = 0662897fc4a4bdc2e27edc0a2740b78b94a5e78588af5cc60f6d04fe02d96be0.",
+  "clamscan.exe --version printed 'ClamAV 1.5.5/28222/Sat Dec 26 01:27:06 2026' (engine/database version 28222, daily.cvd dated 2026-12-26).",
+  "Get-AuthenticodeSignature reported Status NotSigned, SignatureType None: the official ClamAV Windows zip is unsigned, so a hash-only pin is used and is explicitly labelled weak.",
+  "Signature database directory alongside clamscan.exe contains daily.cvd (23,445,787 bytes, SHA-256 75718babef3ebdd2f7f31c4ac03a59a0e412147a4f6da26fd566d9fe1d72564a), main.cvd (89,072,577 bytes, SHA-256 0b2182d229f46981ec8f535382222f7c9dfdd656b250ad47988b910a8d302365) and bytecode.cvd (281,702 bytes). The database is data only and is captured as signature_db_version on every scan.",
+  "Obtained from the official ClamAV release page (https://www.clamav.net/downloads) as the win.x64 zip for 1.5.5; no installer or service is used, only the extracted clamscan.exe in user-local tools storage.",
+]
+[tool.checklist]
+official_source = "Cisco Talos / ClamAV project: https://www.clamav.net and https://github.com/Cisco-Talos/clamav. Official Windows binary release: https://www.clamav.net/downloads"
+maintainers = "Cisco Talos and the ClamAV open-source contributors; source repository https://github.com/Cisco-Talos/clamav."
+active_maintenance = "Yes. ClamAV 1.5.x is the current stable series; version 1.5.5 was observed on 2026-12-27 and the bundled signature database was dated 2026-12-26."
+security_policy = "ClamAV security policy and vulnerability reporting: https://www.clamav.net/security and https://github.com/Cisco-Talos/clamav/security/policy. Advisories are also published by Cisco Talos."
+known_vulnerabilities = "No specific CVE is claimed here. Before each re-pin check the ClamAV security page and GitHub security advisories for the pinned 1.5.5 release; ClamAV 1.5.x has had no advisory affecting 1.5.5 that was identified during this verification."
+permissions_required = "clamscan runs as the current non-admin user and reads the artifact and signature database read-only. No service, driver, installation, or elevation is required."
+network_behaviour = "clamscan is run with --database=<local dir> and does not update signatures or contact the network. Signature updates are a separate, explicit freshclam action outside vet."
+
+# Hand-verification record: docs/tool-verification/yara.md
+# PENDING HUMAN APPROVAL: no approved_at/approved_by. The YARA Windows
+# executable is not Authenticode-signed, so this is a weaker sha256-pin and
+# cannot contribute to a trusted verdict until a human approves it.
+[[tool]]
+name = "yara-yara64"
+kind = "scanner"
+pinned_version = "4.6.0"
+sha256 = "6b4897b945f408080645ec06e2d2540f067a57a68d5e5830781cdc1d88fc41e2"
+path = '%LOCALAPPDATA%\vet\tools\yara-4.6.0\yara64.exe'
+verification_method = "sha256-pin"
+signature_type = "sha256-pin"
+evidence = [
+  "Observed on 2026-12-27 in the vet development environment: file size 2,426,368 bytes; Get-FileHash -Algorithm SHA256 = 6b4897b945f408080645ec06e2d2540f067a57a68d5e5830781cdc1d88fc41e2.",
+  "yara64.exe --version printed '4.6.0'.",
+  "Get-AuthenticodeSignature reported Status NotSigned, SignatureType None: the official YARA Windows release binary is unsigned, so a hash-only pin is used and is explicitly labelled weak.",
+  "Obtained from the official VirusTotal YARA release page (https://github.com/VirusTotal/yara/releases/tag/v4.6.0) as the win64 zip; extracted to user-local tools storage.",
+  "Rules are not taken from the binary: vet pins the Neo23x0/signature-base rules snapshot separately in rules/yara/manifest.yaml and verifies every rule file hash and license on each run.",
+]
+[tool.checklist]
+official_source = "VirusTotal YARA: https://github.com/VirusTotal/yara; official Windows release binaries at https://github.com/VirusTotal/yara/releases. Rules source: https://github.com/Neo23x0/signature-base"
+maintainers = "VirusTotal (Google) maintains the YARA engine at https://github.com/VirusTotal/yara. Neo23x0 (Florian Roth) and contributors maintain signature-base."
+active_maintenance = "Yes. YARA 4.6.0 is the pinned current release series with regular upstream releases; signature-base is actively maintained. The pinned rules snapshot commit is recorded in rules/yara/manifest.yaml with retrieval date 2026-12-26."
+security_policy = "Vulnerability reporting: https://github.com/VirusTotal/yara/security/policy and https://github.com/VirusTotal/yara/security/advisories. signature-base issues are reported at https://github.com/Neo23x0/signature-base/security."
+known_vulnerabilities = "No specific CVE is claimed here. Before each re-pin check https://github.com/VirusTotal/yara/security/advisories for advisories affecting the pinned 4.6.0 release; none affecting 4.6.0 was identified during this verification."
+permissions_required = "yara64 runs as the current non-admin user, reads the artifact and verified rule files read-only, and writes nothing except stdout/stderr captured by the worker."
+network_behaviour = "yara64 performs no network access. Rules are a local hash-verified snapshot; vet never downloads rules during a scan."

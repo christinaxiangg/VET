@@ -1,0 +1,40 @@
+# Pinned YARA ruleset manifest for vet.
+#
+# Every rule file is vendored from Neo23x0/signature-base at the commit below.
+# The core checks this manifest before starting the external YARA worker and
+# the worker verifies every file's SHA-256 again before invoking yara64.exe.
+# A missing, changed or stale snapshot is INCOMPLETE, never clean.
+#
+# Update runbook: refresh the vendored files, update commit/retrieved_at/hashes
+# in review, and re-run the YARA rule-management tests.
+
+source: "https://github.com/Neo23x0/signature-base"
+commit: "1e703c529e2cad86c564aed3b973f7b5ffcdcc32"
+license: "Detection Rule License (DRL) 1.1"
+retrieved_at: "2026-12-26"
+
+files:
+  - path: "signature-base/crime_crypto_miner.yar"
+    sha256: "a9bc0e768fadacf17116ebd2e5c5bd267a651dad03433b0effa733f8920e54ff"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/crime_crypto_miner.yar"
+    license: "DRL-1.1"
+  - path: "signature-base/crime_malware_generic.yar"
+    sha256: "93b1c9d8e841b27018547854dd683d04ddb507fe95aebfcf438e40fab2b74b17"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/crime_malware_generic.yar"
+    license: "DRL-1.1"
+  - path: "signature-base/crime_ransom_generic.yar"
+    sha256: "d33a4dc9a76e60ffe0eaae30e0948e32103ef78bd61a0c4cec3bd9228cca7e71"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/crime_ransom_generic.yar"
+    license: "DRL-1.1"
+  - path: "signature-base/gen_invoke_mimikatz.yar"
+    sha256: "03e4100abcc558ba6a2f08a71b6532aac1ad86302efa4f2603199083de07eedf"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/gen_invoke_mimikatz.yar"
+    license: "DRL-1.1"
+  - path: "signature-base/gen_unspecified_malware.yar"
+    sha256: "ea532772d9e77004d3a898e94c8ca45f2c360f852a9c14c6baa99fe103fe9ee6"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/gen_unspecified_malware.yar"
+    license: "DRL-1.1"
+  - path: "signature-base/pua_cryptocoin_miner.yar"
+    sha256: "0144596e3d328f29fd00419937d3785dd6b92bba50595bf10c79c4fa5e32310f"
+    source: "https://github.com/Neo23x0/signature-base/blob/1e703c529e2cad86c564aed3b973f7b5ffcdcc32/yara/pua_cryptocoin_miner.yar"
+    license: "DRL-1.1"

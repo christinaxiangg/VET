@@ -129,6 +129,105 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
 
     reasons_html = "".join(f"<li>{_e(reason)}</li>" for reason in report.reasons)
 
+    subject_html = ""
+    package = artifact.package
+    if package is not None:
+        package_rows: list[tuple[str, str]] = [
+            ("Registry", _e(package.registry or "unknown")),
+            ("Package", _e(package.name or "unknown")),
+            ("Version", _e(package.version or "unknown")),
+        ]
+        if package.requested_name and package.requested_name != package.name:
+            package_rows.append(("Requested name", _e(package.requested_name)))
+        package_rows.append(
+            ("Artifact SHA-256", f'<span class="mono">{_e(artifact.sha256)}</span>')
+        )
+        integrity_state = "verified" if package.integrity_verified else "NOT VERIFIED"
+        package_rows.append(("Registry integrity", _e(integrity_state)))
+        if package.integrity_detail:
+            package_rows.append(("Integrity detail", _e(package.integrity_detail)))
+        if package.integrity:
+            package_rows.append(
+                ("Registry digest", f'<span class="mono">{_e(package.integrity)}</span>')
+            )
+        if package.expected_sha256:
+            package_rows.append(
+                ("Expected SHA-256", f'<span class="mono">{_e(package.expected_sha256)}</span>')
+            )
+        if package.install_scripts:
+            scripts = "\n".join(
+                f"{name}: {value}" for name, value in sorted(package.install_scripts.items())
+            )
+            package_rows.append(
+                (
+                    "Install/build scripts (static, never run)",
+                    f'<span class="mono">{_e(scripts)}</span>',
+                )
+            )
+        if package.maintainers:
+            package_rows.append(("Maintainers", _e(", ".join(package.maintainers))))
+        if package.published_at:
+            package_rows.append(("Published at", _e(package.published_at)))
+        if package.repository_url:
+            package_rows.append(
+                ("Repository", f'<span class="mono">{_e(package.repository_url)}</span>')
+            )
+        if package.license:
+            package_rows.append(("License", _e(package.license)))
+        if package.source_url:
+            package_rows.append(
+                ("Metadata URL", f'<span class="mono">{_e(package.source_url)}</span>')
+            )
+        if package.download_url:
+            package_rows.append(
+                ("Download URL", f'<span class="mono">{_e(package.download_url)}</span>')
+            )
+        subject_html += (
+            "<section><h2>Package provenance</h2>"
+            f"{_kv_table(package_rows)}</section>"
+        )
+    repository = artifact.repository
+    if repository is not None:
+        repo_rows: list[tuple[str, str]] = [
+            ("Host", _e(repository.host or "unknown")),
+            ("Repository", _e(repository.full_name)),
+            ("URL", f'<span class="mono">{_e(repository.url)}</span>'),
+            (
+                "Commit SHA",
+                f'<span class="mono">{_e(repository.commit_sha or "NOT RESOLVED")}</span>',
+            ),
+            ("Artifact SHA-256", f'<span class="mono">{_e(artifact.sha256)}</span>'),
+        ]
+        if repository.requested_ref:
+            repo_rows.append(("Requested ref", _e(repository.requested_ref)))
+        if repository.default_branch:
+            repo_rows.append(("Default branch", _e(repository.default_branch)))
+        if repository.created_at:
+            repo_rows.append(("Created at", _e(repository.created_at)))
+        if repository.pushed_at:
+            repo_rows.append(("Last push", _e(repository.pushed_at)))
+        archived_text = (
+            "unknown" if repository.archived is None else ("yes" if repository.archived else "no")
+        )
+        repo_rows.append(("Archived", _e(archived_text)))
+        if repository.license:
+            repo_rows.append(("License", _e(repository.license)))
+        repo_rows.append(
+            (
+                "Maintainers",
+                _e(", ".join(repository.maintainers) if repository.maintainers else "none reported"),
+            )
+        )
+        repo_rows.append(
+            ("Metadata complete", "yes" if repository.metadata_complete else "no")
+        )
+        if repository.missing_metadata:
+            repo_rows.append(("Missing metadata", _e(", ".join(repository.missing_metadata))))
+        subject_html += (
+            "<section><h2>Repository provenance</h2>"
+            f"{_kv_table(repo_rows)}</section>"
+        )
+
     expectation_html = ""
     expectation = artifact.expectation
     if not expectation.is_empty:
@@ -298,6 +397,7 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
   <h2>Artifact</h2>
   {_kv_table(artifact_rows)}
 </section>
+{subject_html}
 {expectation_html}
 {signature_html}
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -13,6 +14,8 @@ from rich.text import Text
 
 from vet.core.models import Approval, Report, Verdict
 from vet.reporting import render_html, render_terminal, report_to_json
+
+logger = logging.getLogger(__name__)
 
 console = Console(highlight=False)
 error_console = Console(highlight=False, stderr=True)
@@ -64,7 +67,18 @@ def present_report(
     """Render a report as terminal text, JSON or HTML (stdout or a file)."""
     fmt = validate_report_options(output_format, output)
     if fmt == "terminal":
-        render_terminal(report, approval, console)
+        try:
+            render_terminal(report, approval, console)
+        except Exception:
+            logger.exception(
+                "report export failed scan_id=%s format=terminal", report.scan_id
+            )
+            raise
+        logger.info(
+            "report exported scan_id=%s format=terminal verdict=%s",
+            report.scan_id,
+            report.verdict.value,
+        )
         return
     rendered = (
         report_to_json(report, approval) if fmt == "json" else render_html(report, approval)
@@ -75,11 +89,31 @@ def present_report(
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(rendered, encoding="utf-8")
         except OSError as exc:
+            logger.warning(
+                "report export failed scan_id=%s format=%s output=%s error=%s",
+                report.scan_id,
+                fmt,
+                output,
+                exc,
+            )
             fail(f"Could not write report to {output}: {exc}")
+        logger.info(
+            "report exported scan_id=%s format=%s output=%s bytes=%d",
+            report.scan_id,
+            fmt,
+            output,
+            len(rendered.encode("utf-8")),
+        )
         console.print(Text(f"Report ({fmt}) written to {output}"))
     else:
         sys.stdout.write(rendered + "\n")
         sys.stdout.flush()
+        logger.info(
+            "report exported scan_id=%s format=%s output=stdout bytes=%d",
+            report.scan_id,
+            fmt,
+            len(rendered.encode("utf-8")),
+        )
 
 
 def print_json(data: object) -> None:

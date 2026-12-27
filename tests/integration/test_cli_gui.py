@@ -51,6 +51,42 @@ def test_gui_command_without_target_opens_empty_window(monkeypatch, runner, app_
     assert calls == {"target": None, "config_path": app_config}
 
 
+def test_opening_gui_uses_checkout_config_from_nested_working_directory(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    import vet.gui.__main__ as gui_main
+    import vet.gui.app as gui_app
+    from helpers import write_config
+    from vet.core.logging import setup_logging
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    test_config = write_config(checkout)
+    config_dir = checkout / "config"
+    config_dir.mkdir()
+    (config_dir / "default.yaml").write_text(
+        test_config.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    working_dir = checkout / "src" / "vet" / "gui"
+    working_dir.mkdir(parents=True)
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setattr(gui_main, "__file__", str(working_dir / "__main__.py"))
+    root = SimpleNamespace(mainloop=lambda: None)
+    monkeypatch.setattr(gui_main, "enable_dpi_awareness", lambda: None)
+    monkeypatch.setattr(gui_main, "create_root", lambda: (root, False, None))
+    monkeypatch.setattr(gui_app, "VetApp", lambda *args, **kwargs: object())
+
+    try:
+        assert gui_main.run_gui() == 0
+        log_file = checkout / "state" / "vet.log"
+        assert log_file.is_file()
+        assert "GUI starting" in log_file.read_text(encoding="utf-8")
+    finally:
+        setup_logging(log_file=None)
+
+
 def test_gui_command_reports_unavailable_window(monkeypatch, runner, app_config):
     import vet.gui.__main__ as gui_main
     from vet.gui.__main__ import GuiUnavailableError

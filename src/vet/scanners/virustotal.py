@@ -15,10 +15,8 @@ Severity mapping:
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -26,11 +24,10 @@ import httpx
 from vet.core.config import VirusTotalConfig
 from vet.core.models import Artifact, CheckStatus, Finding, Severity, utc_now
 from vet.scanners.base import PluginCache, PluginMetadata, ScannerPlugin
+from vet.scanners.provider_cache import ProviderCache, config_fingerprint
 
 logger = logging.getLogger(__name__)
 
-_LAST_REQUEST_KEY = "_meta:last_request"
-_SERVER_BACKOFF_KEY = "_meta:not_before"
 _DETECTION_PREVIEW = 10
 
 _STAT_KEYS = (
@@ -69,29 +66,6 @@ def _valid_stats(raw: Any) -> bool:
         key in raw and isinstance(raw[key], int) and not isinstance(raw[key], bool)
         for key in _STAT_KEYS
     )
-
-
-def _parse_retry_after(value: str, now: datetime) -> datetime | None:
-    """Parse a Retry-After header (delta-seconds or HTTP-date) into a deadline."""
-    text = value.strip()
-    if not text:
-        return None
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            parsed = parsedate_to_datetime(text)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.astimezone(UTC)
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    try:
-        return now + timedelta(seconds=seconds)
-    except OverflowError:
-        return None
 
 
 def _normalize_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
@@ -158,6 +132,13 @@ class VirusTotalPlugin(ScannerPlugin):
         self._config = config
         self._client = http_client
         self._now = now_fn
+        self._store = ProviderCache(
+            cache,
+            provider="virustotal",
+            cache_version=config.cache_version,
+            config_digest=config_fingerprint(base_url=config.base_url),
+            now_fn=now_fn,
+        )
 
     # ------------------------------------------------------------------ public
     def run(self, artifact: Artifact) -> list[Finding]:
@@ -180,20 +161,20 @@ class VirusTotalPlugin(ScannerPlugin):
             ]
 
         sha256 = artifact.sha256.lower()
-        cached = self.cache.get(sha256) if self.cache is not None else None
+        cached = self._store.get_result(sha256)
         if cached is not None:
+            logger.info("virustotal lookup cache hit sha256=%s", sha256)
             return [self._finding_from_payload(cached, artifact, cached=True)]
 
         throttled = self._throttle_message()
         if throttled is not None:
+            logger.warning(
+                "virustotal lookup skipped by local rate limit sha256=%s", sha256
+            )
             return [self._incomplete("VirusTotal lookup skipped by local rate limit", throttled)]
 
-        if self.cache is not None:
-            self.cache.set(
-                _LAST_REQUEST_KEY,
-                {"ts": self._now().timestamp()},
-                ttl_seconds=max(3600, int(config.min_interval_seconds) + 60),
-            )
+        self._store.note_request(min_interval_seconds=config.min_interval_seconds)
+        logger.info("virustotal hash lookup start sha256=%s", sha256)
 
         headers = {"x-apikey": api_key, "accept": "application/json"}
         url = f"{config.base_url.rstrip('/')}/files/{sha256}"
@@ -204,7 +185,9 @@ class VirusTotalPlugin(ScannerPlugin):
                 with _build_client(config) as client:
                     response = client.get(url, headers=headers)
         except httpx.HTTPError as exc:
-            logger.warning("VirusTotal request failed for %s: %s", sha256[:16], type(exc).__name__)
+            logger.warning(
+                "virustotal lookup failed sha256=%s error=%s", sha256, type(exc).__name__
+            )
             return [
                 self._incomplete(
                     "VirusTotal request failed",
@@ -217,27 +200,15 @@ class VirusTotalPlugin(ScannerPlugin):
 
     # --------------------------------------------------------------- internals
     def _throttle_message(self) -> str | None:
-        now = self._now()
-        if self.cache is not None:
-            backoff = self.cache.get(_SERVER_BACKOFF_KEY)
-            if backoff and isinstance(backoff.get("ts"), (int, float)):
-                remaining = float(backoff["ts"]) - now.timestamp()
-                if remaining > 0:
-                    return (
-                        "VirusTotal asked vet to wait after a rate-limit response. "
-                        f"Try again in about {remaining:.0f}s."
-                    )
+        remaining = self._store.backoff_remaining()
+        if remaining > 0:
+            return (
+                "VirusTotal asked vet to wait after a rate-limit response. "
+                f"Try again in about {remaining:.0f}s."
+            )
         config = self._config
-        if config.min_interval_seconds <= 0 or self.cache is None:
-            return None
-        last = self.cache.get(_LAST_REQUEST_KEY)
-        if not last or not isinstance(last.get("ts"), (int, float)):
-            return None
-        elapsed = now.timestamp() - float(last["ts"])
-        # A negative elapsed means the clock moved backwards; treat it as
-        # throttled rather than letting a clock change bypass the limit.
-        if elapsed < config.min_interval_seconds:
-            wait = config.min_interval_seconds - elapsed
+        wait = self._store.local_rate_limit_remaining(config.min_interval_seconds)
+        if wait > 0:
             return (
                 f"Local rate limit: keeping {config.min_interval_seconds:g}s between VirusTotal "
                 f"requests. Try again in about {wait:.0f}s."
@@ -280,15 +251,17 @@ class VirusTotalPlugin(ScannerPlugin):
                     "HTTP 200 response did not include complete analysis statistics.",
                 )
             payload = _normalize_attributes(attributes)
-            if self.cache is not None:
-                self.cache.set(sha256, payload, ttl_seconds=config.cache_ttl_seconds)
+            self._store.set_result(sha256, payload, ttl_seconds=config.cache_ttl_seconds)
+            logger.info("virustotal lookup complete sha256=%s found=true cached=false", sha256)
             return self._finding_from_payload(payload, artifact, cached=False)
 
         if status == 404:
-            if self.cache is not None:
-                self.cache.set(
-                    sha256, {"found": False}, ttl_seconds=config.not_found_cache_ttl_seconds
-                )
+            # An explicit "no record" answer is definitive and cached with the
+            # shorter negative TTL; malformed/5xx/auth failures are never cached.
+            self._store.set_result(
+                sha256, {"found": False}, ttl_seconds=config.not_found_cache_ttl_seconds
+            )
+            logger.info("virustotal lookup complete sha256=%s found=false cached=false", sha256)
             return self._not_found_finding(artifact, cached=False)
 
         if status in (401, 403):
@@ -299,19 +272,18 @@ class VirusTotalPlugin(ScannerPlugin):
 
         if status == 429:
             retry_after = (response.headers.get("retry-after") or "").strip()
-            deadline = _parse_retry_after(retry_after, self._now())
-            if deadline is not None and self.cache is not None:
-                wait = max(0.0, (deadline - self._now()).total_seconds())
-                self.cache.set(
-                    _SERVER_BACKOFF_KEY,
-                    {"ts": deadline.timestamp()},
-                    ttl_seconds=max(3600, int(wait) + 60),
-                )
-                retry_note = f" VirusTotal asks to retry after {int(wait)} seconds."
+            deadline, wait = self._store.record_retry_after(retry_after)
+            if deadline is not None and wait is not None:
+                retry_note = f" VirusTotal asks to retry after {wait} seconds."
             elif retry_after:
                 retry_note = f" VirusTotal asks to retry after {retry_after}."
             else:
                 retry_note = " Retry later."
+            logger.warning(
+                "virustotal lookup rate limited sha256=%s retry_after=%s",
+                sha256,
+                retry_after or "none",
+            )
             return self._incomplete(
                 "VirusTotal rate limit exceeded (HTTP 429)",
                 f"VirusTotal throttled the request.{retry_note} The result is incomplete.",

@@ -80,11 +80,26 @@ class ExternalScannerPlugin(ScannerPlugin):
     Subclasses build a JSON-serializable worker request. They must not do any
     inspection in-process: the pipeline verifies ``metadata.requires_tool``,
     routes the request to ``vet.scanners.worker`` and validates the response.
+
+    When ``needs_tool_path`` is true the pipeline adds the verified tool path
+    to the request as ``"tool"`` after trust verification, so the adapter never
+    guesses or resolves an executable on its own.
     """
+
+    needs_tool_path: bool = False
 
     def build_worker_request(self, artifact: Artifact) -> dict[str, Any]:
         """Return the worker request for this artifact (protocol 1)."""
         raise NotImplementedError
+
+    def preflight(self, artifact: Artifact) -> Finding | None:
+        """Check prerequisites in-process before the worker is started.
+
+        Return an INCOMPLETE Finding when the plugin cannot safely run (for
+        example a missing or stale YARA rule manifest). Return ``None`` when
+        the worker may be started. Preflight must not execute external tools.
+        """
+        return None
 
     def worker_command(self) -> list[str]:
         """The argv used to start the worker process."""

@@ -60,6 +60,7 @@ def test_manifest_and_signature_type_constants_are_documented():
         "signature_type",
         "signing_identity",
         "signing_issuer",
+        "confidential",
     )
     assert SIGNATURE_TYPES == ("authenticode", "gpg", "minisign", "cosign")
     assert DETACHED_SIGNATURE_TYPES == ("gpg", "minisign", "cosign")

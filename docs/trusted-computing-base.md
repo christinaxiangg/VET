@@ -11,14 +11,16 @@ problems were found by these checks"; it never means the software is safe.
 | --- | --- | --- | --- |
 | Windows user account and access control | `vet` runs as the current non-admin user; Windows enforces file and process permissions | OS; quarantine root ACL hardened with `icacls` (inheritance removed, current user only); `vet` never elevates | Quarantine setup fails with an error; no silent fallback |
 | Windows Authenticode and certificate stores | Verifies signed tools and scanned artifacts | Windows PowerShell `Get-AuthenticodeSignature`; local Windows certificate stores, Microsoft Root Program (for Defender: Windows Production PCA 2023) | Tool verification fails closed (`inspection_failed` / `signature_invalid`); artifact signature check is INCOMPLETE or REJECT |
-| Windows Update / Defender servicing | Delivers the Defender platform and security intelligence | Platform version checked against the pin; signature version recorded per scan when the Defender plugin lands | Updated binary no longer matches the pin and becomes untrusted until re-verified |
+| Windows Update / Defender servicing | Delivers the Defender platform and security intelligence | Platform version checked against the pin; the `defender` plugin invokes the pinned `MpCmdRun.exe` with `-DisableRemediation` and captures platform/engine/signature-database versions per scan | Updated binary no longer matches the pin and becomes untrusted until re-verified; an unknown/absent signature version is INCOMPLETE |
 | HTTPS and TLS | Protects download integrity and confidentiality in transit | `httpx` with certificate verification on, using Python `ssl` and the CA bundle shipped with `certifi` (override with standard `SSL_CERT_FILE` / `SSL_CERT_DIR`) | Download fails; no plaintext fallback |
 | Hashing | Identifies artifacts and pins tools by content | Python `hashlib` (OpenSSL-backed SHA-256, SHA-1, MD5); `hmac.compare_digest` for pin and checksum comparison | n/a; an unreadable file is INCOMPLETE |
 | ZIP/tar archive parsing | Unpacks archives so each member can be scanned as its own artifact | Python stdlib `zipfile`/`tarfile` plus `vet`'s streaming safe extractor: path validation, traversal/absolute/drive/backslash/NUL rejection, symlink/hardlink/special-member rejection, encrypted-archive rejection, duplicate-name rejection, declared and streamed size/compression-ratio limits, depth limit, exclusive file creation | Unsafe or oversized archive: HIGH complete REJECT; unsupported/encrypted/corrupt: LOW INCOMPLETE (REVIEW); partial extraction is removed |
 | SQLite state | Stores scans, findings, approvals, caches, tool verification history | Python stdlib `sqlite3`; local files under `.vet/`; schema v2 with idempotent v1 migration | Storage errors are reported as operational errors |
 | `vet` core logic | Decides verdicts, enforces trust gating and writes reports | Code review and automated tests (`pytest`, `ruff`) | A plugin error or empty result is INCOMPLETE, never PASS |
-| Pinned external tools | Microsoft Defender `MpCmdRun.exe` is the first pinned scanner; future scanners use the same lockfile | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval; see [the Defender record](tool-verification/microsoft-defender.md) and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, unapproved or unverifiable tools cannot contribute to a PASS |
-| External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination | Timeout, crash, malformed/empty output or untrusted tool becomes an INCOMPLETE finding |
+| Pinned external tools | Real local scanners and the guarddog adapter run only through pins: Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe` (guarddog is registered but not pinned yet) | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval. Defender is trusted (9 Authenticode checks). ClamAV 1.5.5 and YARA 4.6.0 are unsigned Windows binaries pinned as explicit weak `sha256-pin` entries and are **pending human approval**. See the [Defender](tool-verification/microsoft-defender.md), [ClamAV](tool-verification/clamav.md) and [YARA](tool-verification/yara.md) records and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, pending/unapproved or unverifiable tools cannot contribute to a PASS; the scan gets `REVIEW (incomplete)` and no worker starts |
+| YARA ruleset manifest | Pinned rules determine YARA matches; a missing/stale ruleset would silently turn YARA clean | `rules/yara/manifest.yaml` pins source (`Neo23x0/signature-base`), commit `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`, retrieved date, DRL 1.1 license and SHA-256 of each of the six `.yar` files. Core preflight and the worker re-verify the manifest, file hashes, non-empty rule set and `max_rule_age_days` | Missing, changed, empty or stale rules are INCOMPLETE before/without a clean result |
+| External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination. Adapters: `defender`, `clamav`, `yara`, `guarddog` (plus `selftest` in tests); cancellation terminates the process tree | Timeout, crash, malformed/empty output, untrusted tool, preflight failure or cancellation becomes an INCOMPLETE finding |
+| Reputation and metadata services | VirusTotal, MalwareBazaar, OSV.dev, GitHub API/codeload, PyPI/npm registries and OpenSSF Scorecard API supply evidence; package/repository intake fetches bytes over HTTPS | Only SHA-256 hashes go to VT/MalwareBazaar (hash-only endpoints, never upload/download samples); OSV receives parsed package name/version; GitHub/PyPI/npm/Scorecard receive public metadata; tokens/keys are optional environment values, never logged or cached; strict response validation, TTL/throttle/`Retry-After`, fail-closed incomplete on any error, and no caching of malformed/incomplete results. `--confidential` / manifest / config marker skips every `external_lookup` plugin with an explicit INCOMPLETE finding | Missing key/disabled/confidential/rate-limit/404/network/malformed response is INCOMPLETE (REVIEW), never clean; registry checksum/SRI mismatch is REJECT, missing digest is INCOMPLETE |
 | Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10, Typer 0.29.5, Rich 15.0.0, PyYAML, httpx 0.29.0 (development only: pytest 9.2.0, Ruff 0.17.8) | n/a |
 
 ## Trust boundaries
@@ -67,20 +69,40 @@ problems were found by these checks"; it never means the software is safe.
   report escapes every dynamic value; the terminal renderer wraps dynamic
   values in `rich.text.Text` so they are never parsed as markup. Redirect
   locations are re-validated as HTTPS on every hop.
-- **VirusTotal is a source of evidence, not a trust anchor.** Its response is
-  parsed defensively and mapped to severities. Missing keys, rate limits,
-  network errors, server errors and "no record" are INCOMPLETE and force
-  REVIEW. Only the SHA-256 hash is sent; file bytes are never uploaded.
+- **External reputation/metadata services are sources of evidence, not trust
+  anchors.** VirusTotal and MalwareBazaar results are parsed defensively and
+  mapped to severities; only hashes are sent and no sample upload/download path
+  exists. OSV returns vulnerability evidence for parsed lockfile dependencies
+  (only names/versions leave the machine). GitHub metadata (age, archived
+  flag, maintainers, resolved commit), PyPI/npm registry metadata and
+  OpenSSF Scorecard scores are untrusted external evidence; missing metadata,
+  missing records, disabled lookups, rate limits, network errors, server errors
+  and malformed responses are INCOMPLETE and force REVIEW. A confidential
+  artifact skips every `external_lookup` plugin and records each skip as
+  INCOMPLETE with explicit details, including for archive children.
+- **Package and repository code is never executed or installed.** `vet
+  package` downloads the registry archive over HTTPS, verifies the
+  registry-provided digest/SRI and inspects package metadata/install scripts
+  (`preinstall`/`install`/`postinstall`, `setup.py`/`pyproject.toml`/
+  `setup.cfg`) as **static evidence only**. `vet repo` accepts only GitHub
+  HTTPS URLs, queries the HTTPS API and downloads a codeload tarball; it never
+  runs `git clone`, hooks, submodules, builds, installs or tests. Typosquat
+  detection is a weak heuristic (REVIEW at most); popularity is never trust.
 - **Plugins are split into trust classes.** Built-in plugins (`dummy`,
-  `virustotal`, `artifact`, `archive`) are first-party code and part of vet's
-  trusted computing base; they run in-process with `execution="builtin"` and
-  return `list[Finding]` without a database handle or verdict control.
-  External scanner adapters subclass `ExternalScannerPlugin` with
+  `virustotal`, `malwarebazaar`, `osv`, `artifact`, `archive`,
+  `package_provenance`, `repo_provenance`, `typosquat`, `scorecard`) are
+  first-party code and part of vet's trusted computing base; they run
+  in-process with `execution="builtin"` and return `list[Finding]` without a
+  database handle or verdict control. External scanner adapters (`defender`,
+  `clamav`, `yara`, `guarddog`) subclass `ExternalScannerPlugin` with
   `execution="external"`; their `run` method is never called in-process and
   the pipeline runs them through the worker only after checking any declared
-  tool against `tools.lock`. Third-party in-process plugin loading is disabled
-  in code (`load_third_party_plugin` always raises). An adapter exception,
-  empty result or failed worker response becomes INCOMPLETE.
+  tool against `tools.lock` and running the plugin's preflight hook.
+  Third-party in-process plugin loading is disabled in code
+  (`load_third_party_plugin` always raises). An adapter exception, empty
+  result, preflight failure or failed worker response becomes INCOMPLETE.
+  Cancellation stops remaining plugins/archive children and terminates a
+  running worker process tree.
 - **`tools.lock` is trusted configuration.** It is part of the repository and
   changes are reviewed like code. Every pin must carry a complete checklist,
   evidence and an approval; the verifier re-checks the live binary against the
@@ -93,8 +115,14 @@ problems were found by these checks"; it never means the software is safe.
 
 ## What is not in the trusted computing base
 
-- **VirusTotal verdicts by themselves.** A clean VirusTotal result is an
-  informational finding; it cannot make an incomplete scan pass.
+- **External service verdicts and metadata by themselves.** A clean
+  VirusTotal/MalwareBazaar/OSV/Scorecard result, registry metadata or GitHub
+  metadata is evidence only; none can make an incomplete scan pass, and
+  missing results remain INCOMPLETE. Package/repository metadata and install
+  scripts are untrusted input (displayed as escaped static evidence).
+- **Unpinned helper binaries.** `guarddog` is registered as an external
+  adapter but is not pinned in `tools.lock`; any scan requesting it fails
+  closed as pending and it is not in the recommended package profile.
 - **File names, extensions, icons or version strings inside the scanned
   file.** Extensions are compared against magic bytes; a mismatch is flagged.
 - **Artifact signatures and supplied expectations as proof of safety.**
@@ -142,6 +170,11 @@ problems were found by these checks"; it never means the software is safe.
   hardening for that.
 - `vet` is a user-mode tool: it never requests administrator rights and does
   not disable Defender's real-time protection or change Defender settings.
+- The public APIs (VirusTotal, MalwareBazaar, OSV, GitHub, PyPI, npm,
+  Scorecard) are reachable over TLS when these plugins run. Optional tokens
+  (`VET_VIRUSTOTAL_API_KEY`, `VET_MALWAREBAZAAR_API_KEY`, `VET_GITHUB_TOKEN`)
+  are read from the environment or user-only config, redacted in logs/config
+  dumps and never written to reports, caches or findings.
 
 ## Known gaps and future hardening
 
@@ -152,7 +185,39 @@ problems were found by these checks"; it never means the software is safe.
   process group kill). It receives no database path and no API keys, and a
   compromised scanner could still read/write files accessible to that user.
   AppContainer, a restricted token or a dedicated low-privilege account is
-  future work and remains an explicit residual risk.
+  future work and remains an explicit residual risk. This applies to the real
+  Defender, ClamAV, YARA and guarddog adapters as well as `selftest`.
+- **ClamAV and YARA are weak `sha256-pin` entries awaiting human approval.**
+  Their Windows binaries are unsigned, so the lockfile records only a content
+  hash (explicitly labelled WEAK) with checklist/evidence but no fabricated
+  `approved_at`/`approved_by`. Until a human approves them they stay `pending`
+  and contribute nothing to PASS. YARA's pinned signature-base snapshot has no
+  EICAR rule; the Phase 3 two-engine EICAR gate is therefore blocked until a
+  human approves ClamAV (Defender + ClamAV), after which the gate test runs.
+  YARA rule freshness depends on `max_rule_age_days` and on the repository
+  manifest being reviewed when rules are refreshed.
+- **`guarddog` is not pinned or installed.** The worker adapter and plugin are
+  covered by fake-worker tests (clean, findings, timeout, crash, malformed,
+  missing tool), but the real binary has no `tools.lock` entry and the plugin
+  fails closed as pending. OpenSSF Scorecard is queried through its public
+  HTTPS API rather than a pinned CLI; 404/rate-limit/API failures are
+  INCOMPLETE. Both are design exceptions recorded here and in the plan.
+- **External lookups share metadata beyond file bytes.** VirusTotal and
+  MalwareBazaar receive SHA-256 hashes; OSV receives parsed package
+  names/versions; GitHub/PyPI/npm/Scorecard receive public package/repository
+  metadata. Confidential mode skips them but is not a network sandbox: the
+  package/repository intake itself must still contact PyPI/npm/GitHub to fetch
+  the artifact. Logs redact API keys and URL secrets, but hosts, paths,
+  package names and hashes may appear in logs/reports.
+- **Package/repository support is GitHub/PyPI/npm only.** `vet repo` accepts
+  only public `https://github.com/owner/repo[.git|/tree/<ref>]` URLs via the
+  GitHub HTTPS API and codeload tarball (no arbitrary git hosts, no private
+  repositories unless the API is accessible with the supplied token, no git
+  protocol/hooks/submodules). `vet package` supports PyPI and npm metadata
+  APIs; registry availability, yanked-file policies and optional-API-key rate
+  limits remain external dependencies. `vet package`/`vet repo` never execute
+  downloaded code, but a tarball/archive is still untrusted input handled by
+  the same quarantine and safe-extraction rules.
 - **Detached signature verifiers are not pinned.** Pin `gpg`, `minisign` and
   `cosign` (and route their invocation through the worker boundary) before
   treating detached signature results as a hardened boundary.
@@ -178,11 +243,14 @@ problems were found by these checks"; it never means the software is safe.
 ## Reviewing changes to the trusted computing base
 
 Changes to the trust verifier, `tools.lock` handling, risk engine, scan
-pipeline, archive extraction, provenance expectations, download policy,
-quarantine or reporting should be reviewed with extra care:
+pipeline, external adapters/worker, YARA rules/manifest, package/repository
+intake or provenance plugins, archive extraction, provenance expectations,
+download policy, quarantine or reporting should be reviewed with extra care:
 
 1. Run `pytest` and `ruff check .`.
-2. Run `vet tools verify` and confirm every pinned tool is still trusted.
-3. Update the relevant verification record and `tools.lock` evidence when a
-   tool version changes, following [the re-pin runbook](tool-repin-runbook.md).
+2. Run `vet tools verify` and confirm every pinned tool that is expected to be
+   trusted still is (ClamAV/YARA remain `pending` until a human approves them).
+3. Update the relevant verification record, YARA rule manifest and `tools.lock`
+   evidence when a tool or ruleset changes, following
+   [the re-pin runbook](tool-repin-runbook.md).
 4. Keep this document in sync with what the code actually trusts.

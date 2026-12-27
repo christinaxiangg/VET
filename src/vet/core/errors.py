@@ -51,3 +51,11 @@ class LockfileError(VetError):
 
 class StorageError(VetError):
     """The SQLite store could not complete an operation."""
+
+
+class ApprovalError(VetError):
+    """A human approval could not be recorded (invalid input, no scan, REJECT)."""
+
+
+class RepoError(IntakeError):
+    """Repository metadata or archive could not be fetched safely."""

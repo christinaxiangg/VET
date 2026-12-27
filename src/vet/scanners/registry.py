@@ -5,9 +5,10 @@ register its metadata and a builder here.  The core verifies any
 ``requires_tool`` against tools.lock before the plugin runs.
 
 Trust classes:
-  * built-in plugins (``dummy``, ``virustotal``, ``artifact``, ``archive``)
-    are vet's trusted computing base and run in-process under metadata
-    ``execution="builtin"``.
+  * built-in plugins (for example ``dummy``, ``virustotal``, ``artifact``,
+    ``archive``, ``osv``, ``malwarebazaar``, ``scorecard``, package/repository
+    provenance checks) are vet's trusted computing base and run in-process
+    under metadata ``execution="builtin"``.
   * external scanner adapters subclass :class:`ExternalScannerPlugin` with
     ``execution="external"`` and run out-of-process through
     ``vet.scanners.worker``; their ``run`` method is never called.
@@ -26,6 +27,18 @@ from vet.scanners.archive import ArchivePlugin
 from vet.scanners.artifact import ArtifactProvenancePlugin
 from vet.scanners.base import PluginMetadata, ScannerPlugin
 from vet.scanners.dummy import DummyCheck
+from vet.scanners.engines import (
+    ClamAVPlugin,
+    DefenderPlugin,
+    GuarddogPlugin,
+    YaraPlugin,
+)
+from vet.scanners.malwarebazaar import MalwareBazaarPlugin
+from vet.scanners.osv import OsvPlugin
+from vet.scanners.package_provenance import PackageProvenancePlugin
+from vet.scanners.repo_provenance import RepoProvenancePlugin
+from vet.scanners.scorecard import ScorecardPlugin
+from vet.scanners.typosquat import TyposquatPlugin
 from vet.scanners.virustotal import VirusTotalPlugin
 from vet.storage.db import Database, SqlitePluginCache
 
@@ -33,15 +46,44 @@ from vet.storage.db import Database, SqlitePluginCache
 # through the worker boundary as external adapters instead.
 THIRD_PARTY_PLUGINS_ENABLED = False
 
+# Recommended selections used by `vet package` / `vet repo` and the GUI. They
+# are never enabled for ordinary local scans: default_plugin_names() stays
+# exactly the default-enabled set (currently just virustotal).
+PACKAGE_PLUGIN_NAMES: tuple[str, ...] = (
+    "virustotal",
+    "malwarebazaar",
+    "package_provenance",
+    "typosquat",
+    "osv",
+)
+REPO_PLUGIN_NAMES: tuple[str, ...] = (
+    "virustotal",
+    "malwarebazaar",
+    "repo_provenance",
+    "scorecard",
+    "osv",
+)
+
 
 def available_plugins() -> dict[str, PluginMetadata]:
     """All registered plugins, keyed by name."""
-    return {
-        ArchivePlugin.metadata.name: ArchivePlugin.metadata,
-        ArtifactProvenancePlugin.metadata.name: ArtifactProvenancePlugin.metadata,
-        DummyCheck.metadata.name: DummyCheck.metadata,
-        VirusTotalPlugin.metadata.name: VirusTotalPlugin.metadata,
-    }
+    metadata = (
+        ArchivePlugin.metadata,
+        ArtifactProvenancePlugin.metadata,
+        ClamAVPlugin.metadata,
+        DefenderPlugin.metadata,
+        DummyCheck.metadata,
+        GuarddogPlugin.metadata,
+        MalwareBazaarPlugin.metadata,
+        OsvPlugin.metadata,
+        PackageProvenancePlugin.metadata,
+        RepoProvenancePlugin.metadata,
+        ScorecardPlugin.metadata,
+        TyposquatPlugin.metadata,
+        VirusTotalPlugin.metadata,
+        YaraPlugin.metadata,
+    )
+    return {item.name: item for item in metadata}
 
 
 def default_plugin_names() -> list[str]:
@@ -89,19 +131,69 @@ def _build_artifact(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     )
 
 
+def _build_clamav(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return ClamAVPlugin(config, cache)
+
+
+def _build_defender(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return DefenderPlugin(config, cache)
+
+
 def _build_dummy(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return DummyCheck(cache)
+
+
+def _build_guarddog(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return GuarddogPlugin(config, cache)
+
+
+def _build_malwarebazaar(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return MalwareBazaarPlugin(config.malwarebazaar, cache)
+
+
+def _build_osv(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return OsvPlugin(config.osv, cache)
+
+
+def _build_package_provenance(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return PackageProvenancePlugin(cache)
+
+
+def _build_repo_provenance(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return RepoProvenancePlugin(cache)
+
+
+def _build_scorecard(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return ScorecardPlugin(config.scorecard, cache)
+
+
+def _build_typosquat(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return TyposquatPlugin(cache)
 
 
 def _build_virustotal(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return VirusTotalPlugin(config.virustotal, cache)
 
 
+def _build_yara(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return YaraPlugin(config, cache)
+
+
 _BUILDERS = {
     "archive": _build_archive,
     "artifact": _build_artifact,
+    "clamav": _build_clamav,
+    "defender": _build_defender,
     "dummy": _build_dummy,
+    "guarddog": _build_guarddog,
+    "malwarebazaar": _build_malwarebazaar,
+    "osv": _build_osv,
+    "package_provenance": _build_package_provenance,
+    "repo_provenance": _build_repo_provenance,
+    "scorecard": _build_scorecard,
+    "typosquat": _build_typosquat,
     "virustotal": _build_virustotal,
+    "yara": _build_yara,
 }
 
 

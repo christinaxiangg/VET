@@ -88,6 +88,28 @@ Statuses reported by `vet tools verify`:
 | `signer_mismatch` | Authenticode subject/thumbprint differ, or detached verification returned `identity_mismatch`. |
 | `inspection_failed` | Inspection or the verifier was unavailable, threw, returned something unusable, or an unknown method was reached. |
 
+## Current pending pins (2026-12-27)
+
+- `clamav-clamscan` 1.5.5 and `yara-yara64` 4.6.0 are pinned with
+  `verification_method = "sha256-pin"` because their Windows binaries are
+  unsigned (`NotSigned`). Both entries carry the full checklist, evidence and
+  file/SHA-256 fields but **no** `approved_at`/`approved_by`; they are
+  intentionally `pending` human approval and are never auto-approved. Review
+  [`tool-verification/clamav.md`](tool-verification/clamav.md) and
+  [`tool-verification/yara.md`](tool-verification/yara.md); if the evidence is
+  acceptable to a human reviewer, add the real approval timestamp and reviewer
+  to each entry in `tools.lock` (section 5 below) and re-run `vet tools verify
+  clamav-clamscan` / `vet tools verify yara-yara64`. Until then any scan that
+  requests those plugins returns `REVIEW (incomplete)` with the pending reason
+  and the real-engine tests skip. This is the only blocker for the Phase 3
+  two-engine EICAR gate (Defender + ClamAV).
+- `guarddog` is not pinned in `tools.lock` at all; the adapter exists and is
+  fake-worker tested, but real use fails closed as pending until a human adds a
+  verified pin and approval following this runbook.
+
+This "pending" state is the expected fail-closed behavior, not a bug to work
+around by weakening checks or fabricating approval fields.
+
 ## Procedure
 
 ### 1. Observe the failure without changing anything
@@ -296,3 +318,6 @@ tool being re-pinned and explain what changed in the commit message.
 
 - [Trusted computing base](trusted-computing-base.md)
 - [Microsoft Defender verification record](tool-verification/microsoft-defender.md)
+- [ClamAV verification record (pending human approval)](tool-verification/clamav.md)
+- [YARA verification record (pending human approval)](tool-verification/yara.md)
+- [YARA ruleset manifest](../rules/yara/manifest.yaml)

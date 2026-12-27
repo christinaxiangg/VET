@@ -11,20 +11,16 @@ from vet.cli.context import get_state
 from vet.cli.output import fail, present_report, validate_report_options, verdict_exit_code
 from vet.core.errors import VetError
 from vet.core.pipeline import ScanEngine
+from vet.core.workflow import resolve_scan_plugins
 from vet.intake.download import download_to_quarantine
 from vet.intake.expectations import build_expectation
 from vet.intake.quarantine import Quarantine
 from vet.reporting.terminal import render_download_summary
-from vet.scanners.registry import resolve_plugin_names
 
-
-def _resolved_plugins(plugin: list[str] | None, scan_archives: bool) -> list[str] | None:
-    if not scan_archives:
-        return plugin
-    names = resolve_plugin_names(plugin)
-    if "archive" not in names:
-        names.append("archive")
-    return names
+_PLUGIN_HELP = (
+    "Plugin(s) to run when scanning. Repeat the option or separate names with commas. "
+    "Default: all default-enabled plugins."
+)
 
 
 def download(
@@ -34,7 +30,7 @@ def download(
         None,
         "--plugin",
         "-p",
-        help="Plugin(s) to run when scanning. Repeat the option or separate names with commas.",
+        help=_PLUGIN_HELP,
     ),
     expected_sha256: str | None = typer.Option(
         None,
@@ -80,6 +76,11 @@ def download(
         False,
         "--scan-archives",
         help="Safely unpack ZIP/tar archives in quarantine and scan each member.",
+    ),
+    confidential: bool = typer.Option(
+        False,
+        "--confidential",
+        help="Skip every external lookup plugin (results are INCOMPLETE, never PASS).",
     ),
     max_size_mb: int | None = typer.Option(
         None, "--max-size-mb", min=1, help="Override the configured download size limit."
@@ -132,8 +133,17 @@ def download(
         raise typer.Exit(0)
 
     try:
-        selected = _resolved_plugins(plugin, scan_archives)
-        expected_artifact = replace(artifact, expectation=expectation)
+        selected = resolve_scan_plugins(plugin, scan_archives=scan_archives)
+        marker = (
+            confidential
+            or config.privacy.default_confidential
+            or expectation.confidential
+        )
+        expected_artifact = replace(
+            artifact,
+            expectation=expectation,
+            confidential=bool(artifact.confidential or marker),
+        )
         report = ScanEngine(config, state.db).scan_artifact(
             expected_artifact, plugin_names=selected
         )

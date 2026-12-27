@@ -9,6 +9,7 @@ executed by the GUI.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import queue
 import threading
@@ -22,9 +23,14 @@ from vet.core.errors import VetError
 from vet.core.models import CheckStatus, Finding, Severity, Verdict
 from vet.gui.presentation import (
     approval_summary,
+    archive_children,
     choose_drop_target,
     file_type_text,
     reason_tone,
+    scanner_notices,
+    scanner_run_text,
+    signature_text,
+    subject_rows,
     verdict_badge_text,
     verdict_detail,
     verdict_meta,
@@ -203,6 +209,22 @@ class VetApp:
         self._results: queue.Queue[tuple[ScanOutcome | None, str | None, bool]] = queue.Queue()
         self._outcome: ScanOutcome | None = None
         self._notice: str | None = None
+        self._cancel_event: threading.Event | None = None
+        self._approval_window: Any = None
+        self._approval_note_entry: Any = None
+        self._approval_note_var = tk.StringVar(master=self.root, value="")
+        self._approval_confirm_var = tk.BooleanVar(master=self.root, value=False)
+        self._approval_force_var = tk.BooleanVar(master=self.root, value=False)
+        self._approval_error_label: Any = None
+        self.approval_submit_button: Any = None
+        self.plugins_var = tk.StringVar(master=self.root, value="")
+        self.confidential_var = tk.BooleanVar(master=self.root, value=False)
+        self.scan_archives_var = tk.BooleanVar(master=self.root, value=False)
+        self.package_registry_var = tk.StringVar(master=self.root, value="pypi")
+        self.package_name_var = tk.StringVar(master=self.root, value="")
+        self.package_version_var = tk.StringVar(master=self.root, value="")
+        self.repo_url_var = tk.StringVar(master=self.root, value="")
+        self.repo_ref_var = tk.StringVar(master=self.root, value="")
         self._state_frame: Any = None
         self._wrap_labels: list[tuple[Any, int]] = []
         self._scale = self._detect_scale()
@@ -213,8 +235,18 @@ class VetApp:
         self.open_report_button: Any = None
         self.copy_sha_button: Any = None
         self.browse_again_button: Any = None
+        self.approve_button: Any = None
         self.browse_button: Any = None
+        self.cancel_button: Any = None
         self.dropzone: Any = None
+        self.plugin_entry: Any = None
+        self.package_button: Any = None
+        self.repo_button: Any = None
+        self.package_name_entry: Any = None
+        self.package_version_entry: Any = None
+        self.repo_url_entry: Any = None
+        self.repo_ref_entry: Any = None
+        self._input_widgets: list[Any] = []
 
         self._configure_root()
         self._setup_fonts()
@@ -328,6 +360,7 @@ class VetApp:
             fg=MUTED,
         ).pack(side="right", anchor="n", pady=(self._px(8), 0))
 
+        self._build_options()
         self._build_dropzone()
 
         status_frame = tk.Frame(self.root, bg=BG)
@@ -351,6 +384,11 @@ class VetApp:
             justify="left",
         )
         self.status_label.grid(row=0, column=1, sticky="ew")
+        self.cancel_button = self._button(
+            status_frame, "Cancel scan", self.cancel_scan, font="VetSmallBold"
+        )
+        self.cancel_button.grid(row=0, column=2, sticky="e", padx=(self._px(8), 0))
+        self.cancel_button.grid_remove()
 
         self.scroll = ScrollableFrame(self.root, bg=BG)
         self.scroll.pack(
@@ -373,6 +411,136 @@ class VetApp:
         tk.Label(
             footer, text=f"vet {VET_VERSION}", font="VetSmall", bg=BG, fg=MUTED
         ).pack(side="right", anchor="e", padx=(self._px(12), 0))
+
+    def _build_options(self) -> None:
+        """Compact options and package/repository target controls shared with the CLI."""
+        px = self._px
+        card = tk.Frame(
+            self.root,
+            bg=CARD,
+            highlightthickness=px(1),
+            highlightbackground=BORDER,
+        )
+        card.pack(fill="x", padx=px(24), pady=(px(4), px(2)))
+        inner = tk.Frame(card, bg=CARD)
+        inner.pack(fill="x", padx=px(14), pady=px(8))
+        inner.grid_columnconfigure(1, weight=1)
+
+        tk.Label(
+            inner, text="Plugins (optional, comma-separated)", font="VetSmall", bg=CARD, fg=MUTED
+        ).grid(row=0, column=0, sticky="w", pady=px(2))
+        self.plugin_entry = tk.Entry(
+            inner, textvariable=self.plugins_var, font="VetSmall", width=32, relief="solid", bd=1
+        )
+        self.plugin_entry.grid(row=0, column=1, sticky="ew", padx=(px(8), px(10)), pady=px(2))
+        tk.Label(
+            inner,
+            text="blank = default plugins; e.g. virustotal, defender, clamav, yara",
+            font="VetSmall",
+            bg=CARD,
+            fg=MUTED,
+        ).grid(row=0, column=2, columnspan=3, sticky="w", pady=px(2))
+        tk.Checkbutton(
+            inner,
+            text="Confidential (skip all external lookups)",
+            variable=self.confidential_var,
+            font="VetSmall",
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD,
+            selectcolor=CARD,
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=px(2))
+        tk.Checkbutton(
+            inner,
+            text="Scan archives safely (ZIP/tar members)",
+            variable=self.scan_archives_var,
+            font="VetSmall",
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD,
+            selectcolor=CARD,
+            anchor="w",
+        ).grid(row=1, column=2, columnspan=3, sticky="w", pady=px(2))
+
+        tk.Label(inner, text="Package", font="VetSmall", bg=CARD, fg=MUTED).grid(
+            row=2, column=0, sticky="w", pady=px(2)
+        )
+        package_row = tk.Frame(inner, bg=CARD)
+        package_row.grid(row=2, column=1, columnspan=4, sticky="ew", pady=px(2))
+        self.package_registry_box = ttk.Combobox(
+            package_row,
+            textvariable=self.package_registry_var,
+            values=("pypi", "npm"),
+            state="readonly",
+            width=6,
+            font="VetSmall",
+        )
+        self.package_registry_box.pack(side="left")
+        self.package_name_entry = tk.Entry(
+            package_row,
+            textvariable=self.package_name_var,
+            font="VetSmall",
+            width=24,
+            relief="solid",
+            bd=1,
+        )
+        self.package_name_entry.pack(side="left", fill="x", expand=True, padx=(px(6), px(6)))
+        tk.Label(package_row, text="version", font="VetSmall", bg=CARD, fg=MUTED).pack(
+            side="left"
+        )
+        self.package_version_entry = tk.Entry(
+            package_row,
+            textvariable=self.package_version_var,
+            font="VetSmall",
+            width=12,
+            relief="solid",
+            bd=1,
+        )
+        self.package_version_entry.pack(side="left", padx=(px(4), px(8)))
+        self.package_button = self._button(
+            package_row, "Scan package", self.request_package_scan, font="VetSmallBold"
+        )
+        self.package_button.pack(side="left")
+
+        tk.Label(inner, text="GitHub repo", font="VetSmall", bg=CARD, fg=MUTED).grid(
+            row=3, column=0, sticky="w", pady=(px(2), 0)
+        )
+        repo_row = tk.Frame(inner, bg=CARD)
+        repo_row.grid(row=3, column=1, columnspan=4, sticky="ew", pady=(px(2), 0))
+        self.repo_url_entry = tk.Entry(
+            repo_row,
+            textvariable=self.repo_url_var,
+            font="VetSmall",
+            width=42,
+            relief="solid",
+            bd=1,
+        )
+        self.repo_url_entry.pack(side="left", fill="x", expand=True)
+        tk.Label(repo_row, text="ref", font="VetSmall", bg=CARD, fg=MUTED).pack(
+            side="left", padx=(px(6), px(4))
+        )
+        self.repo_ref_entry = tk.Entry(
+            repo_row,
+            textvariable=self.repo_ref_var,
+            font="VetSmall",
+            width=12,
+            relief="solid",
+            bd=1,
+        )
+        self.repo_ref_entry.pack(side="left", padx=(0, px(8)))
+        self.repo_button = self._button(
+            repo_row, "Scan repo", self.request_repo_scan, font="VetSmallBold"
+        )
+        self.repo_button.pack(side="left")
+        self._input_widgets = [
+            self.plugin_entry,
+            self.package_name_entry,
+            self.package_version_entry,
+            self.repo_url_entry,
+            self.repo_ref_entry,
+            self.package_registry_box,
+        ]
 
     def _build_dropzone(self) -> None:
         self.dropzone = tk.Frame(
@@ -466,6 +634,15 @@ class VetApp:
             self.browse_button.configure(state=state)
         if self.browse_again_button is not None:
             self.browse_again_button.configure(state=state)
+        if self.package_button is not None:
+            self.package_button.configure(state=state)
+        if self.repo_button is not None:
+            self.repo_button.configure(state=state)
+        for widget in self._input_widgets:
+            if widget is self.package_registry_box:
+                widget.configure(state="readonly" if enabled else "disabled")
+            else:
+                widget.configure(state=state)
 
     # -------------------------------------------------------------- drag/drop
     def _register_drop_targets(self) -> None:
@@ -555,44 +732,166 @@ class VetApp:
             self.request_scan(path)
 
     # ------------------------------------------------------------------ scan
+    def _selected_plugins(self) -> list[str] | None:
+        raw = self.plugins_var.get().strip()
+        if not raw:
+            return None
+        return [part.strip() for part in raw.split(",") if part.strip()]
+
+    def _service_kwargs(self, method: Any) -> dict[str, Any]:
+        """Build only the optional keyword arguments the injected service supports.
+
+        This keeps simple test doubles (``scan(path)``) working unchanged while
+        the real service receives plugin selection, confidentiality, archive and
+        cancellation options through the shared core workflow.
+        """
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return {}
+        accepts_any = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+        )
+
+        def accepts(name: str) -> bool:
+            return accepts_any or name in parameters
+
+        kwargs: dict[str, Any] = {}
+        if accepts("plugin_names"):
+            kwargs["plugin_names"] = self._selected_plugins()
+        if accepts("confidential"):
+            kwargs["confidential"] = True if self.confidential_var.get() else None
+        if accepts("scan_archives"):
+            kwargs["scan_archives"] = bool(self.scan_archives_var.get())
+        if accepts("cancel_event"):
+            kwargs["cancel_event"] = self._cancel_event
+        return kwargs
+
     def request_scan(self, path: str | Path, *, notice: str | None = None) -> None:
-        """Start one background scan; a second request is refused while busy."""
+        """Start one background local scan; a second request is refused while busy."""
         if self._scanning:
             self._set_status(
                 "A scan is already running. Wait for it to finish.", tone="warning"
             )
             return
         target = str(path)
+        display = Path(target).name or target
+        self._start_scan("local", target, display_name=display, notice=notice)
+
+    def request_package_scan(self) -> None:
+        """Start a package scan from the GUI input fields (never installs the package)."""
+        if self._scanning:
+            self._set_status(
+                "A scan is already running. Wait for it to finish.", tone="warning"
+            )
+            return
+        registry = (self.package_registry_var.get() or "pypi").strip().lower()
+        name = self.package_name_var.get().strip()
+        version = self.package_version_var.get().strip() or None
+        if not name:
+            self._set_status("Enter a package name to scan.", tone="error")
+            return
+        payload = {"registry": registry, "name": name, "version": version}
+        display = f"package {registry}:{name}" + (f" {version}" if version else "")
+        self._start_scan("package", payload, display_name=display)
+
+    def request_repo_scan(self) -> None:
+        """Start a repository snapshot scan from the GUI URL field."""
+        if self._scanning:
+            self._set_status(
+                "A scan is already running. Wait for it to finish.", tone="warning"
+            )
+            return
+        url = self.repo_url_var.get().strip()
+        ref = self.repo_ref_var.get().strip() or None
+        if not url:
+            self._set_status("Enter a GitHub repository URL to scan.", tone="error")
+            return
+        payload = {"url": url, "ref": ref}
+        self._start_scan("repo", payload, display_name=url)
+
+    def _start_scan(
+        self,
+        kind: str,
+        args: Any,
+        *,
+        display_name: str,
+        notice: str | None = None,
+    ) -> None:
         self._scanning = True
         self._notice = notice
         self._outcome = None
+        self._cancel_event = threading.Event()
         self._set_browse_enabled(False)
-        self._build_scanning_state(target)
-        filename = Path(target).name or target
-        status = f"Scanning {filename}…"
+        self._build_scanning_state(display_name)
+        status = f"Scanning {display_name}…"
         if notice:
             status = f"{notice} {status}"
         self._set_status(status, tone="busy")
         self.progress.grid()
         self.progress.start(12)
+        if self.cancel_button is not None:
+            self.cancel_button.configure(state="normal")
+            self.cancel_button.grid()
+        # Read Tk variables on the main thread; worker threads must never touch Tk.
+        service_kwargs = self._service_kwargs_for(kind)
         threading.Thread(
             target=self._scan_worker,
-            args=(target,),
+            args=(kind, args, service_kwargs),
             name="vet-gui-scan",
             daemon=True,
         ).start()
         self._poll_after_id = self.root.after(_POLL_INTERVAL_MS, self._poll_results)
 
-    def _scan_worker(self, target: str) -> None:
+    def cancel_scan(self) -> None:
+        """Ask the running scan to stop between checks or terminate its worker."""
+        if not self._scanning:
+            return
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self.cancel_button is not None:
+            self.cancel_button.configure(state="disabled")
+        self._set_status(
+            "Cancelling scan… waiting for running checks to stop.", tone="warning"
+        )
+        logger.info("GUI scan cancel requested")
+
+    def _service_kwargs_for(self, kind: str) -> dict[str, Any]:
+        if kind == "package":
+            method = getattr(self._service, "scan_package", None)
+        elif kind == "repo":
+            method = getattr(self._service, "scan_repo", None)
+        else:
+            method = self._service.scan
+        if method is None:
+            return {}
+        return self._service_kwargs(method)
+
+    def _call_service(self, kind: str, args: Any, kwargs: dict[str, Any]) -> ScanOutcome:
+        if kind == "package":
+            method = getattr(self._service, "scan_package", None)
+            if method is None:
+                raise VetError("Package scanning is not available in this build.")
+            return method(args["registry"], args["name"], args["version"], **kwargs)
+        if kind == "repo":
+            method = getattr(self._service, "scan_repo", None)
+            if method is None:
+                raise VetError("Repository scanning is not available in this build.")
+            return method(args["url"], ref=args["ref"], **kwargs)
+        method = self._service.scan
+        return method(args, **kwargs)
+
+    def _scan_worker(self, kind: str, args: Any, kwargs: dict[str, Any]) -> None:
         outcome: ScanOutcome | None = None
         error: str | None = None
         unexpected = False
         try:
-            outcome = self._service.scan(target)
+            outcome = self._call_service(kind, args, kwargs)
         except VetError as exc:
+            logger.warning("GUI %s scan failed: %s", kind, exc)
             error = str(exc)
         except Exception as exc:
-            logger.exception("Unexpected error while scanning %s", target)
+            logger.exception("Unexpected error while running %s scan for %s", kind, args)
             error = f"Unexpected error ({type(exc).__name__}): {exc}"
             unexpected = True
         self._results.put((outcome, error, unexpected))
@@ -615,8 +914,11 @@ class VetApp:
         if self._closing:
             return
         self._scanning = False
+        self._cancel_event = None
         self.progress.stop()
         self.progress.grid_remove()
+        if self.cancel_button is not None:
+            self.cancel_button.grid_remove()
         self._set_browse_enabled(True)
         if error is not None or outcome is None:
             self._outcome = None
@@ -631,7 +933,14 @@ class VetApp:
             return
         self._outcome = outcome
         self._build_result_state(outcome)
-        status = f"Scan complete — {verdict_badge_text(outcome.report)}"
+        cancelled = any(
+            finding.check == "cancelled" or finding.details.get("cancelled")
+            for finding in outcome.report.findings
+        )
+        if cancelled:
+            status = f"Scan cancelled — {verdict_badge_text(outcome.report)}"
+        else:
+            status = f"Scan complete — {verdict_badge_text(outcome.report)}"
         if self._notice:
             status = f"{self._notice} {status}"
         tone = "success" if outcome.report.verdict is Verdict.PASS else "warning"
@@ -677,6 +986,190 @@ class VetApp:
             return
         self._set_status(f"HTML report opened: {path}", tone="success")
 
+    # -------------------------------------------------------------- approval
+    def open_approval_dialog(self) -> None:
+        """Open the explicit human-approval dialog for the current SHA-256."""
+        if self._outcome is None:
+            return
+        if self._approval_window is not None:
+            with contextlib.suppress(tk.TclError):
+                self._approval_window.lift()
+                self._approval_window.focus_set()
+            return
+        report = self._outcome.report
+        artifact = report.artifact
+        px = self._px
+        window = tk.Toplevel(self.root)
+        window.title("Approve this exact SHA-256")
+        window.configure(bg=BG)
+        window.transient(self.root)
+        window.resizable(False, False)
+        self._approval_window = window
+        self._approval_note_var.set("")
+        self._approval_confirm_var.set(False)
+        self._approval_force_var.set(False)
+
+        body = tk.Frame(window, bg=CARD, padx=px(18), pady=px(14))
+        body.pack(fill="both", expand=True, padx=px(14), pady=px(14))
+        tk.Label(
+            body,
+            text="Approve this exact SHA-256",
+            font="VetCardTitle",
+            bg=CARD,
+            fg=TEXT,
+            anchor="w",
+        ).pack(fill="x")
+        self._wrap(
+            tk.Label(
+                body,
+                text=(
+                    "Approval is a human decision tied to the exact bytes below. It does not "
+                    "change the scan verdict and does not approve any other file."
+                ),
+                font="VetSmall",
+                bg=CARD,
+                fg=MUTED,
+                anchor="w",
+                justify="left",
+            ),
+            420,
+        ).pack(fill="x", pady=(px(4), px(8)))
+        tk.Label(
+            body, text=artifact.name, font="VetBodyBold", bg=CARD, fg=TEXT, anchor="w"
+        ).pack(fill="x")
+        self._wrap(
+            tk.Label(
+                body,
+                text=artifact.sha256,
+                font="VetMono",
+                bg=CARD,
+                fg=TEXT,
+                anchor="w",
+                justify="left",
+            ),
+            420,
+        ).pack(fill="x", pady=(px(2), px(8)))
+        tk.Label(
+            body, text="Why are you approving this file? (required)", font="VetSmallBold", bg=CARD, fg=MUTED
+        ).pack(anchor="w")
+        self._approval_note_entry = tk.Entry(
+            body,
+            textvariable=self._approval_note_var,
+            font="VetBody",
+            width=56,
+            relief="solid",
+            bd=1,
+        )
+        self._approval_note_entry.pack(fill="x", pady=(px(3), px(8)))
+        tk.Checkbutton(
+            body,
+            text="I verified this exact SHA-256 and want to record my approval.",
+            variable=self._approval_confirm_var,
+            font="VetSmall",
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD,
+            selectcolor=CARD,
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", anchor="w")
+        if report.verdict is Verdict.REJECT:
+            tk.Checkbutton(
+                body,
+                text=(
+                    "Force approval despite the REJECT verdict (only after independent "
+                    "verification)."
+                ),
+                variable=self._approval_force_var,
+                font="VetSmall",
+                bg=CARD,
+                fg=DANGER,
+                activebackground=CARD,
+                selectcolor=CARD,
+                anchor="w",
+                justify="left",
+            ).pack(fill="x", anchor="w", pady=(px(3), 0))
+        self._approval_error_label = tk.Label(
+            body, text="", font="VetSmall", bg=CARD, fg=DANGER, anchor="w", justify="left"
+        )
+        self._approval_error_label.pack(fill="x", pady=(px(6), px(4)))
+        buttons = tk.Frame(body, bg=CARD)
+        buttons.pack(fill="x", pady=(px(4), 0))
+        self.approval_submit_button = self._button(
+            buttons, "Record approval", self.submit_approval, primary=True
+        )
+        self.approval_submit_button.pack(side="right")
+        self._button(buttons, "Cancel", self.close_approval_dialog).pack(
+            side="right", padx=(0, px(8))
+        )
+        window.protocol("WM_DELETE_WINDOW", self.close_approval_dialog)
+        with contextlib.suppress(tk.TclError):
+            self._approval_note_entry.focus_set()
+        logger.info(
+            "GUI approval dialog opened sha256=%s verdict=%s",
+            artifact.sha256,
+            report.verdict.value,
+        )
+
+    def close_approval_dialog(self) -> None:
+        if self._approval_window is not None:
+            with contextlib.suppress(tk.TclError):
+                self._approval_window.destroy()
+        self._approval_window = None
+        self._approval_note_entry = None
+        self._approval_error_label = None
+        self.approval_submit_button = None
+
+    def _show_approval_error(self, message: str) -> None:
+        if self._approval_error_label is not None:
+            with contextlib.suppress(tk.TclError):
+                self._approval_error_label.configure(text=message)
+        self._set_status(message, tone="error")
+
+    def submit_approval(self) -> None:
+        """Validate the dialog and record the approval through the shared service."""
+        if self._outcome is None:
+            return
+        digest = self._outcome.report.artifact.sha256
+        note = self._approval_note_var.get().strip()
+        if not note:
+            logger.warning("GUI approval rejected sha256=%s reason=missing note", digest)
+            self._show_approval_error("Enter a note explaining why you approved this exact file.")
+            return
+        if not self._approval_confirm_var.get():
+            logger.warning("GUI approval rejected sha256=%s reason=confirmation unchecked", digest)
+            self._show_approval_error(
+                "Tick the confirmation box to confirm you verified this exact SHA-256."
+            )
+            return
+        force = bool(
+            self._outcome.report.verdict is Verdict.REJECT and self._approval_force_var.get()
+        )
+        approve = getattr(self._service, "approve", None)
+        if approve is None:
+            self._show_approval_error("Approval is not available in this build.")
+            return
+        try:
+            result = approve(digest, note, force=force)
+        except VetError as exc:
+            logger.warning("GUI approval failed sha256=%s reason=%s", digest, exc)
+            self._show_approval_error(str(exc))
+            return
+        except Exception as exc:
+            logger.exception("Unexpected error while recording approval sha256=%s", digest)
+            self._show_approval_error(f"Unexpected error ({type(exc).__name__}): {exc}")
+            return
+        updated = self._outcome.with_approval(result.approval)
+        self.close_approval_dialog()
+        self._build_result_state(updated)
+        warning = result.warning
+        if warning:
+            self._set_status(f"Approval recorded — {warning}", tone="warning")
+        else:
+            self._set_status(
+                "Approval recorded for this exact SHA-256.", tone="success"
+            )
+
     # ------------------------------------------------------------------ states
     def _begin_state(self) -> Any:
         self._reset_content()
@@ -701,6 +1194,7 @@ class VetApp:
         self.open_report_button = None
         self.copy_sha_button = None
         self.browse_again_button = None
+        self.approve_button = None
 
     def _build_empty_state(self) -> None:
         frame = self._begin_state()
@@ -896,6 +1390,31 @@ class VetApp:
             150,
         ).pack(fill="x", pady=(px(9), 0))
 
+        # --- scanner / tool notices ---------------------------------------
+        notices = scanner_notices(report)
+        if notices:
+            notice_body = self._card(frame, padding=(20, 14), accent=WARN, pady=(0, 8))
+            tk.Label(
+                notice_body,
+                text="Scanner or tool unavailable",
+                font="VetHeading",
+                bg=CARD,
+                fg=WARN,
+            ).pack(anchor="w", pady=(0, px(4)))
+            for notice in notices:
+                self._wrap(
+                    tk.Label(
+                        notice_body,
+                        text=notice,
+                        font="VetBody",
+                        bg=CARD,
+                        fg=TEXT,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    165,
+                ).pack(fill="x", pady=px(2))
+
         # --- reasons -------------------------------------------------------
         reasons_body = self._card(frame, padding=(20, 14), accent=verdict_accent, pady=(0, 8))
         tk.Label(
@@ -935,6 +1454,10 @@ class VetApp:
         self.copy_sha_button.pack(side="left", padx=(px(8), 0))
         self.browse_again_button = self._button(actions, "Choose another file…", self._browse)
         self.browse_again_button.pack(side="left", padx=(px(8), 0))
+        self.approve_button = self._button(
+            actions, "Approve this SHA-256…", self.open_approval_dialog
+        )
+        self.approve_button.pack(side="left", padx=(px(8), 0))
         tk.Label(
             actions,
             text="Saved to scan history",
@@ -998,6 +1521,144 @@ class VetApp:
                 ),
                 195,
             ).grid(row=row_index, column=1, sticky="ew", pady=px(2))
+
+        # --- package / repository provenance -------------------------------
+        subject = subject_rows(artifact)
+        if subject:
+            subject_body = self._card(frame, padding=(20, 14), pady=(0, 8))
+            subject_title = (
+                "Package provenance"
+                if artifact.package is not None
+                else "Repository provenance"
+            )
+            tk.Label(
+                subject_body,
+                text=subject_title,
+                font="VetHeading",
+                bg=CARD,
+                fg=TEXT,
+            ).pack(anchor="w", pady=(0, px(4)))
+            subject_grid = tk.Frame(subject_body, bg=CARD)
+            subject_grid.pack(fill="x")
+            subject_grid.grid_columnconfigure(1, weight=1)
+            for row_index, (label_text, value) in enumerate(subject):
+                tk.Label(
+                    subject_grid,
+                    text=label_text,
+                    font="VetSmallBold",
+                    bg=CARD,
+                    fg=MUTED,
+                    anchor="nw",
+                    width=18,
+                ).grid(row=row_index, column=0, sticky="nw", pady=px(2))
+                self._wrap(
+                    tk.Label(
+                        subject_grid,
+                        text=value,
+                        font="VetBody",
+                        bg=CARD,
+                        fg=TEXT,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    185,
+                ).grid(row=row_index, column=1, sticky="ew", pady=px(2))
+
+        # --- signature -----------------------------------------------------
+        signature = signature_text(report)
+        if signature is not None:
+            signature_body = self._card(frame, padding=(20, 14), pady=(0, 8))
+            tk.Label(
+                signature_body, text="Signature", font="VetHeading", bg=CARD, fg=TEXT
+            ).pack(anchor="w", pady=(0, px(4)))
+            self._wrap(
+                tk.Label(
+                    signature_body,
+                    text=signature,
+                    font="VetBody",
+                    bg=CARD,
+                    fg=TEXT,
+                    anchor="w",
+                    justify="left",
+                ),
+                165,
+            ).pack(fill="x")
+
+        # --- tool / plugin status -----------------------------------------
+        if report.plugins:
+            tools_body = self._card(frame, padding=(20, 14), pady=(0, 8))
+            tk.Label(
+                tools_body,
+                text=f"Checks and tools ({len(report.plugins)})",
+                font="VetHeading",
+                bg=CARD,
+                fg=TEXT,
+            ).pack(anchor="w", pady=(0, px(4)))
+            for run in report.plugins:
+                run_row = tk.Frame(tools_body, bg=CARD)
+                run_row.pack(fill="x", pady=px(2))
+                tk.Label(
+                    run_row,
+                    text=run.name,
+                    font="VetBodyBold",
+                    bg=CARD,
+                    fg=TEXT,
+                    anchor="nw",
+                ).pack(side="left", anchor="n")
+                self._wrap(
+                    tk.Label(
+                        run_row,
+                        text=scanner_run_text(run),
+                        font="VetSmall",
+                        bg=CARD,
+                        fg=MUTED,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    165,
+                ).pack(side="left", fill="x", expand=True, padx=(px(8), 0))
+
+        # --- archive members ----------------------------------------------
+        children = list(archive_children(report))
+        if children:
+            archive_body = self._card(frame, padding=(20, 14), pady=(0, 8))
+            tk.Label(
+                archive_body,
+                text=f"Archive members ({len(children)})",
+                font="VetHeading",
+                bg=CARD,
+                fg=TEXT,
+            ).pack(anchor="w", pady=(0, px(4)))
+            for depth, child in children:
+                child_row = tk.Frame(archive_body, bg=CARD)
+                child_row.pack(fill="x", pady=px(2))
+                indent = "  " * max(depth - 1, 0)
+                child_fg = _VERDICT_PALETTE[child.verdict][0]
+                tk.Label(
+                    child_row,
+                    text=f"{indent}{verdict_badge_text(child)}",
+                    font="VetSmallBold",
+                    bg=CARD,
+                    fg=child_fg,
+                    anchor="nw",
+                ).pack(side="left", anchor="n")
+                parts = [child.artifact.name]
+                if child.artifact.container_path:
+                    parts.append(f"in {child.artifact.container_path}")
+                parts.append(child.artifact.sha256)
+                parts.append(f"{len(child.findings)} check(s)")
+                self._wrap(
+                    tk.Label(
+                        child_row,
+                        text=" — ".join(parts),
+                        font="VetSmall",
+                        bg=CARD,
+                        fg=TEXT,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    165,
+                ).pack(side="left", fill="x", expand=True, padx=(px(8), 0))
 
         # --- findings ------------------------------------------------------
         findings_body = self._card(frame, padding=(20, 14), pady=(0, 10))
@@ -1194,6 +1855,9 @@ class VetApp:
     # ------------------------------------------------------------------ close
     def close(self) -> None:
         self._closing = True
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.close_approval_dialog()
         if self._poll_after_id is not None:
             with contextlib.suppress(tk.TclError):  # pragma: no cover - already destroyed
                 self.root.after_cancel(self._poll_after_id)

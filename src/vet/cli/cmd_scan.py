@@ -9,18 +9,14 @@ import typer
 from vet.cli.context import get_state
 from vet.cli.output import fail, present_report, validate_report_options, verdict_exit_code
 from vet.core.errors import VetError
-from vet.core.pipeline import ScanEngine
+from vet.core.workflow import scan_local
 from vet.intake.expectations import build_expectation
-from vet.scanners.registry import resolve_plugin_names
 
-
-def _resolved_plugins(plugin: list[str] | None, scan_archives: bool) -> list[str] | None:
-    if not scan_archives:
-        return plugin
-    names = resolve_plugin_names(plugin)
-    if "archive" not in names:
-        names.append("archive")
-    return names
+_PLUGIN_HELP = (
+    "Plugin(s) to run: virustotal, malwarebazaar, osv, scorecard, artifact, archive, "
+    "package_provenance, repo_provenance, typosquat, defender, clamav, yara, guarddog, dummy. "
+    "Repeat the option or separate names with commas. Default: all default-enabled plugins."
+)
 
 
 def scan(
@@ -32,10 +28,7 @@ def scan(
         None,
         "--plugin",
         "-p",
-        help=(
-            "Plugin(s) to run: virustotal, dummy, artifact, archive. Repeat the option or "
-            "separate names with commas. Default: all default-enabled plugins."
-        ),
+        help=_PLUGIN_HELP,
     ),
     expected_sha256: str | None = typer.Option(
         None,
@@ -87,6 +80,11 @@ def scan(
         "--snapshot",
         help="Copy the file into immutable quarantine storage before scanning.",
     ),
+    confidential: bool = typer.Option(
+        False,
+        "--confidential",
+        help="Skip every external lookup plugin (results are INCOMPLETE, never PASS).",
+    ),
     output_format: str = typer.Option(
         "terminal",
         "--format",
@@ -111,12 +109,15 @@ def scan(
             signing_issuer=signing_issuer,
             manifest=manifest,
         )
-        selected = _resolved_plugins(plugin, scan_archives)
-        report = ScanEngine(state.config, state.db).scan_path(
+        report = scan_local(
+            state.config,
+            state.db,
             target,
-            selected,
-            snapshot=snapshot,
+            plugin_names=plugin,
             expectation=expectation,
+            snapshot=snapshot,
+            confidential=confidential or None,
+            scan_archives=scan_archives,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:

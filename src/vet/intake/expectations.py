@@ -25,6 +25,7 @@ MANIFEST_KEYS = (
     "signature_type",
     "signing_identity",
     "signing_issuer",
+    "confidential",
 )
 SIGNATURE_TYPES = ("authenticode", "gpg", "minisign", "cosign")
 DETACHED_SIGNATURE_TYPES = ("gpg", "minisign", "cosign")
@@ -90,7 +91,7 @@ def _resolve_path(value: Any, where: str, base_dir: Path) -> str:
     return str(resolved)
 
 
-def _load_manifest(manifest_path: str | Path) -> tuple[Path, dict[str, str]]:
+def _load_manifest(manifest_path: str | Path) -> tuple[Path, dict[str, object]]:
     path = Path(manifest_path).expanduser()
     if not path.is_file():
         raise ExpectationError(f"Expectation manifest not found: {path}")
@@ -116,13 +117,17 @@ def _load_manifest(manifest_path: str | Path) -> tuple[Path, dict[str, str]]:
             f"Allowed keys: {', '.join(MANIFEST_KEYS)}."
         )
 
-    values: dict[str, str] = {}
+    values: dict[str, object] = {}
     for key in MANIFEST_KEYS:
         if key not in raw:
             continue
         where = f"manifest {path}: {key}"
         value = raw[key]
-        if key == "sha256":
+        if key == "confidential":
+            if not isinstance(value, bool):
+                raise ExpectationError(f"{where} must be true or false.")
+            values["confidential"] = value
+        elif key == "sha256":
             values["expected_sha256"] = _normalize_sha256(value, where)
         elif key == "release_page":
             values["release_page"] = _normalize_release_page(value, where)
@@ -187,6 +192,7 @@ def build_expectation(
     signature_type: str | None = None,
     signing_identity: str | None = None,
     signing_issuer: str | None = None,
+    confidential: bool | None = None,
     manifest: str | Path | None = None,
     cwd: Path | None = None,
 ) -> ProvenanceExpectation:
@@ -205,7 +211,7 @@ def build_expectation(
         )
     )
 
-    fields: dict[str, str] = {}
+    fields: dict[str, object] = {}
     manifest_source = ""
     if manifest is not None:
         resolved_manifest, manifest_values = _load_manifest(manifest)
@@ -226,17 +232,20 @@ def build_expectation(
         fields["signing_identity"] = _require_text(signing_identity, "--signing-identity")
     if signing_issuer is not None:
         fields["signing_issuer"] = _require_text(signing_issuer, "--signing-issuer")
+    if confidential is not None:
+        fields["confidential"] = bool(confidential)
 
     expectation = ProvenanceExpectation(
-        expected_sha256=fields.get("expected_sha256", ""),
-        expected_publisher=fields.get("expected_publisher", ""),
-        release_page=fields.get("release_page", ""),
-        signature_path=fields.get("signature_path", ""),
-        signature_type=fields.get("signature_type", ""),
-        signing_identity=fields.get("signing_identity", ""),
-        signing_issuer=fields.get("signing_issuer", ""),
+        expected_sha256=str(fields.get("expected_sha256", "")),
+        expected_publisher=str(fields.get("expected_publisher", "")),
+        release_page=str(fields.get("release_page", "")),
+        signature_path=str(fields.get("signature_path", "")),
+        signature_type=str(fields.get("signature_type", "")),
+        signing_identity=str(fields.get("signing_identity", "")),
+        signing_issuer=str(fields.get("signing_issuer", "")),
         expectation_source="",
         manifest_source=manifest_source,
+        confidential=bool(fields.get("confidential", False)),
     )
     _validate_combination(expectation)
 
@@ -258,4 +267,5 @@ def build_expectation(
         signing_issuer=expectation.signing_issuer,
         expectation_source=source,
         manifest_source=manifest_source,
+        confidential=expectation.confidential,
     )
