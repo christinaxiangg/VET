@@ -171,8 +171,11 @@ def _build_typosquat(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return TyposquatPlugin(cache)
 
 
-def _build_virustotal(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
-    return VirusTotalPlugin(config.virustotal, cache)
+def _build_virustotal(
+    config: Config, cache: SqlitePluginCache, *, upload_to_virustotal: bool = False
+) -> ScannerPlugin:
+    # Uploading is strictly per-scan opt-in; the default is hash-only lookup.
+    return VirusTotalPlugin(config.virustotal, cache, upload=upload_to_virustotal)
 
 
 def _build_yara(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
@@ -216,10 +219,27 @@ def build_builtin_plugin(name: str, config: Config, db: Database) -> ScannerPlug
 
 
 def build_plugins(
-    config: Config, db: Database, names: Sequence[str] | None = None
+    config: Config,
+    db: Database,
+    names: Sequence[str] | None = None,
+    *,
+    upload_to_virustotal: bool = False,
 ) -> list[ScannerPlugin]:
-    """Instantiate the requested plugins (or the default set) with scoped caches."""
+    """Instantiate the requested plugins (or the default set) with scoped caches.
+
+    ``upload_to_virustotal`` is the per-scan opt-in for the VirusTotal plugin
+    (default ``False`` = hash-only lookup, never uploads). It has no effect on
+    any other plugin.
+    """
     plugins: list[ScannerPlugin] = []
     for name in resolve_plugin_names(names):
-        plugins.append(_BUILDERS[name](config, _cache_for(db, name)))
+        cache = _cache_for(db, name)
+        if name == "virustotal":
+            plugins.append(
+                _build_virustotal(
+                    config, cache, upload_to_virustotal=upload_to_virustotal
+                )
+            )
+        else:
+            plugins.append(_BUILDERS[name](config, cache))
     return plugins

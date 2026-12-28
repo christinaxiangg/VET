@@ -483,6 +483,85 @@ def test_package_and_repo_cli_forward_refresh_lookups(runner, app_config, monkey
     assert captured[-1][1]["refresh_lookups"] is False
 
 
+def test_package_and_repo_cli_forward_upload_to_virustotal(runner, app_config, monkeypatch):
+    captured: list[tuple[str, dict]] = []
+
+    def fake_scan_package(config, db, registry, name, version=None, **kwargs):
+        captured.append(("package", kwargs))
+        return make_report(
+            [make_finding(check="dummy", title="Dummy check completed")],
+            artifact=make_artifact(b"package", name=f"{name}-{version}.tar.gz"),
+        )
+
+    def fake_scan_repo(config, db, url, **kwargs):
+        captured.append(("repo", kwargs))
+        return make_report(
+            [make_finding(check="dummy", title="Dummy check completed")],
+            artifact=make_artifact(b"repo", name="widget.tar.gz"),
+        )
+
+    monkeypatch.setattr("vet.cli.cmd_package.scan_package", fake_scan_package)
+    monkeypatch.setattr("vet.cli.cmd_repo.scan_repo", fake_scan_repo)
+
+    package_result = invoke(
+        runner,
+        app_config,
+        "package",
+        "pypi",
+        "alpha",
+        "--plugin",
+        "dummy",
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert package_result.exit_code == 0, package_result.output
+    assert captured[-1][0] == "package"
+    assert captured[-1][1]["upload_to_virustotal"] is True
+
+    repo_result = invoke(
+        runner,
+        app_config,
+        "repo",
+        "https://github.com/acme/widget",
+        "--plugin",
+        "dummy",
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert repo_result.exit_code == 0, repo_result.output
+    assert captured[-1][0] == "repo"
+    assert captured[-1][1]["upload_to_virustotal"] is True
+
+    default_package = invoke(
+        runner,
+        app_config,
+        "package",
+        "pypi",
+        "beta",
+        "--plugin",
+        "dummy",
+        "--format",
+        "json",
+    )
+    assert default_package.exit_code == 0, default_package.output
+    assert captured[-1][1]["upload_to_virustotal"] is False
+
+    default_repo = invoke(
+        runner,
+        app_config,
+        "repo",
+        "https://github.com/acme/widget",
+        "--plugin",
+        "dummy",
+        "--format",
+        "json",
+    )
+    assert default_repo.exit_code == 0, default_repo.output
+    assert captured[-1][1]["upload_to_virustotal"] is False
+
+
 def test_package_default_profile_with_confidential_skips_external_lookups(
     runner, app_config, tmp_path, monkeypatch
 ):

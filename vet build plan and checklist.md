@@ -124,7 +124,7 @@ Two files with identical scan results can have different provenance: an installe
 - [ ] Run Microsoft Defender on-demand scans through PowerShell and collect the results (real-time protection stays on)
 - [ ] Add the ClamAV wrapper
 - [ ] Add the YARA wrapper with the `signature-base` rules and rule management
-- [x] Add VirusTotal hash-only lookups, never uploading the file; make every external lookup configurable, since queried indicators can enter VirusTotal’s dataset, and skip lookups for confidential files
+- [x] Add VirusTotal hash-only lookups, never uploading the file by default; make every external lookup configurable, since queried indicators can enter VirusTotal’s dataset, and skip lookups for confidential files. **Later amendment (opt-in upload):** an explicit per-scan opt-in (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal** checkbox, default off) may upload a non-confidential missing file after a confirmed 404; confidential scans never upload (see `vet_build_plan_and_checklist_new.md` and `docs/architecture_design.md` §6.6)
 - [ ] Add MalwareBazaar hash lookups
 - [ ] Add OSV-Scanner and OSV.dev for dependencies
 - [ ] Add repo and package provenance: OpenSSF Scorecard, repo age and maintainers, `guarddog` for npm and PyPI, typosquat detection

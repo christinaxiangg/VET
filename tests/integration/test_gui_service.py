@@ -150,7 +150,15 @@ def test_gui_scan_refresh_lookups_bypasses_cached_negative_result(
     }
     responses = iter(
         [
-            httpx.Response(404, json={"error": {"code": "NotFoundError"}}),
+            httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "code": "NotFoundError",
+                        "message": f'File "{sample_sha}" not found',
+                    }
+                },
+            ),
             httpx.Response(200, json=clean_body),
         ]
     )
@@ -190,6 +198,140 @@ def test_gui_scan_refresh_lookups_bypasses_cached_negative_result(
     log_text = (tmp_path / "state" / "vet.log").read_text(encoding="utf-8")
     assert "GUI scan requested target=local" in log_text
     assert "refresh=True" in log_text
+
+
+def test_gui_scan_optin_upload_after_confirmed_404(tmp_path, sample_file, monkeypatch):
+    config = write_config(
+        tmp_path,
+        {
+            "virustotal": {
+                "enabled": True,
+                "api_key": "test-key",
+                "min_interval_seconds": 0,
+                "cache_ttl_seconds": 3600,
+                "not_found_cache_ttl_seconds": 600,
+                "upload_poll_interval_seconds": 0,
+                "upload_poll_timeout_seconds": 5,
+            }
+        },
+    )
+    sample_sha = hash_file(sample_file).sha256
+    sample_bytes = sample_file.read_bytes()
+    clean_body = {
+        "data": {
+            "type": "file",
+            "id": sample_sha,
+            "attributes": {
+                "last_analysis_stats": {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "undetected": 10,
+                    "harmless": 60,
+                    "timeout": 0,
+                    "confirmed-timeout": 0,
+                    "failure": 0,
+                    "type-unsupported": 0,
+                },
+                "last_analysis_results": {},
+                "names": ["sample.txt"],
+                "meaningful_name": "sample.txt",
+            },
+        }
+    }
+    state = {"uploads": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST":
+            state["uploads"] += 1
+            assert url == "https://www.virustotal.com/api/v3/files"
+            assert sample_bytes in request.content
+            return httpx.Response(
+                200, json={"data": {"type": "analysis", "id": "analysis-gui"}}
+            )
+        if url.endswith("/analyses/analysis-gui"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "type": "analysis",
+                        "id": "analysis-gui",
+                        "attributes": {
+                            "status": "completed",
+                            "stats": {
+                                "malicious": 0,
+                                "suspicious": 0,
+                                "undetected": 10,
+                                "harmless": 60,
+                                "timeout": 0,
+                                "confirmed-timeout": 0,
+                                "failure": 0,
+                                "type-unsupported": 0,
+                            },
+                            "results": {},
+                        },
+                    }
+                },
+            )
+        assert url == f"https://www.virustotal.com/api/v3/files/{sample_sha}"
+        if state["uploads"]:
+            return httpx.Response(200, json=clean_body)
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "code": "NotFoundError",
+                    "message": f'File "{sample_sha}" not found',
+                }
+            },
+        )
+
+    calls: list[httpx.Request] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return handler(request)
+
+    transport = httpx.MockTransport(recording)
+
+    def fake_build_client(_config):
+        return httpx.Client(transport=transport, follow_redirects=False)
+
+    monkeypatch.setattr("vet.scanners.virustotal._build_client", fake_build_client)
+    service = GuiScanService(config)
+
+    # Default (checkbox off): hash-only lookup, confirmed 404 is cached negative.
+    default = service.scan(sample_file)
+    assert default.report.verdict is Verdict.REVIEW
+    assert default.report.complete is False
+    assert "No VirusTotal record" in default.report.findings[0].title
+    assert state["uploads"] == 0
+    assert [request.method for request in calls] == ["GET"]
+
+    # Checkbox ticked: cached negative is bypassed and the missing file uploaded.
+    uploaded = service.scan(sample_file, upload_to_virustotal=True)
+    assert uploaded.report.verdict is Verdict.PASS
+    assert uploaded.report.complete is True
+    finding = uploaded.report.findings[0]
+    assert finding.details["uploaded_by_vet"] is True
+    assert finding.details["analysis_id"] == "analysis-gui"
+    assert finding.details["cached"] is False
+    assert "VET uploaded this file to VirusTotal" in finding.evidence
+    assert state["uploads"] == 1
+    # Default lookup, then the opted-in fresh lookup + upload + poll + report.
+    assert [request.method for request in calls] == ["GET", "GET", "POST", "GET", "GET"]
+    log_text = (tmp_path / "state" / "vet.log").read_text(encoding="utf-8")
+    assert "upload=False" in log_text
+    assert "upload=True" in log_text
+    assert "test-key" not in log_text
+    assert "test-key" not in str(uploaded.report.to_dict())
+
+    # The cached uploaded report is reused by a later default scan.
+    cached = service.scan(sample_file)
+    assert cached.report.verdict is Verdict.PASS
+    assert cached.report.findings[0].details["cached"] is True
+    assert cached.report.findings[0].details["uploaded_by_vet"] is True
+    assert len(calls) == 5
 
 
 def test_gui_scan_reloads_config_on_every_scan(tmp_path, sample_file):

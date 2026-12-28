@@ -18,6 +18,12 @@ _PLUGIN_HELP = (
     "Repeat the option or separate names with commas. Default: all default-enabled plugins."
 )
 
+_UPLOAD_HELP = (
+    "Opt-in: when VirusTotal has no record of the file's SHA-256 (confirmed 404), upload "
+    "the file to VirusTotal, wait for the analysis and report the result. Uploaded files "
+    "are added to VirusTotal's dataset. Off by default; never used for confidential scans."
+)
+
 
 def scan(
     ctx: typer.Context,
@@ -93,6 +99,11 @@ def scan(
             "results (rate limits still apply; ignored for confidential scans)."
         ),
     ),
+    upload_to_virustotal: bool = typer.Option(
+        False,
+        "--upload-to-virustotal",
+        help=_UPLOAD_HELP,
+    ),
     output_format: str = typer.Option(
         "terminal",
         "--format",
@@ -127,6 +138,7 @@ def scan(
             confidential=confidential or None,
             scan_archives=scan_archives,
             refresh_lookups=refresh_lookups,
+            upload_to_virustotal=upload_to_virustotal,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:

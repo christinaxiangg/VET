@@ -208,6 +208,7 @@ def test_scan_local_resolves_defaults_markers_and_forwards_options(
         confidential=True,
         scan_archives=True,
         refresh_lookups=True,
+        upload_to_virustotal=True,
         cancel_event=cancel,
     )
     engine = fake_engine.instances[-1]
@@ -217,6 +218,7 @@ def test_scan_local_resolves_defaults_markers_and_forwards_options(
     assert call["snapshot"] is True
     assert call["confidential"] is True
     assert call["refresh_lookups"] is True
+    assert call["upload_to_virustotal"] is True
     assert call["cancel_event"] is cancel
     assert call["expectation"] is expectation
     assert report.verdict is Verdict.PASS
@@ -227,7 +229,10 @@ def test_scan_local_uses_config_confidential_default_and_expectation_marker(
 ):
     config, db = config_and_db(tmp_path, {"privacy": {"default_confidential": True}})
     scan_local(config, db, tmp_path / "file.bin", plugin_names=["dummy"])
-    assert fake_engine.instances[-1].scan_path_calls[-1]["confidential"] is None
+    first_call = fake_engine.instances[-1].scan_path_calls[-1]
+    assert first_call["confidential"] is None
+    # Upload opt-in is off unless the caller explicitly asks for it.
+    assert first_call["upload_to_virustotal"] is False
 
     # explicit False overrides the config default at the pipeline boundary.
     other_tmp = tmp_path / "other"
@@ -288,6 +293,7 @@ def test_scan_package_uses_recommended_profile_markers_and_logs(
             scan_archives=True,
             confidential=True,
             refresh_lookups=True,
+            upload_to_virustotal=True,
             cancel_event=cancel,
             expectation=expectation,
         )
@@ -309,9 +315,11 @@ def test_scan_package_uses_recommended_profile_markers_and_logs(
     assert call["artifact"].confidential is True
     assert call["artifact"].expectation == expectation
     assert call["refresh_lookups"] is True
+    assert call["upload_to_virustotal"] is True
     assert call["cancel_event"] is cancel
     assert report.artifact.package.name == "alpha"
     assert "workflow package start registry=pypi name=alpha version=1.0.0" in caplog.text
+    assert "upload_to_virustotal=True" in caplog.text
     assert "workflow package finish registry=pypi name=alpha version=1.0.0" in caplog.text
     assert f"sha256={artifact.sha256}" in caplog.text
     assert "verdict=PASS" in caplog.text
@@ -327,10 +335,10 @@ def test_scan_package_uses_package_recommended_profile_and_explicit_plugins_win(
         lambda *args, **kwargs: artifact,
     )
     scan_package(config, db, "pypi", "alpha")
-    assert fake_engine.instances[-1].scan_artifact_calls[-1]["plugin_names"] == list(
-        PACKAGE_PLUGIN_NAMES
-    )
-    assert fake_engine.instances[-1].scan_artifact_calls[-1]["artifact"].confidential is False
+    default_call = fake_engine.instances[-1].scan_artifact_calls[-1]
+    assert default_call["plugin_names"] == list(PACKAGE_PLUGIN_NAMES)
+    assert default_call["artifact"].confidential is False
+    assert default_call["upload_to_virustotal"] is False
 
     scan_package(config, db, "pypi", "alpha", plugin_names=["dummy"])
     assert fake_engine.instances[-1].scan_artifact_calls[-1]["plugin_names"] == ["dummy"]
@@ -395,6 +403,7 @@ def test_scan_repo_uses_repo_profile_forwards_ref_and_logs(
             ref="release/1.0",
             scan_archives=True,
             refresh_lookups=True,
+            upload_to_virustotal=True,
             expectation=expectation,
         )
 
@@ -413,7 +422,9 @@ def test_scan_repo_uses_repo_profile_forwards_ref_and_logs(
     assert call["artifact"].confidential is False
     assert call["artifact"].expectation == expectation
     assert call["refresh_lookups"] is True
+    assert call["upload_to_virustotal"] is True
     assert "workflow repo start url=https://github.com/acme/widget ref=release/1.0" in caplog.text
+    assert "upload_to_virustotal=True" in caplog.text
     assert "workflow repo finish repo=acme/widget commit=" + "c" * 40 in caplog.text
     assert f"sha256={artifact.sha256}" in caplog.text
     assert report.artifact.repository.full_name == "acme/widget"

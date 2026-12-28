@@ -12,7 +12,7 @@ problems were found by these checks"; it never means the software is safe.
 | Windows user account and access control | `vet` runs as the current non-admin user; Windows enforces file and process permissions | OS; quarantine root ACL hardened with `icacls` (inheritance removed, current user only); `vet` never elevates | Quarantine setup fails with an error; no silent fallback |
 | Windows Authenticode and certificate stores | Verifies signed tools and scanned artifacts | Windows PowerShell `Get-AuthenticodeSignature`; local Windows certificate stores, Microsoft Root Program (for Defender: Windows Production PCA 2023) | Tool verification fails closed (`inspection_failed` / `signature_invalid`); artifact signature check is INCOMPLETE or REJECT |
 | Windows Update / Defender servicing | Delivers the Defender platform and security intelligence | Platform version checked against the pin; the `defender` plugin invokes the pinned `MpCmdRun.exe` with `-DisableRemediation` and captures platform/engine/signature-database versions per scan | Updated binary no longer matches the pin and becomes untrusted until re-verified; an unknown/absent signature version is INCOMPLETE |
-| HTTPS and TLS | Protects download integrity and confidentiality in transit | `httpx` with certificate verification on, using Python `ssl` and the CA bundle shipped with `certifi` (override with standard `SSL_CERT_FILE` / `SSL_CERT_DIR`) | Download fails; no plaintext fallback |
+| HTTPS and TLS | Protects downloaded artifacts and opt-in VirusTotal uploads in transit, plus external API calls | `httpx` with certificate verification on, using Python `ssl` and the CA bundle shipped with `certifi` (override with standard `SSL_CERT_FILE` / `SSL_CERT_DIR`). VirusTotal upload URLs must be HTTPS on the configured VirusTotal host/port | Request/upload fails; no plaintext fallback or upload-URL downgrade |
 | Hashing | Identifies artifacts and pins tools by content | Python `hashlib` (OpenSSL-backed SHA-256, SHA-1, MD5); `hmac.compare_digest` for pin and checksum comparison | n/a; an unreadable file is INCOMPLETE |
 | ZIP/tar archive parsing | Unpacks archives so each member can be scanned as its own artifact | Python stdlib `zipfile`/`tarfile` plus `vet`'s streaming safe extractor: path validation, traversal/absolute/drive/backslash/NUL rejection, symlink/hardlink/special-member rejection, encrypted-archive rejection, duplicate-name rejection, declared and streamed size/compression-ratio limits, depth limit, exclusive file creation | Unsafe or oversized archive: HIGH complete REJECT; unsupported/encrypted/corrupt: LOW INCOMPLETE (REVIEW); partial extraction is removed |
 | SQLite state | Stores scans, findings, approvals, caches, tool verification history | Python stdlib `sqlite3`; local files under `.vet/`; schema v2 with idempotent v1 migration | Storage errors are reported as operational errors |
@@ -20,14 +20,16 @@ problems were found by these checks"; it never means the software is safe.
 | Pinned external tools | Real local scanners and the guarddog adapter run only through pins: Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe` (guarddog is registered but not pinned yet) | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval. Defender is trusted (9 Authenticode checks). ClamAV 1.5.5 and YARA 4.6.0 are unsigned Windows binaries pinned as explicit weak `sha256-pin` entries and are **pending human approval**. See the [Defender](tool-verification/microsoft-defender.md), [ClamAV](tool-verification/clamav.md) and [YARA](tool-verification/yara.md) records and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, pending/unapproved or unverifiable tools cannot contribute to a PASS; the scan gets `REVIEW (incomplete)` and no worker starts |
 | YARA ruleset manifest | Pinned rules determine YARA matches; a missing/stale ruleset would silently turn YARA clean | `rules/yara/manifest.yaml` pins source (`Neo23x0/signature-base`), commit `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`, retrieved date, DRL 1.1 license and SHA-256 of each of the six `.yar` files. Core preflight and the worker re-verify the manifest, file hashes, non-empty rule set and `max_rule_age_days` | Missing, changed, empty or stale rules are INCOMPLETE before/without a clean result |
 | External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination. Adapters: `defender`, `clamav`, `yara`, `guarddog` (plus `selftest` in tests); cancellation terminates the process tree | Timeout, crash, malformed/empty output, untrusted tool, preflight failure or cancellation becomes an INCOMPLETE finding |
-| Reputation and metadata services | VirusTotal, MalwareBazaar, OSV.dev, GitHub API/codeload, PyPI/npm registries and OpenSSF Scorecard API supply evidence; package/repository intake fetches bytes over HTTPS | Only SHA-256 hashes go to VT/MalwareBazaar (hash-only endpoints, never upload/download samples); OSV receives parsed package name/version; GitHub/PyPI/npm/Scorecard receive public metadata; tokens/keys are optional environment values, never logged or cached; strict response validation, TTL/throttle/`Retry-After`, fail-closed incomplete on any error, and no caching of malformed/incomplete results; explicit `--refresh-lookups` / GUI refresh clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata and is skipped for confidential scans. `--confidential` / manifest / config marker skips every `external_lookup` plugin with an explicit INCOMPLETE finding | Missing key/disabled/confidential/rate-limit/404/network/malformed response is INCOMPLETE (REVIEW), never clean; registry checksum/SRI mismatch is REJECT, missing digest is INCOMPLETE |
+| Reputation and metadata services | VirusTotal, MalwareBazaar, OSV.dev, GitHub API/codeload, PyPI/npm registries and OpenSSF Scorecard API supply evidence; package/repository intake fetches bytes over HTTPS | Only SHA-256 hashes go to VT/MalwareBazaar by default (MalwareBazaar and all other lookups are hash/metadata-only, never upload/download samples). VirusTotal upload is an explicit per-scan opt-in only (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal**, default off, no config key): only after a confirmed hash-matched `NotFoundError` 404 of a non-confidential file, `vet` re-hashes the exact file handle and uploads the bytes (`POST /files`, or a verified HTTPS VirusTotal-host `/files/upload_url` for >32 MB), polls `/analyses/{id}`, validates and caches the final report with upload provenance; upload/poll/timeout/cancel/network/429/5xx/malformed failures are LOW INCOMPLETE and not cached (an accepted upload before a later failure is recorded in finding details). OSV receives parsed package name/version; GitHub/PyPI/npm/Scorecard receive public metadata; tokens/keys and upload-URL capability tokens are optional/one-time values, never logged or cached; strict response validation, TTL/throttle/`Retry-After`, fail-closed incomplete on any error, and no caching of malformed/incomplete results; explicit `--refresh-lookups` / GUI refresh clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata and is skipped for confidential scans; opt-in upload bypasses a cached no-record answer but reuses cached found reports. `--confidential` / manifest / config marker skips every `external_lookup` plugin with an explicit INCOMPLETE finding and is cleared/refused for uploads | Missing key/disabled/confidential/rate-limit/404/network/malformed/upload failure is INCOMPLETE (REVIEW), never clean; registry checksum/SRI mismatch is REJECT, missing digest is INCOMPLETE; uploaded files join VirusTotal's dataset |
 | Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10, Typer 0.29.5, Rich 15.0.0, PyYAML, httpx 0.29.0 (development only: pytest 9.2.0, Ruff 0.17.8) | n/a |
 
 ## Trust boundaries
 
 - **Artifact bytes are untrusted input.** `vet` reads, hashes and inspects
   magic bytes and signature metadata only. It never executes an artifact and
-  never installs software. Archives are expanded only by the safe extractor
+  never installs software. File bytes leave the machine only when the user
+  explicitly opts in to VirusTotal upload for that scan (see below); archives
+  are expanded only by the safe extractor
   into a fresh read-only subtree of `quarantine/.extracted/`; each extracted
   member is scanned recursively as an `archive_member` child artifact with a
   depth limit. Downloads are stored under `quarantine/` with the read-only
@@ -70,16 +72,35 @@ problems were found by these checks"; it never means the software is safe.
   values in `rich.text.Text` so they are never parsed as markup. Redirect
   locations are re-validated as HTTPS on every hop.
 - **External reputation/metadata services are sources of evidence, not trust
-  anchors.** VirusTotal and MalwareBazaar results are parsed defensively and
-  mapped to severities; only hashes are sent and no sample upload/download path
-  exists. OSV returns vulnerability evidence for parsed lockfile dependencies
+  anchors.** VirusTotal and MalwareBazaar results are parsed defensively
+  (a VirusTotal 404 counts as "no record" only when its JSON body is a
+  hash-matched `NotFoundError`; any other 404 is uncached INCOMPLETE) and
+  mapped to severities. By default only SHA-256 hashes are sent and no sample
+  upload/download path runs. The one deliberate exception is the explicit
+  per-scan VirusTotal upload opt-in (`--upload-to-virustotal` or the GUI
+  **Upload missing files to VirusTotal (opt-in; sends file bytes)** checkbox,
+  both default off and never enabled by a config key): after a confirmed
+  VirusTotal no-record 404 for a non-confidential local file, `vet` re-verifies
+  the exact file handle's size and SHA-256, uploads the bytes (direct `POST
+  /files` for files up to 32 MB; for larger files it fetches
+  `GET /files/upload_url` and accepts only an HTTPS URL on the configured
+  VirusTotal host/port with no userinfo), polls `GET /analyses/{id}` with
+  cancellation-aware waits, then validates and caches the final
+  `GET /files/{sha256}` report with upload provenance. Uploaded file bytes are
+  disclosed to VirusTotal and join its dataset; upload URLs (capability
+  tokens) and the API key are never logged or cached; any upload, poll,
+  timeout, cancellation, network, 429, 5xx, malformed-response or final-report
+  failure is LOW INCOMPLETE and never cached (an upload accepted before a later
+  failure still records `uploaded_by_vet: True` and `analysis_id` for audit).
+  A confidential artifact never uploads even with the flag, skips every
+  `external_lookup` plugin and records each skip as INCOMPLETE with explicit
+  details, including for archive children (which inherit confidentiality).
+  OSV returns vulnerability evidence for parsed lockfile dependencies
   (only names/versions leave the machine). GitHub metadata (age, archived
   flag, maintainers, resolved commit), PyPI/npm registry metadata and
   OpenSSF Scorecard scores are untrusted external evidence; missing metadata,
   missing records, disabled lookups, rate limits, network errors, server errors
-  and malformed responses are INCOMPLETE and force REVIEW. A confidential
-  artifact skips every `external_lookup` plugin and records each skip as
-  INCOMPLETE with explicit details, including for archive children.
+  and malformed responses are INCOMPLETE and force REVIEW.
 - **Package and repository code is never executed or installed.** `vet
   package` downloads the registry archive over HTTPS, verifies the
   registry-provided digest/SRI and inspects package metadata/install scripts
@@ -126,8 +147,12 @@ problems were found by these checks"; it never means the software is safe.
   Cached-negative findings say so and point to `--refresh-lookups` / GUI
   **Refresh cached lookups**, which deletes result rows for the selected
   `external_lookup` providers while keeping throttle/back-off metadata and is
-  skipped for confidential scans. Default cache reuse within TTL remains by
-  design.
+  skipped for confidential scans. When a scan opts in to VirusTotal upload, a
+  cached "no record" row is bypassed so the missing file can actually be
+  uploaded; a cached found report (including one produced by an earlier
+  upload) is still reused and its evidence states its upload provenance.
+  Upload failures and unconfirmed 404s are never cached; only 429 `Retry-After`
+  metadata is kept. Default cache reuse within TTL remains by design.
 - **Unpinned helper binaries.** `guarddog` is registered as an external
   adapter but is not pinned in `tools.lock`; any scan requesting it fails
   closed as pending and it is not in the recommended package profile.
@@ -210,13 +235,19 @@ problems were found by these checks"; it never means the software is safe.
   fails closed as pending. OpenSSF Scorecard is queried through its public
   HTTPS API rather than a pinned CLI; 404/rate-limit/API failures are
   INCOMPLETE. Both are design exceptions recorded here and in the plan.
-- **External lookups share metadata beyond file bytes.** VirusTotal and
-  MalwareBazaar receive SHA-256 hashes; OSV receives parsed package
-  names/versions; GitHub/PyPI/npm/Scorecard receive public package/repository
-  metadata. Confidential mode skips them but is not a network sandbox: the
+- **External lookups share metadata, and opted-in uploads share file bytes.**
+  VirusTotal and MalwareBazaar receive SHA-256 hashes by default; OSV receives
+  parsed package names/versions; GitHub/PyPI/npm/Scorecard receive public
+  package/repository metadata. If the user explicitly opts in per scan
+  (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal**),
+  VirusTotal also receives the full file bytes after a confirmed no-record 404
+  and the file joins its dataset (potentially shared with VirusTotal partners);
+  this is privacy-relevant and cannot be undone. Confidential mode skips all
+  external lookups and never uploads, but is not a network sandbox: the
   package/repository intake itself must still contact PyPI/npm/GitHub to fetch
-  the artifact. Logs redact API keys and URL secrets, but hosts, paths,
-  package names and hashes may appear in logs/reports.
+  the artifact. Logs redact API keys and URL secrets (including VirusTotal
+  upload-URL capability tokens), but hosts, paths, package names and hashes
+  may appear in logs/reports.
 - **Package/repository support is GitHub/PyPI/npm only.** `vet repo` accepts
   only public `https://github.com/owner/repo[.git|/tree/<ref>]` URLs via the
   GitHub HTTPS API and codeload tarball (no arbitrary git hosts, no private
@@ -251,9 +282,10 @@ problems were found by these checks"; it never means the software is safe.
 ## Reviewing changes to the trusted computing base
 
 Changes to the trust verifier, `tools.lock` handling, risk engine, scan
-pipeline, external adapters/worker, YARA rules/manifest, package/repository
-intake or provenance plugins, archive extraction, provenance expectations,
-download policy, quarantine or reporting should be reviewed with extra care:
+pipeline, external adapters/worker, the VirusTotal upload/poll path, YARA
+rules/manifest, package/repository intake or provenance plugins, archive
+extraction, provenance expectations, download policy, quarantine or reporting
+should be reviewed with extra care:
 
 1. Run `pytest` and `ruff check .`.
 2. Run `vet tools verify` and confirm every pinned tool that is expected to be

@@ -5,7 +5,10 @@ reputation, scanning, tool trust and an explained verdict.
 
 > **A PASS means `vet` found no known problems. It never means the software is
 > safe.** Approval is a separate human decision tied to the exact SHA-256 of a
-> file. `vet` never executes, installs or uploads the files it inspects.
+> file. `vet` never executes or installs the files it inspects. External
+> lookups send only hashes/metadata by default; file bytes are uploaded to
+> VirusTotal only when you explicitly opt in (`--upload-to-virustotal` / GUI
+> **Upload missing files to VirusTotal**), and never for confidential scans.
 
 `vet` is Windows-first (Windows 10/11) with a cross-platform core. It runs as a
 normal user, never requests administrator rights, and leaves Microsoft
@@ -77,7 +80,8 @@ item blocked on human approval and one optional package scanner unpinned:
   version + size limits) and YARA (`yara64` 4.6.0 with a pinned, manifest-
   verified `Neo23x0/signature-base` ruleset; missing/changed/stale rules are
   INCOMPLETE)
-- Reputation and dependency lookups: VirusTotal (hash-only), MalwareBazaar
+- Reputation and dependency lookups: VirusTotal (hash-only lookup by default;
+  explicit opt-in upload of missing files), MalwareBazaar
   (hash-only, never downloads samples), OSV.dev over parsed lockfiles
   (`requirements.txt`, Poetry, Pipfile.lock, package-lock.json, yarn.lock,
   pnpm-lock.yaml, go.mod, Cargo.lock), all configurable, cached with
@@ -182,9 +186,10 @@ package/repository without using the command line. The GUI never decides
 verdicts or writes the database itself: the worker calls the shared core
 workflow (`core.workflow.scan_local` / `scan_package` / `scan_repo` and the
 same approval service as the CLI), so a GUI scan gets the same findings, risk
-rules and fail-closed behaviour. It does not execute or install files, and
-external lookups send only hashes/metadata as documented below, never file
-bytes.
+rules and fail-closed behaviour. It does not execute or install files.
+External lookups send only hashes/metadata as documented below; file bytes are
+sent to VirusTotal only when the opt-in **Upload missing files to VirusTotal**
+checkbox is ticked (default off, and never for confidential scans).
 
 1. Launch it by double-clicking `vet-gui.cmd` in the repository root (or run
    `.\vet-gui.cmd`). Alternatively run `vet gui`, `vet-gui`, or
@@ -200,8 +205,9 @@ bytes.
      URL and optional ref, then click **Scan package** / **Scan repo**.
    - **Options:** plugin names (optional; blank uses the normal default or the
      recommended package/repo profile), **Confidential (skip all external
-     lookups)**, **Scan archives**, and **Refresh cached lookups (fetch fresh
-     external results)** are forwarded to the same core workflow as the CLI
+     lookups)**, **Scan archives**, **Refresh cached lookups (fetch fresh
+     external results)**, and **Upload missing files to VirusTotal (opt-in;
+     sends file bytes)** are forwarded to the same core workflow as the CLI
      flags.
    While a scan is running, new requests are refused; **Cancel scan** signals
    the core cancellation event, stops remaining checks, terminates a running
@@ -249,6 +255,14 @@ Notes and limits:
   rate limits and any provider `Retry-After` back-off still apply, and
   confidential scans never clear caches because they perform no external
   lookup.
+- **Upload missing files to VirusTotal** is off by default and is never enabled
+  by a config key. When ticked, `vet` first performs the normal hash lookup;
+  only a confirmed VirusTotal 404 (`NotFoundError` naming the exact SHA-256)
+  makes it re-hash the exact local file, upload the file bytes, poll the
+  analysis and report/cache the completed report. Uploaded files are added to
+  VirusTotal's dataset. It bypasses a cached "no record" answer, is skipped for
+  confidential scans, and any upload/poll/timeout/cancel/network failure is
+  INCOMPLETE and never cached.
 - Configuration is reloaded on every scan, so edits to the config file take
   effect on the next scan. Edits to environment variables are process-wide and
   need a GUI restart. For a non-default config, run
@@ -259,9 +273,10 @@ Notes and limits:
   fallback. If Tkinter itself is missing, startup fails with a clear message
   (or a Windows message box when launched with `pythonw` / `vet-gui.exe`).
 - The GUI is a launcher/presenter, not a new verdict path: it never
-  auto-approves, never installs or runs the file, and never uploads file bytes.
-  Coverage and score breakdown are not shown because the core does not compute
-  those Phase 5 fields yet.
+  auto-approves, never installs or runs the file, and never uploads file bytes
+  unless the opt-in **Upload missing files to VirusTotal** checkbox is ticked
+  (never for confidential scans). Coverage and score breakdown are not shown
+  because the core does not compute those Phase 5 fields yet.
 
 ## Quick start
 
@@ -280,9 +295,13 @@ vet scan .\tests\fixtures\hello.txt --plugin dummy
 # Default scan (VirusTotal). Without an API key the lookup is INCOMPLETE -> REVIEW
 vet scan .\Downloads\tool-setup.exe
 
-# With a VirusTotal API key (hash-only lookup, the file is never uploaded)
+# With a VirusTotal API key (hash-only lookup; the file is not uploaded)
 $env:VET_VIRUSTOTAL_API_KEY = "<your key>"
 vet scan .\Downloads\tool-setup.exe --format html --output .\report.html
+
+# Opt-in: if VirusTotal has no record of the hash, upload the file and wait for
+# its analysis (the file joins VirusTotal's dataset; never for confidential scans)
+vet scan .\Downloads\tool-setup.exe --upload-to-virustotal
 
 # Cached "no record" answer seems stale after a later upload? Query fresh
 vet scan .\Downloads\tool-setup.exe --refresh-lookups
@@ -317,7 +336,7 @@ vet tools verify
 
 ## Commands
 
-### `vet scan <file> [provenance options] [--plugin NAME] [--scan-archives] [--snapshot] [--confidential] [--refresh-lookups] [--format terminal|json|html] [--output FILE]`
+### `vet scan <file> [provenance options] [--plugin NAME] [--scan-archives] [--snapshot] [--confidential] [--refresh-lookups] [--upload-to-virustotal] [--format terminal|json|html] [--output FILE]`
 
 Inspects a local file **read-only**: the file is hashed and classified in place,
 never executed or installed. Runs the default-enabled plugins (currently
@@ -381,6 +400,25 @@ Provenance and archive options:
   caches) are untouched, and a confidential scan never clears caches because it
   performs no external lookup. The GUI exposes the same option as **Refresh
   cached lookups (fetch fresh external results)**.
+- `--upload-to-virustotal` is an explicit per-scan opt-in (default off; no
+  config key enables it globally). When the normal hash lookup returns a
+  confirmed VirusTotal 404, `vet` re-hashes the exact file handle it will
+  upload (size + SHA-256 must still match), uploads the file (`POST /files`, or
+  `GET /files/upload_url` followed by an upload to the verified HTTPS
+  VirusTotal URL for files over 32 MB), polls `GET /analyses/{id}` until
+  completed, then validates and reports the final `GET /files/{sha256}` report.
+  Successful results are cached with provenance (`uploaded_by_vet`,
+  `analysis_id`, `uploaded_at`, `upload_endpoint`, `analysis_attempts`,
+  `queried_sha256`, `lookup_http_status`, `lookup_error_code`) and the evidence
+  states that `vet` uploaded the file at the user's request. A cached confirmed
+  "no record" answer is bypassed when this flag is set; a cached found report
+  is still reused. Unconfirmed 404s, missing/changed/empty/too-large files,
+  upload/poll/network/429/5xx failures, invalid payloads, poll timeouts and
+  cancellation are LOW INCOMPLETE and never cached (a failure after the upload
+  was accepted still records `uploaded_by_vet: true` and `analysis_id` for
+  audit). Confidential artifacts never contact or upload to VirusTotal even
+  with the flag; the GUI exposes the same option as **Upload missing files to
+  VirusTotal (opt-in; sends file bytes)**.
 
 Expectation options are validated before the file is read or any network call
 is made; invalid values (bad SHA-256, non-HTTPS release page, unknown signature
@@ -405,7 +443,7 @@ approves it automatically and never prints a verdict to the console. Approval
 is only recorded through the explicit **Approve…** dialog (note +
 confirmation, force for REJECT), which calls the shared approval service.
 
-### `vet package <registry> <name> [--version VER] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--manifest FILE] [--format ...] [--output FILE]`
+### `vet package <registry> <name> [--version VER] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--upload-to-virustotal] [--manifest FILE] [--format ...] [--output FILE]`
 
 Fetches a PyPI (`pypi`) or npm (`npm`, scoped `@scope/name` supported) package
 archive over HTTPS into quarantine, verifies the registry-provided digest
@@ -420,11 +458,12 @@ INCOMPLETE), suspicious install lifecycles (`preinstall`/`install`/
 Python) as **static evidence only**, and records the typed package subject
 (registry, name, version, integrity, scripts, artifact SHA-256) for reports.
 Nothing is installed, built or executed; no lifecycle script or `setup.py` is
-ever run. `--refresh-lookups` applies to the profile's external lookups exactly
-as in `vet scan`. `guarddog` can be requested with `--plugin guarddog` but
+ever run. `--refresh-lookups` and `--upload-to-virustotal` apply to the
+profile's external lookups exactly as in `vet scan` (confidential scans never
+upload). `guarddog` can be requested with `--plugin guarddog` but
 fails closed as pending until a human pins it in `tools.lock`.
 
-### `vet repo <https-url> [--ref REF] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--manifest FILE] [--format ...] [--output FILE]`
+### `vet repo <https-url> [--ref REF] [--plugin NAME] [--scan-archives] [--confidential] [--refresh-lookups] [--upload-to-virustotal] [--manifest FILE] [--format ...] [--output FILE]`
 
 Accepts only `https://github.com/owner/repo` (optionally `.git` or
 `/tree/<ref>`) URLs. Fetches repository metadata, the resolved commit SHA and
@@ -434,21 +473,22 @@ normal pipeline. `--ref` selects a branch, tag or commit (overrides an embedded
 `/tree/<ref>`). `--scan-archives` safely expands the tarball and scans every
 member. The default profile is `virustotal, malwarebazaar, repo_provenance,
 scorecard, osv` (plus `artifact` if a manifest supplies expectations).
-`--refresh-lookups` applies to the profile's external lookups exactly as in
-`vet scan`. `repo_provenance` reports repository age, archived state and maintainers;
+`--refresh-lookups` and `--upload-to-virustotal` apply to the profile's
+external lookups exactly as in `vet scan` (confidential scans never upload).
+`repo_provenance` reports repository age, archived state and maintainers;
 missing metadata is INCOMPLETE, never clean. `scorecard` queries the public
 OpenSSF Scorecard HTTP API for the commit (no pinned CLI; 404/API failure is
 INCOMPLETE). No `git` clone, hooks, submodules, build, install or repository
 code execution occurs.
 
-### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [provenance options] [--scan-archives] [--confidential] [--refresh-lookups] [--format ...] [--output FILE]`
+### `vet download <url> [--plugin NAME] [--max-size-mb N] [--no-scan] [provenance options] [--scan-archives] [--confidential] [--refresh-lookups] [--upload-to-virustotal] [--format ...] [--output FILE]`
 
 Downloads an HTTPS URL into quarantine, hashing while streaming, then scans the
 quarantined artifact with the same pipeline as `vet scan`. `--no-scan` only
 downloads and prints a provenance summary (exit 0 on success); combining it
 with `--format` or `--output` is rejected before any request is made.
-`--refresh-lookups` is forwarded to the post-download scan and has no effect
-with `--no-scan`.
+`--refresh-lookups` and `--upload-to-virustotal` are forwarded to the
+post-download scan and have no effect with `--no-scan`.
 
 `download` accepts the same expectation options as `scan` (`--expected-sha256`,
 `--expected-publisher`, `--release-page`, `--signature`, `--signature-type`,
@@ -600,34 +640,77 @@ the tool name in `tools.lock`; the core will not start the worker until that
 tool verifies as trusted. Arbitrary third-party plugin modules are not loaded
 in-process (there is no registration path for them).
 
-## VirusTotal hash-only lookup
+## VirusTotal lookup and opt-in upload
 
-- Endpoint: `GET https://www.virustotal.com/api/v3/files/{sha256}` with the
-  `x-apikey` header. Only the SHA-256 hash is sent. File bytes are **never**
-  uploaded and there is no upload code path.
+- Default endpoint: `GET https://www.virustotal.com/api/v3/files/{sha256}` with
+  the `x-apikey` header. By default only the SHA-256 hash is sent and file
+  bytes are never uploaded. Uploading is an explicit per-scan opt-in:
+  `--upload-to-virustotal` on `scan`/`download`/`package`/`repo`, or the GUI
+  **Upload missing files to VirusTotal (opt-in; sends file bytes)** checkbox.
+  Both default to off, and no configuration key can enable uploads globally.
+- Opt-in upload flow (only after a confirmed "no record" 404):
+  1. `vet` opens the local file, re-hashes the exact handle that will be sent
+     (size + SHA-256) and refuses to upload if the file is missing, unreadable,
+     empty, changed since scanning, or larger than
+     `virustotal.upload_max_file_size_mb` (default 650 MB).
+  2. Files up to 32 MB use `POST /files`; larger files first fetch
+     `GET /files/upload_url` and only accept an HTTPS URL on the configured
+     VirusTotal host (never a downgraded, cross-host or credential-bearing URL).
+  3. The analysis ID from the upload response is polled with
+     `GET /analyses/{id}` every `virustotal.upload_poll_interval_seconds`
+     (default 20s) up to `virustotal.upload_poll_timeout_seconds` (default
+     300s), checking the scan's cancellation event while waiting.
+  4. A completed analysis must include complete integer stats and a results
+     mapping; `vet` then fetches and validates the final
+     `GET /files/{sha256}` report and caches it with upload provenance
+     (`uploaded_by_vet: true`, `analysis_id`, `uploaded_at`,
+     `upload_endpoint`, `analysis_attempts`, `queried_sha256`,
+     `lookup_http_status`, `lookup_error_code`). The evidence states that
+     `vet` uploaded the file at the user's explicit request.
+  5. When the flag/checkbox is set, a cached confirmed "no record" answer is
+     bypassed so the upload can happen; a cached found report (including one
+     produced by an earlier upload) is still reused and its evidence notes its
+     provenance. Any unconfirmed 404 never triggers an upload.
+  6. Upload, poll, timeout, cancellation, network, 429, 5xx, malformed-response
+     and final-report failures are LOW INCOMPLETE and are never cached. If the
+     upload was already accepted, the finding still records `uploaded_by_vet:
+     true` and `analysis_id` as audit evidence; a 429 records only the
+     `Retry-After` back-off metadata.
 - Configure the key with `VET_VIRUSTOTAL_API_KEY` (preferred) or
   `virustotal.api_key`. The key is redacted from logs/config dumps and never
-  stored in findings or the cache.
+  stored in findings or the cache. Upload URLs (which carry a one-time
+  capability token) are never logged or cached either.
 - Free public API limits are 4 requests/minute and 500/day. `vet` spaces
   requests by `virustotal.min_interval_seconds` (default 15s), caches found
   reports for `cache_ttl_seconds` (default 24h) and "no record" for
-  `not_found_cache_ttl_seconds` (default 1h) in SQLite. Cached "no record"
-  answers can become stale if the file is uploaded to VirusTotal afterwards;
-  the cached-negative evidence says so. Run again with `--refresh-lookups`
-  (GUI: **Refresh cached lookups**) to clear cached result rows for the
-  selected external lookup plugins while preserving the local throttle and
-  `Retry-After` metadata, then query VirusTotal fresh.
-- Privacy: hashes sent to VirusTotal may enter its dataset. Disable the lookup
-  with `virustotal.enabled: false` / `VET_VIRUSTOTAL_ENABLED=false`, or mark a
-  scan confidential with `--confidential` / `confidential: true` in a manifest
-  / `privacy.default_confidential: true` in config (also available as the GUI
-  Confidential checkbox). A confidential scan skips every external lookup
-  plugin and records each skip as INCOMPLETE/REVIEW, so it can never PASS.
+  `not_found_cache_ttl_seconds` (default 1h) in SQLite. Only a fresh HTTP 404
+  whose JSON body is VirusTotal's `NotFoundError` naming the exact queried
+  SHA-256 counts as "no record"; its evidence includes the status, provider
+  error code, queried SHA-256 and query time, and suggests checking that the
+  uploaded file has the same SHA-256 and waiting if its analysis is still
+  pending (or opting in with `--upload-to-virustotal`). Any other 404 (for
+  example an HTML proxy page or an unconfirmed error) is INCOMPLETE and is
+  never cached. Cached "no record" answers can become stale if the file is
+  uploaded to VirusTotal afterwards; the cached-negative evidence says so. Run
+  again with `--refresh-lookups` (GUI: **Refresh cached lookups**) to clear
+  cached result rows for the selected external lookup plugins while preserving
+  the local throttle and `Retry-After` metadata, then query VirusTotal fresh.
+- Privacy: hashes sent to VirusTotal may enter its dataset. Files uploaded with
+  the opt-in flag/checkbox are added to VirusTotal's dataset and may be shared
+  with its partners; only upload files you are allowed to share. Disable the
+  lookup with `virustotal.enabled: false` / `VET_VIRUSTOTAL_ENABLED=false`, or
+  mark a scan confidential with `--confidential` / `confidential: true` in a
+  manifest / `privacy.default_confidential: true` in config (also available as
+  the GUI Confidential checkbox). A confidential scan skips every external
+  lookup plugin and records each skip as INCOMPLETE/REVIEW, so it can never
+  PASS, and it never uploads anything even if the upload opt-in is set.
 - Responses are validated strictly: a 200 must be a `file` report whose `id`
   matches the requested SHA-256 and whose `last_analysis_stats` counters are
-  all plain integers. Anything else is INCOMPLETE and is never cached. A
-  `Retry-After` header on HTTP 429 is honored for subsequent requests, and a
-  backwards system clock cannot bypass the local minimum interval.
+  all plain integers; a 404 must be a JSON `NotFoundError` whose message names
+  the requested SHA-256. Anything else is INCOMPLETE and is never cached as a
+  report or as a negative result. A `Retry-After` header on HTTP 429 is honored
+  for subsequent requests, and a backwards system clock cannot bypass the
+  local minimum interval.
 
 | VirusTotal result | Severity | Status | Effect |
 | --- | --- | --- | --- |
@@ -635,8 +718,10 @@ in-process (there is no registration path for them).
 | `malicious` 1-2 | MEDIUM | complete | REVIEW (weak signal, possible false positives) |
 | no malicious, `suspicious >= 1` | LOW | complete | REVIEW |
 | no detections | INFO | complete | neutral |
-| no record (HTTP 404) | LOW | incomplete | REVIEW, incomplete |
-| missing key / disabled / local throttle / 401 / 403 / 429 / 5xx / network error / malformed response | LOW | incomplete | REVIEW, incomplete |
+| no record (confirmed HTTP 404 `NotFoundError` for the exact SHA-256), upload not opted in | LOW | incomplete | REVIEW, incomplete |
+| opt-in upload: confirmed 404, file uploaded, analysis completed, final report validated | same mapping as above | complete | same effect as above (evidence records the upload) |
+| missing key / disabled / local throttle / 401 / 403 / 429 / 5xx / network error / malformed response / unconfirmed 404 | LOW | incomplete | REVIEW, incomplete |
+| opt-in upload: missing/changed/empty/too-large/unreadable file, upload or upload-URL failure, rejected upload URL, invalid upload/analysis/final-report response, poll timeout, poll 429/5xx/network error, cancelled | LOW | incomplete | REVIEW, incomplete; never cached |
 
 ## Local engines, reputation and package/repository checks
 
@@ -850,7 +935,7 @@ directory.
 | `logging` | `level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`), `file` (empty/`null` disables) |
 | `download` | `max_size_mb`, `max_redirects`, `timeout_seconds`, `user_agent` |
 | `archive` | `max_depth`, `max_entries`, `max_entry_size_mb`, `max_total_size_mb`, `max_compression_ratio` |
-| `virustotal` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds` |
+| `virustotal` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds`, `upload_poll_interval_seconds`, `upload_poll_timeout_seconds`, `upload_max_file_size_mb`, `cache_version` |
 | `malwarebazaar` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds`, `cache_version` |
 | `osv` | `enabled`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `min_interval_seconds`, `cache_version`, `max_lockfile_bytes` |
 | `scorecard` | `enabled`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `min_interval_seconds`, `cache_version` |
@@ -944,8 +1029,8 @@ found.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The current baseline is **1248 passed, 4 skipped, 1 warning** (Windows, CPython
-3.12.10, 2026-12-27) with Ruff clean. The four skips are the real-engine tests
+The current baseline is **1359 passed, 4 skipped, 1 warning** (Windows, CPython
+3.12.10, 2026-12-28) with Ruff clean. The four skips are the real-engine tests
 in `tests/integration/test_real_engines.py` that wait on human approval for the
 ClamAV/YARA pins plus the two-engine EICAR gate; all other real-engine tests
 (Defender EICAR, unavailable/pending scanner, known-clean fixture with the
@@ -1013,18 +1098,23 @@ quarantine/     default quarantine root (contents gitignored)
   guarded extractor into read-only quarantine storage and scanned without
   being executed. Encrypted, unsupported or corrupt archives remain INCOMPLETE
   (REVIEW), and nested archives stop at the configured depth limit.
-- **External lookups share metadata, not file bytes.** VirusTotal and
-  MalwareBazaar receive only SHA-256 hashes; OSV receives package names and
-  versions parsed from lockfiles; GitHub metadata calls send the repository
-  URL/public metadata; Scorecard sends the repository/commit identity; package
-  and repository downloads fetch from PyPI/npm/GitHub over HTTPS. Use
-  `--confidential`, the manifest `confidential: true`, the config
-  `privacy.default_confidential`, or the GUI Confidential checkbox to skip
-  every external lookup (recorded as INCOMPLETE, never PASS). External lookup
-  failures or missing keys are INCOMPLETE, never clean. Cached provider answers
-  can be stale within their TTL; use `--refresh-lookups` / **Refresh cached
-  lookups** to fetch fresh external results when a cached no-record answer may
-  be outdated. `guarddog` is not yet pinned and fails closed as pending.
+- **External lookups share metadata, not file bytes by default.** VirusTotal
+  and MalwareBazaar receive only SHA-256 hashes by default; OSV receives
+  package names and versions parsed from lockfiles; GitHub metadata calls send
+  the repository URL/public metadata; Scorecard sends the repository/commit
+  identity; package and repository downloads fetch from PyPI/npm/GitHub over
+  HTTPS. If you explicitly opt in with `--upload-to-virustotal` or the GUI
+  **Upload missing files to VirusTotal** checkbox, a confirmed VirusTotal
+  no-record file is uploaded: its bytes leave the machine and the file joins
+  VirusTotal's dataset. Confidential scans never perform external lookups and
+  never upload, even if the upload opt-in is set. Use `--confidential`, the
+  manifest `confidential: true`, the config `privacy.default_confidential`, or
+  the GUI Confidential checkbox to skip every external lookup (recorded as
+  INCOMPLETE, never PASS). External lookup failures or missing keys are
+  INCOMPLETE, never clean. Cached provider answers can be stale within their
+  TTL; use `--refresh-lookups` / **Refresh cached lookups** to fetch fresh
+  external results when a cached no-record answer may be outdated. `guarddog`
+  is not yet pinned and fails closed as pending.
 - **Process isolation is not an OS sandbox.** Built-in plugins are reviewed
   first-party Python and run in-process; third-party in-process plugin loading
   is disabled. External scanner adapters run in a worker child process with an

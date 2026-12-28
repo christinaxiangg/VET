@@ -22,6 +22,13 @@ _PLUGIN_HELP = (
     "Default: all default-enabled plugins."
 )
 
+_UPLOAD_HELP = (
+    "Opt-in: when VirusTotal has no record of the file's SHA-256 (confirmed 404), upload "
+    "the file to VirusTotal, wait for the analysis and report the result. Uploaded files "
+    "are added to VirusTotal's dataset. Off by default; ignored for confidential scans and "
+    "--no-scan runs."
+)
+
 
 def download(
     ctx: typer.Context,
@@ -90,6 +97,11 @@ def download(
             "results (rate limits still apply; ignored for confidential and no-scan runs)."
         ),
     ),
+    upload_to_virustotal: bool = typer.Option(
+        False,
+        "--upload-to-virustotal",
+        help=_UPLOAD_HELP,
+    ),
     max_size_mb: int | None = typer.Option(
         None, "--max-size-mb", min=1, help="Override the configured download size limit."
     ),
@@ -156,6 +168,7 @@ def download(
             expected_artifact,
             plugin_names=selected,
             refresh_lookups=refresh_lookups,
+            upload_to_virustotal=upload_to_virustotal,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)
     except VetError as exc:

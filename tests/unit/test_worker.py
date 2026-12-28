@@ -397,6 +397,23 @@ def test_build_plugins_and_builtin_are_independent(tmp_path):
     assert all(plugin.cache is not None for plugin in selected)
 
 
+def test_build_plugins_only_opts_virustotal_into_upload(tmp_path):
+    config = load_config(write_config(tmp_path))
+    db = Database(config.storage.db_path)
+
+    by_default = build_plugins(config, db, ["virustotal"])
+    assert by_default[0].metadata.name == "virustotal"
+    assert by_default[0]._upload is False
+
+    opted_in = build_plugins(config, db, ["virustotal"], upload_to_virustotal=True)
+    assert opted_in[0]._upload is True
+
+    mixed = build_plugins(config, db, ["dummy", "virustotal"], upload_to_virustotal=True)
+    assert [plugin.metadata.name for plugin in mixed] == ["dummy", "virustotal"]
+    assert not hasattr(mixed[0], "_upload")
+    assert mixed[1]._upload is True
+
+
 def test_third_party_plugins_are_disabled():
     assert THIRD_PARTY_PLUGINS_ENABLED is False
     with pytest.raises(PluginError, match="Third-party in-process plugin loading is disabled"):

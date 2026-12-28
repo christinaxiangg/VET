@@ -27,6 +27,7 @@ Third-party in-process plugin loading is disabled; see
 from __future__ import annotations
 
 import sys
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -72,6 +73,16 @@ class ScannerPlugin(ABC):
     def run(self, artifact: Artifact) -> list[Finding]:
         """Inspect an artifact and return one or more findings."""
         raise NotImplementedError
+
+    def bind_cancel_event(self, cancel_event: threading.Event | None) -> None:
+        """Receive the scan's cancellation event before ``run`` (optional hook).
+
+        The pipeline calls this before every in-process plugin run and resets it
+        to ``None`` afterwards. Plugins that perform long-running network work
+        (for example VirusTotal upload polling) can poll the event and fail
+        closed as INCOMPLETE. Plugins that finish quickly can ignore it.
+        """
+        return None
 
 
 class ExternalScannerPlugin(ScannerPlugin):

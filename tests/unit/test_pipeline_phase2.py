@@ -86,7 +86,8 @@ def files_under(root: Path) -> list[Path]:
 
 def use_plugins(monkeypatch, *plugins: ScannerPlugin) -> None:
     monkeypatch.setattr(
-        "vet.core.pipeline.build_plugins", lambda config, db, names: list(plugins)
+        "vet.core.pipeline.build_plugins",
+        lambda config, db, names, **kwargs: list(plugins),
     )
 
 

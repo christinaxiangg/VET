@@ -221,6 +221,7 @@ class VetApp:
         self.confidential_var = tk.BooleanVar(master=self.root, value=False)
         self.scan_archives_var = tk.BooleanVar(master=self.root, value=False)
         self.refresh_lookups_var = tk.BooleanVar(master=self.root, value=False)
+        self.upload_to_virustotal_var = tk.BooleanVar(master=self.root, value=False)
         self.package_registry_var = tk.StringVar(master=self.root, value="pypi")
         self.package_name_var = tk.StringVar(master=self.root, value="")
         self.package_version_var = tk.StringVar(master=self.root, value="")
@@ -473,7 +474,18 @@ class VetApp:
             activebackground=CARD,
             selectcolor=CARD,
             anchor="w",
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=px(2))
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=px(2))
+        tk.Checkbutton(
+            inner,
+            text="Upload missing files to VirusTotal (opt-in; sends file bytes)",
+            variable=self.upload_to_virustotal_var,
+            font="VetSmall",
+            bg=CARD,
+            fg=TEXT,
+            activebackground=CARD,
+            selectcolor=CARD,
+            anchor="w",
+        ).grid(row=2, column=2, columnspan=3, sticky="w", pady=px(2))
 
         tk.Label(inner, text="Package", font="VetSmall", bg=CARD, fg=MUTED).grid(
             row=3, column=0, sticky="w", pady=px(2)
@@ -622,8 +634,9 @@ class VetApp:
             self.zone_title.configure(text="Drop a file here")
             self.zone_subtitle.configure(
                 text=(
-                    "or click here / Browse. vet reads the file in place — nothing is run, "
-                    "installed, or uploaded."
+                    "or click here / Browse. vet reads the file in place — nothing is run or "
+                    "installed, and file bytes are only uploaded when you tick the VirusTotal "
+                    "upload option."
                 )
             )
         else:
@@ -776,6 +789,8 @@ class VetApp:
             kwargs["scan_archives"] = bool(self.scan_archives_var.get())
         if accepts("refresh_lookups"):
             kwargs["refresh_lookups"] = bool(self.refresh_lookups_var.get())
+        if accepts("upload_to_virustotal"):
+            kwargs["upload_to_virustotal"] = bool(self.upload_to_virustotal_var.get())
         if accepts("cancel_event"):
             kwargs["cancel_event"] = self._cancel_event
         return kwargs
@@ -1264,9 +1279,12 @@ class VetApp:
             tk.Label(
                 body,
                 text=(
-                    "Good to know: VirusTotal is asked about the SHA-256 hash only, and only when "
-                    "an API key is configured (VET_VIRUSTOTAL_API_KEY). Without a key that check "
-                    "is incomplete, so the verdict is REVIEW (incomplete)."
+                    "Good to know: By default VirusTotal is asked about the SHA-256 hash only, "
+                    "and only when an API key is configured (VET_VIRUSTOTAL_API_KEY). If you tick "
+                    "'Upload missing files to VirusTotal', vet uploads the file when VirusTotal "
+                    "has no record of its hash; uploaded files join VirusTotal's dataset. "
+                    "Confidential scans never upload. Without a key that check is incomplete, so "
+                    "the verdict is REVIEW (incomplete)."
                 ),
                 font="VetSmall",
                 bg=CARD,
@@ -1299,7 +1317,8 @@ class VetApp:
                 body,
                 text=(
                     "Fingerprinting the file and running the enabled checks. The file is read "
-                    "only — nothing is run, installed, or uploaded."
+                    "only — nothing is run or installed. File bytes are uploaded to VirusTotal "
+                    "only if you ticked its upload option."
                 ),
                 font="VetBody",
                 bg=CARD,

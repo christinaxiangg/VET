@@ -207,6 +207,57 @@ def test_download_forwards_refresh_lookups_to_the_scan_engine(runner, app_config
     assert captured[-1]["refresh_lookups"] is True
 
 
+def test_download_forwards_upload_to_virustotal_and_defaults_off(runner, app_config, monkeypatch):
+    install_transport(monkeypatch, redirect_handler)
+    captured: list[dict] = []
+
+    class RecordingEngine:
+        def __init__(self, config, db):
+            self.config = config
+            self.db = db
+
+        def scan_artifact(self, artifact, plugin_names=None, **kwargs):
+            captured.append(
+                {
+                    "artifact": artifact,
+                    "plugin_names": list(plugin_names or []),
+                    **kwargs,
+                }
+            )
+            return make_report(
+                [make_finding(check="dummy", title="Dummy check completed")],
+                artifact=artifact,
+            )
+
+    monkeypatch.setattr("vet.cli.cmd_download.ScanEngine", RecordingEngine)
+    with_flag = invoke(
+        runner,
+        app_config,
+        "download",
+        START,
+        "--plugin",
+        "dummy",
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert with_flag.exit_code == 0, with_flag.output
+    assert captured[-1]["upload_to_virustotal"] is True
+
+    without_flag = invoke(
+        runner,
+        app_config,
+        "download",
+        START,
+        "--plugin",
+        "dummy",
+        "--format",
+        "json",
+    )
+    assert without_flag.exit_code == 0, without_flag.output
+    assert captured[-1]["upload_to_virustotal"] is False
+
+
 def test_download_refuses_http_without_making_a_request(runner, app_config, monkeypatch):
     calls = install_transport(monkeypatch, redirect_handler)
     result = invoke(runner, app_config, "download", "http://downloads.example.test/tool.txt", "--no-scan")

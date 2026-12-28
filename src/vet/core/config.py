@@ -94,7 +94,16 @@ class VirusTotalConfig:
     cache_ttl_seconds: int = 86400
     not_found_cache_ttl_seconds: int = 3600
     min_interval_seconds: float = 15.0
+    # Opt-in upload tuning. Uploading is only ever triggered by an explicit
+    # per-scan flag/checkbox; there is deliberately no "always upload" config.
+    upload_poll_interval_seconds: float = 20.0
+    upload_poll_timeout_seconds: float = 300.0
+    upload_max_file_size_mb: int = 650
     cache_version: int = 1
+
+    @property
+    def upload_max_file_bytes(self) -> int:
+        return self.upload_max_file_size_mb * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -237,6 +246,9 @@ class Config:
                 "cache_ttl_seconds": self.virustotal.cache_ttl_seconds,
                 "not_found_cache_ttl_seconds": self.virustotal.not_found_cache_ttl_seconds,
                 "min_interval_seconds": self.virustotal.min_interval_seconds,
+                "upload_poll_interval_seconds": self.virustotal.upload_poll_interval_seconds,
+                "upload_poll_timeout_seconds": self.virustotal.upload_poll_timeout_seconds,
+                "upload_max_file_size_mb": self.virustotal.upload_max_file_size_mb,
                 "cache_version": self.virustotal.cache_version,
             },
             "malwarebazaar": {
@@ -538,6 +550,9 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
             "cache_ttl_seconds",
             "not_found_cache_ttl_seconds",
             "min_interval_seconds",
+            "upload_poll_interval_seconds",
+            "upload_poll_timeout_seconds",
+            "upload_max_file_size_mb",
             "cache_version",
         },
     )
@@ -563,6 +578,24 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
             vt.get("min_interval_seconds", vt_defaults.min_interval_seconds),
             "virustotal.min_interval_seconds",
             0,
+        ),
+        upload_poll_interval_seconds=_as_float(
+            vt.get(
+                "upload_poll_interval_seconds",
+                vt_defaults.upload_poll_interval_seconds,
+            ),
+            "virustotal.upload_poll_interval_seconds",
+            0,
+        ),
+        upload_poll_timeout_seconds=_as_float(
+            vt.get("upload_poll_timeout_seconds", vt_defaults.upload_poll_timeout_seconds),
+            "virustotal.upload_poll_timeout_seconds",
+            0.1,
+        ),
+        upload_max_file_size_mb=_as_int(
+            vt.get("upload_max_file_size_mb", vt_defaults.upload_max_file_size_mb),
+            "virustotal.upload_max_file_size_mb",
+            1,
         ),
         cache_version=_as_int(
             vt.get("cache_version", vt_defaults.cache_version),

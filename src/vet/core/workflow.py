@@ -80,6 +80,7 @@ def _scan_artifact(
     expectation: ProvenanceExpectation | None,
     confidential: bool | None,
     refresh_lookups: bool,
+    upload_to_virustotal: bool,
     cancel_event: threading.Event | None,
 ) -> Report:
     selected = resolve_scan_plugins(
@@ -92,6 +93,7 @@ def _scan_artifact(
         prepared,
         selected,
         refresh_lookups=refresh_lookups,
+        upload_to_virustotal=upload_to_virustotal,
         cancel_event=cancel_event,
     )
 
@@ -107,6 +109,7 @@ def scan_local(
     confidential: bool | None = None,
     scan_archives: bool = False,
     refresh_lookups: bool = False,
+    upload_to_virustotal: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> Report:
     """Scan one local file in place (or snapshot it) through the core pipeline."""
@@ -118,6 +121,7 @@ def scan_local(
         expectation=expectation,
         confidential=confidential,
         refresh_lookups=refresh_lookups,
+        upload_to_virustotal=upload_to_virustotal,
         cancel_event=cancel_event,
     )
 
@@ -133,16 +137,19 @@ def scan_package(
     scan_archives: bool = False,
     confidential: bool | None = None,
     refresh_lookups: bool = False,
+    upload_to_virustotal: bool = False,
     cancel_event: threading.Event | None = None,
     expectation: ProvenanceExpectation | None = None,
 ) -> Report:
     """Fetch one registry package into quarantine and scan it without executing code."""
     logger.info(
-        "workflow package start registry=%s name=%s version=%s refresh_lookups=%s",
+        "workflow package start registry=%s name=%s version=%s refresh_lookups=%s "
+        "upload_to_virustotal=%s",
         registry,
         name,
         version or "latest",
         refresh_lookups,
+        upload_to_virustotal,
     )
     artifact = fetch_package(
         registry,
@@ -161,6 +168,7 @@ def scan_package(
         expectation=expectation,
         confidential=confidential,
         refresh_lookups=refresh_lookups,
+        upload_to_virustotal=upload_to_virustotal,
         cancel_event=cancel_event,
     )
     logger.info(
@@ -184,15 +192,17 @@ def scan_repo(
     scan_archives: bool = False,
     confidential: bool | None = None,
     refresh_lookups: bool = False,
+    upload_to_virustotal: bool = False,
     cancel_event: threading.Event | None = None,
     expectation: ProvenanceExpectation | None = None,
 ) -> Report:
     """Fetch one GitHub repository tarball into quarantine and scan it statically."""
     logger.info(
-        "workflow repo start url=%s ref=%s refresh_lookups=%s",
+        "workflow repo start url=%s ref=%s refresh_lookups=%s upload_to_virustotal=%s",
         url,
         ref or "default",
         refresh_lookups,
+        upload_to_virustotal,
     )
     artifact = fetch_repo(
         url,
@@ -210,6 +220,7 @@ def scan_repo(
         expectation=expectation,
         confidential=confidential,
         refresh_lookups=refresh_lookups,
+        upload_to_virustotal=upload_to_virustotal,
         cancel_event=cancel_event,
     )
     repository = artifact.repository

@@ -5,7 +5,7 @@
 > put together, how the parts depend on each other, and how each function is
 > implemented at the current baseline.
 >
-> **Baseline.** `vet 0.1.0`, 2026-12-27. Phases 0-3 of the revised plan are
+> **Baseline.** `vet 0.1.0`, 2026-12-28. Phases 0-3 of the revised plan are
 > implemented; Phase 3's two-engine EICAR gate is blocked on human approval of
 > the ClamAV/YARA weak `sha256-pin` entries, and the optional `guarddog` binary
 > is not yet pinned. Later phases and unbuilt parts are marked **Partial** or
@@ -70,9 +70,9 @@ Phase 3 work now in the tree. In particular:
   now has trusted Defender plus pending (unsigned weak `sha256-pin`) ClamAV
   and YARA entries;
 - its command reference and GUI description lack `vet package`, `vet repo`,
-  `--confidential`, `--refresh-lookups`, plugin selection for local engines,
-  GUI package/repo inputs, cancel/progress, scanner notices and the explicit
-  GUI approval dialog;
+  `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, plugin
+  selection for local engines, GUI package/repo inputs, cancel/progress,
+  scanner notices and the explicit GUI approval dialog;
 - parts of §4, §13 and §14 predate report schema v2, package/repository
   subject sections and the Phase 1/2/3 behavior.
 
@@ -118,7 +118,7 @@ evidence layers that answer different questions:
 | Layer | Question | Current providers |
 | --- | --- | --- |
 | Provenance | Do the bytes match what the user expected, and who signed them? | `artifact` plugin: supplied SHA-256, Windows Authenticode, detached GPG/minisign/cosign, release-page evidence |
-| Reputation and dependencies | What do public lookups report about this exact SHA-256 or parsed lockfile dependencies? | `virustotal` and `malwarebazaar` hash-only lookups; `osv` over parsed lockfiles; `typosquat`, package/repository provenance and `scorecard` (REST API) |
+| Reputation and dependencies | What do public lookups report about this exact SHA-256 or parsed lockfile dependencies? | `virustotal` (hash-only lookup by default; explicit per-scan opt-in upload of a missing file) and `malwarebazaar` hash-only lookups; `osv` over parsed lockfiles; `typosquat`, package/repository provenance and `scorecard` (REST API) |
 | Local scanning | What do detection engines find in the bytes? | `defender` (trusted, real EICAR test), `clamav` and `yara` (pinned as weak `sha256-pin`, pending human approval; fake-worker + throwaway real-path tested), `guarddog` (adapter/fake-worker tested, binary unpinned) |
 | Package/repository subject | What was downloaded and what static metadata/scripts does it carry? | `vet package` (PyPI/npm digest/SRI, static scripts) and `vet repo` (GitHub metadata/commit/contributors, codeload tarball); never executed or installed |
 | Archival content | What is inside an archive? | `archive` plugin: safe ZIP/tar expansion and recursive child scans |
@@ -134,7 +134,7 @@ proof of benign behavior.
 | Invariant | How the implementation enforces it | Primary locations | Caveat |
 | --- | --- | --- | --- |
 | **Fail closed** | Plugin exceptions, empty results, untrusted tools, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | Some missing checks are not yet *required*; see the coverage gap in §2.4. |
-| **Never execute, install or upload artifacts** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. VirusTotal is a `GET /files/{sha256}` only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `trust/signatures.py` | External tools when added will inspect files; the worker wraps tools, not artifacts. Detached verifiers are subprocesses that read the artifact as data. |
+| **Never execute or install artifacts; upload only on explicit opt-in** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. VirusTotal is a hash-only `GET /files/{sha256}` unless the current scan explicitly opts in with `--upload-to-virustotal` or the GUI **Upload missing files to VirusTotal** checkbox (default off; no config key enables it). Even then only a confirmed 404 (`NotFoundError` for the exact SHA-256) of a non-confidential local file triggers an upload, after the exact file handle being sent is re-hashed and re-checked; MalwareBazaar and every other lookup remain hash/metadata-only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `core/pipeline.py`, `core/workflow.py`, `trust/signatures.py` | The opt-in is a deliberate, documented exception to the earlier absolute no-upload rule. Uploaded bytes join VirusTotal's dataset; confidential scans never upload; upload failures are INCOMPLETE and never cached (see §6.6, §9.2, TCB). External tools inspect files via the worker; detached verifiers are subprocesses that read the artifact as data. |
 | **Core owns the verdict and storage** | Only `ScanEngine` builds `Report` and calls `Database.save_report`; only `evaluate()` decides the verdict. Plugins return `list[Finding]` and at most receive an `Artifact` plus a namespaced `PluginCache`. | `core/pipeline.py`, `core/risk.py`, `storage/db.py`, `scanners/base.py` | Built-in plugins are first-party code and part of the TCB; third-party in-process plugin loading is disabled in code. |
 | **Trust is explicit, never popularity** | Tools are trusted only when every `tools.lock` check passes. Human expectations come from CLI flags or a YAML manifest and are recorded with their source. A release-page URL is evidence only and is never fetched or treated as proof. | `trust/lockfile.py`, `trust/verifier.py`, `intake/expectations.py`, `scanners/artifact.py` | `tools.lock`, config and local state are trusted configuration; a same-user attacker can edit them (see §9). |
 | **Identity is the exact SHA-256** | Artifacts, quarantine files, approval rows, cache keys and tool pins are keyed or compared by SHA-256, using `hmac.compare_digest` for pin/checksum comparisons where applicable. Filenames are display-only. | `intake/hashing.py`, `intake/quarantine.py`, `core/pipeline.py`, `cli/cmd_approve.py`, `trust/verifier.py` | SHA-256 proves byte identity, not safety. |
@@ -248,7 +248,7 @@ weighted policy are tracked in §11.
 | Local user | Chooses files/URLs, supplies expectations, runs commands, reads reports, records approvals. | Trusted to make their own approval decision; their expectations are human input, not proof. |
 | Artifact under inspection | A local file, downloaded file or archive member. | Untrusted input; never executed or installed. |
 | Download server | Serves bytes over HTTPS. | Untrusted content source. TLS authenticates the endpoint and protects transport; neither proves the software is safe. |
-| Reputation/metadata APIs (VirusTotal, MalwareBazaar, OSV.dev, OpenSSF Scorecard) | Return hash reputation, vulnerability, dependency and score evidence. | Untrusted external evidence. Only SHA-256 hashes leave the machine for VT/MalwareBazaar (no uploads/sample downloads); OSV receives parsed package names/versions; Scorecard receives the repository/commit identity. Disabled or confidential lookups are INCOMPLETE. |
+| Reputation/metadata APIs (VirusTotal, MalwareBazaar, OSV.dev, OpenSSF Scorecard) | Return hash reputation, vulnerability, dependency and score evidence. | Untrusted external evidence. By default only SHA-256 hashes leave the machine for VT/MalwareBazaar (no uploads/sample downloads); with the explicit per-scan VirusTotal upload opt-in only, a confirmed no-record non-confidential file is uploaded to VirusTotal and joins its dataset. OSV receives parsed package names/versions; Scorecard receives the repository/commit identity. Disabled or confidential lookups are INCOMPLETE and confidential scans never upload. |
 | Package/repository services (PyPI, npm, GitHub API/codeload) | Supply package/repository metadata and archives to quarantine. | Untrusted content/metadata sources over HTTPS; intake verifies registry digests where provided, records missing metadata, and never executes/installs downloaded code. Optional tokens are never logged. |
 | Windows OS, ACLs, Job Objects, certificate stores | Enforce file permissions, process-tree termination, Authenticode status and trust roots. | In the TCB; a compromised Windows install or certificate store defeats these checks. |
 | PowerShell and `Get-AuthenticodeSignature` | Inspects Authenticode metadata for artifacts and tools. | Invoked by the core as an OS mechanism; inherits the process environment. |
@@ -291,7 +291,7 @@ weighted policy are tracked in §11.
 | --- | --- | --- | --- |
 | Untrusted file → intake | Bytes, filename, extension, archive member names. | Read-only opens; 4 KiB magic-byte classification; extension-mismatch flag; safe extractor rejects traversal/absolute/drive/ADS/backslash/duplicate/symlink/hardlink/special entries; declared and actual size/ratio/entry limits. | Extension mismatch is displayed but is not itself a finding. Archive limits are per archive; no global scan time budget. |
 | Network → intake | HTTPS bodies, headers, redirects. | HTTPS-only, host required, no embedded credentials; manual redirect handling with every target re-validated; redirect count and size caps; streaming hashes; URL secrets stripped from logs/errors. | Private, loopback and metadata addresses are allowed by design (user-supplied URL, no SSRF boundary). Host, path and quarantine path are still logged. |
-| Core → external lookups | The artifact's SHA-256 and provider API key (VT/MalwareBazaar); parsed dependency name/version (OSV); repository/commit (Scorecard); package/repository metadata query (GitHub/registries). | Hash-only VT/MalwareBazaar endpoints (never upload/download samples); optional API/token values never logged or cached; strict response validation; malformed or failed responses are not cached; generic provider cache with TTL/version/config keys, local throttling and `Retry-After`; explicit `--refresh-lookups` / GUI refresh deletes cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata (never on confidential scans). Per-file confidential marker skips every `external_lookup` plugin with explicit LOW INCOMPLETE findings (children inherit it). | Hash lookups reveal the hash to the provider, OSV/GitHub/registry/Scorecard reveal names/identities; cached reputation can be stale within TTL unless refreshed; public API rate limits can make scans incomplete. |
+| Core → external lookups | The artifact's SHA-256 and provider API key (VT/MalwareBazaar); parsed dependency name/version (OSV); repository/commit (Scorecard); package/repository metadata query (GitHub/registries). With the explicit VirusTotal upload opt-in only: the artifact's file bytes via `POST /files` or a verified VirusTotal HTTPS upload URL (files >32 MB), the analysis ID, and the resulting report. | Hash-only VT/MalwareBazaar endpoints by default (never upload/download samples); VirusTotal upload only after a confirmed `NotFoundError` 404 for the exact SHA-256 and only when the per-scan flag/checkbox is set (no config key; never on confidential scans, archive children inherit confidentiality); re-hash the exact file handle (size + SHA-256) before sending; reject upload URLs that are not HTTPS on the configured VirusTotal host/port or contain credentials; upload/poll/timeout/cancel/network/429/5xx/malformed failures are LOW INCOMPLETE and not cached; optional API/token values and upload-URL capability tokens never logged or cached; strict response validation; generic provider cache with TTL/version/config keys, local throttling and `Retry-After`; explicit `--refresh-lookups` / GUI refresh deletes cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata (never on confidential scans); upload opt-in bypasses a cached no-record row but still reuses a cached found report. Per-file confidential marker skips every `external_lookup` plugin with explicit LOW INCOMPLETE findings (children inherit it). | Hash lookups reveal the hash to the provider, OSV/GitHub/registry/Scorecard reveal names/identities; opt-in upload sends full file bytes to VirusTotal and the file joins its dataset (may be shared with partners); cached reputation can be stale within TTL unless refreshed; public API rate limits can make scans incomplete; an upload accepted before a later failure is recorded in the finding (`uploaded_by_vet`, `analysis_id`) even though the result is incomplete. |
 | Core → plugin | Immutable `Artifact`; optional namespaced `PluginCache`; built-in plugin runs in-process. | Plugin contract; output deep-copied; invalid/empty/exception becomes `INCOMPLETE`; plugins never receive `Database`, API keys, approvals or verdict control; third-party in-process loading disabled. | Built-ins are TCB code. A bug in a built-in is a core bug and can only be contained by the wrapper into INCOMPLETE, not sandboxed. |
 | Core → worker → external tool | JSON request with artifact path, SHA-256, file type, adapter and non-secret options; tool output. | Tool verified against `tools.lock` first; plugin preflight (for example YARA manifest/hash/age) before the worker starts; fresh temporary cwd; allowlisted environment; timeout; 256 KiB output cap; process-tree termination; cancellation terminates the tree; validated response with forced `check=adapter`; no database path or `VET_*`/API-key environment. Adapters: `defender`, `clamav`, `yara`, `guarddog` (+ `selftest`). | Worker and tool run as the same user, not in an OS sandbox. ClamAV/YARA pins are pending human approval; guarddog is unpinned. |
 | Core → `tools.lock` / tool binary | Pin data, binary content, Authenticode metadata, signatures, versions. | Strict TOML loader; unknown keys/methods rejected; every check must pass; failed check reasons recorded; verification history stored in SQLite. | `tools.lock` and the local state are only as safe as the local user account and OS. `sha256-pin` is deliberately weak. |
@@ -353,21 +353,21 @@ dependency leak.
 | `src/vet/cli/main.py` | Typer app, global `--config`/`--version`, command registration, exit-code-3 remap for usage errors. | `app`, `main_callback`, `_remap_usage_error_exit_code` |
 | `src/vet/cli/context.py`, `output.py` | Lazy config/log/database state; console, exit codes, validation, report output. | `CliState`, `fail`, `validate_report_options`, `present_report`, `verdict_exit_code` |
 | `src/vet/cli/cmd_*.py` | One module per command: `scan`, `download`, `package`, `repo`, `report`, `history`, `approve`, `gui`, `tools`. | `scan`, `download`, `package`, `repo`, `report`, `history`, `approve`, `gui`, `tools_list`, `tools_verify` |
-| `src/vet/gui/__main__.py`, `app.py` | Tkinter launcher and window state machine; injected service/open-URI hooks for tests; plugin/confidential/archive/refresh options, package/repo inputs, progress/cancel, approval dialog, notices and subject/signature/tool/archive rendering. | `run_gui`, `create_root`, `VetApp`, `ScrollableFrame` |
+| `src/vet/gui/__main__.py`, `app.py` | Tkinter launcher and window state machine; injected service/open-URI hooks for tests; plugin/confidential/archive/refresh/opt-in-upload options, package/repo inputs, progress/cancel, approval dialog, notices and subject/signature/tool/archive rendering. | `run_gui`, `create_root`, `VetApp`, `ScrollableFrame` |
 | `src/vet/gui/service.py`, `presentation.py` | Reuses the shared core workflow on a worker thread; pure display helpers with no Tk imports. | `GuiScanService.scan`, `.scan_package`, `.scan_repo`, `.approve`, `ScanOutcome.write_html`, `choose_drop_target`, `scanner_notices`, `scanner_run_text`, `subject_rows`, `signature_text`, `archive_children`, `verdict_*` helpers |
 | `src/vet/core/models.py` | Immutable data model, JSON round-trips, UTC timestamp helpers, typed package/repository subjects and signature records. | `Artifact`, `Finding`, `PluginRun`, `Report`, `Approval`, `PackageSubject`, `RepoSubject`, `Severity`, `CheckStatus`, `Verdict`, `to_iso`, `from_iso` |
 | `src/vet/core/config.py`, `logging.py`, `errors.py` | Strict YAML/env configuration (external lookups, engines, package/repo, guarddog, privacy, tools); rotating `vet.*` log setup; user-facing error hierarchy. | `load_config`, `Config.redacted`, `setup_logging`, `VetError` |
 | `src/vet/core/risk.py` | Deterministic finding-to-verdict rules and reasons. | `evaluate` |
-| `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, preflight, confidential skips, cancellation, TOCTOU integrity, archive coordination, report persistence, structured workflow logging. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `_verify_tool`, `new_scan_id` |
-| `src/vet/core/workflow.py`, `approval.py` | Shared CLI/GUI workflows: plugin resolution and local/package/repo scan orchestration; shared human-approval validation and persistence. | `scan_local`, `scan_package`, `scan_repo`, `resolve_scan_plugins`, `record_approval`, `ApprovalOutcome` |
+| `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, preflight, confidential skips, upload-opt-in forwarding (cleared for confidential), cancellation, TOCTOU integrity, archive coordination, report persistence, structured workflow logging. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `_verify_tool`, `new_scan_id` |
+| `src/vet/core/workflow.py`, `approval.py` | Shared CLI/GUI workflows: plugin resolution and local/package/repo scan orchestration (including `refresh_lookups` and `upload_to_virustotal` forwarding); shared human-approval validation and persistence. | `scan_local`, `scan_package`, `scan_repo`, `resolve_scan_plugins`, `record_approval`, `ApprovalOutcome` |
 | `src/vet/intake/hashing.py`, `filetype.py`, `local.py` | Chunked hashes; magic-byte classification + extension check; local artifact construction and snapshot-to-quarantine. | `hash_file`, `Hasher`, `classify_bytes`, `detect_file_type`, `build_local_artifact`, `snapshot_to_quarantine` |
 | `src/vet/intake/expectations.py` | Parse CLI expectations and YAML manifests (including `confidential`); validate before any scan/network. | `build_expectation`, `ExpectationError` (defined in `core.errors`) |
 | `src/vet/intake/download.py` | HTTPS-only download, manual redirects, streaming size cap, sanitized failures, quarantine commit. | `download_to_quarantine`, `validate_download_url` |
 | `src/vet/intake/package.py`, `repo.py` | HTTPS package (PyPI/npm) and GitHub repository intake into quarantine; digest/SRI verification, static script/metadata extraction, optional API tokens never logged, missing metadata recorded, nothing executed or installed. | `fetch_package`, `fetch_repo`, `parse_repo_url`, package/repository subject helpers |
 | `src/vet/intake/quarantine.py` | Hardened quarantine layout, atomic commit, sidecars, extraction directories, tree removal. | `Quarantine`, `harden_directory`, `remove_tree` |
 | `src/vet/intake/archive.py` | Guarded ZIP/tar extraction and `looks_like_archive`. | `extract_archive`, `looks_like_archive` |
-| `src/vet/scanners/base.py`, `registry.py` | Plugin protocol, metadata, trust classes, builder registry, plugin selection. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
-| `src/vet/scanners/dummy.py`, `virustotal.py`, `artifact.py`, `archive.py` | Baseline built-in plugins. | `DummyCheck`, `VirusTotalPlugin`, `ArtifactProvenancePlugin`, `ArchivePlugin` |
+| `src/vet/scanners/base.py`, `registry.py` | Plugin protocol (including the optional `bind_cancel_event` hook), metadata, trust classes, builder registry, plugin selection, per-scan `upload_to_virustotal` builder option. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
+| `src/vet/scanners/dummy.py`, `virustotal.py`, `artifact.py`, `archive.py` | Baseline built-in plugins (`VirusTotal` includes default hash-only lookup and explicit opt-in upload/poll flow). | `DummyCheck`, `VirusTotalPlugin`, `ArtifactProvenancePlugin`, `ArchivePlugin` |
 | `src/vet/scanners/malwarebazaar.py`, `osv.py`, `lockfiles.py`, `provider_cache.py`, `package_provenance.py`, `repo_provenance.py`, `typosquat.py`, `scorecard.py` | Phase 3B/3C built-in plugins and shared provider cache/lockfile parsers. | `MalwareBazaarPlugin`, `OsvPlugin`, `parse_lockfile`, `ProviderCache`, `PackageProvenancePlugin`, `RepoProvenancePlugin`, `TyposquatPlugin`, `ScorecardPlugin` |
 | `src/vet/scanners/engines.py`, `external.py`, `yara_rules.py` | External engine plugins and worker-side adapters (`defender`, `clamav`, `yara`, `guarddog`), argument construction/output parsing/finding normalization, and YARA rule-manifest verification. | `DefenderPlugin`, `ClamAVPlugin`, `YaraPlugin`, `GuarddogPlugin`, `ADAPTERS`, `parse_defender_output`, `parse_clamav_output`, `parse_yara_output`, `parse_yara_version`, `load_rule_manifest`, `ruleset_for_worker` |
 | `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol (worker module dispatches to `external.ADAPTERS`). | `execute_worker`, `worker_environment`, `_parse_response`, `main` |
@@ -646,6 +646,18 @@ their `_meta:last_request` / `_meta:not_before` throttling rows, and logs
 logs `scan refresh lookups skipped: artifact is confidential` and clears
 nothing; it still skips every external lookup plugin.
 
+Upload opt-in is also decided before plugin dispatch: the workflow passes
+`upload_to_virustotal` to the engine; the engine clears it when the artifact is
+confidential and passes it to `build_plugins(..., upload_to_virustotal=...)`
+only for the selected VirusTotal plugin. When the option is set but
+`virustotal` is not among the selected plugins, it logs
+`upload to virustotal requested but the virustotal plugin is not selected` and
+ignores it. For each external plugin run the engine binds the current cancel
+event with `ScannerPlugin.bind_cancel_event(...)` (and clears it in `finally`)
+so the upload poll loop can stop promptly. A confidential artifact logs
+`scan upload to virustotal skipped: artifact is confidential` and performs no
+network request even when the flag is set.
+
 A built-in plugin may also declare `requires_tool`; the same verification
 gate applies before its in-process `run` is called. If `tools.lock` cannot be
 loaded for a tool-requiring plugin, that plugin is skipped with `LOW
@@ -706,7 +718,9 @@ vet gui [TARGET] / vet-gui.cmd / python -m vet.gui
 
 On **Browse**/drop, **Scan package** or **Scan repo**, the UI thread reads Tk
 variables (`plugins_var`, `confidential_var`, `scan_archives_var`,
-`refresh_lookups_var`, package registry/name/version or repo URL/ref) and
+`refresh_lookups_var`, `upload_to_virustotal_var` — labelled **Upload missing
+files to VirusTotal (opt-in; sends file bytes)**, default off — package
+registry/name/version or repo URL/ref) and
 calls `request_scan` /
 `request_package_scan` / `request_repo_scan`. A request is refused while a
 scan is busy; the window switches to a scanning state with an indeterminate
@@ -721,9 +735,9 @@ and starts a daemon `vet-gui-scan` thread running `_scan_worker`; it polls a
    clean error);
 3. delegate to the shared core workflow (`core.workflow.scan_local`,
    `scan_package`, `scan_repo`) with plugin selection, confidential marker,
-   archive option, lookup refresh flag, optional expectation and the
-   cancellation event — the same code path and verdict rules as
-   `vet scan`/`vet package`/`vet repo`;
+   archive option, lookup refresh flag, upload opt-in flag, optional
+   expectation and the cancellation event — the same code path and verdict
+   rules as `vet scan`/`vet package`/`vet repo`;
 4. load the latest approval for the artifact SHA-256;
 5. return `ScanOutcome(report, approval, reports_dir)` where
    `reports_dir = db_path.parent / "reports"`.
@@ -772,7 +786,7 @@ then a YAML file, then environment overrides:
 | `logging` | `level` (`INFO`), `file` (`.vet/logs/vet.log`; a `None`/disabled target yields a `NullHandler`) |
 | `download` | `max_size_mb` (512), `max_redirects` (10), `timeout_seconds` (30.0), `user_agent` (`vet/0.1.0`) |
 | `archive` | `max_depth` (2), `max_entries` (1000), `max_entry_size_mb` (64), `max_total_size_mb` (256), `max_compression_ratio` (100.0) |
-| `virustotal` | `enabled` (`true`), `api_key` (`""`), `base_url`, `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0) |
+| `virustotal` | `enabled` (`true`), `api_key` (`""`), `base_url`, `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0), `upload_poll_interval_seconds` (20.0), `upload_poll_timeout_seconds` (300.0), `upload_max_file_size_mb` (650), `cache_version` (1). These tune the opt-in upload flow only; no key enables uploads globally. |
 | `tools` | `lockfile` (`tools.lock`), `powershell` (`powershell.exe`), `inspect_timeout_seconds` (30.0) |
 
 Environment overrides: `VET_CONFIG`, `VET_DB_PATH`, `VET_QUARANTINE_DIR`,
@@ -1028,47 +1042,118 @@ missing, and are then INCOMPLETE.
 
 `VirusTotalPlugin` (`kind="reputation"`, default enabled, `external_lookup =
 True`) receives `VirusTotalConfig`, a `SqlitePluginCache` under provider
-`virustotal`, an optional `httpx.Client`, and `now_fn` (default `utc_now`).
+`virustotal`, an optional `httpx.Client`, `now_fn` (default `utc_now`), and an
+`upload` opt-in flag (default `False`). `build_plugins(...,
+upload_to_virustotal=...)` passes the per-scan flag/checkbox only to the
+VirusTotal plugin; no configuration key can enable uploads globally.
 
-- **Request:** if disabled or no API key -> `LOW INCOMPLETE`. Otherwise only
-  `GET {base_url}/files/{sha256}` with `x-apikey` and
-  `accept: application/json`. The key is never logged. No upload endpoint
-  exists.
+- **Request (default):** if disabled or no API key -> `LOW INCOMPLETE`.
+  Otherwise only `GET {base_url}/files/{sha256}` with `x-apikey` and
+  `accept: application/json`; no file bytes leave the machine. The key is
+  never logged.
+- **Opt-in upload after a confirmed 404:** only when the per-scan
+  `--upload-to-virustotal` flag or GUI **Upload missing files to VirusTotal
+  (opt-in; sends file bytes)** checkbox was set, the artifact is not
+  confidential, and the initial lookup returned a confirmed 404
+  (`NotFoundError` naming the exact queried SHA-256):
+  1. `vet` opens the local file, serializes the upload from that handle, and
+     re-checks size + SHA-256 against the artifact (and the scanned snapshot,
+     when present). Missing/unreadable/empty files, a hash or size mismatch,
+     or files larger than `upload_max_file_size_mb` (default 650 MB) are LOW
+     INCOMPLETE before any upload request is sent. `bind_cancel_event` is
+     checked before uploading.
+  2. Files up to 32 MiB use `POST {base_url}/files` (multipart `file` field).
+     Larger files first `GET {base_url}/files/upload_url`; the returned URL is
+     accepted only if it is HTTPS on the configured VirusTotal host (and
+     default/explicit port), has no userinfo and parses; otherwise the upload
+     is refused without sending bytes. Upload-URL capability tokens are never
+     logged or cached.
+  3. The upload response must be `{"data": {"type": "analysis", "id":
+     "<non-empty, <=512 chars, no whitespace>"}}`; malformed responses are
+     LOW INCOMPLETE and not cached.
+  4. `GET {base_url}/analyses/{quote(analysis_id)}` is polled every
+     `upload_poll_interval_seconds` (default 20 s) up to
+     `upload_poll_timeout_seconds` (default 300 s), sleeping in <=1 s slices
+     that check the scan's cancel event. `queued`/`in-progress` continue;
+     `completed` requires all eight integer `stats` keys and a `results`
+     mapping; any other status or malformed body is LOW INCOMPLETE. Poll
+     401/403/429/5xx/network errors and timeout/cancellation are LOW
+     INCOMPLETE, never cached; 429 records only `Retry-After` metadata.
+  5. After a validated completed analysis, `vet` fetches and strictly
+     validates the final `GET {base_url}/files/{sha256}` report, caches it
+     with upload provenance, and renders it with the normal severity mapping.
+  6. A cached confirmed no-record answer is bypassed when upload is opted in
+     so the upload can happen; a cached found report (including one produced
+     by an earlier upload) is still reused and its evidence states its
+     provenance. An unconfirmed 404 never triggers an upload even when opted
+     in. If the upload was accepted before a later poll/report failure, the
+     incomplete finding still records `uploaded_by_vet: True` and
+     `analysis_id` as audit evidence, but nothing is cached.
 - **Cache and throttling:** cache key is the SHA-256. Provider metadata keys
   `_meta:last_request` (timestamp) and `_meta:not_before` (server backoff)
   are stored as cache entries. The request timestamp is recorded before
   sending. A negative elapsed time (clock moved backwards) is treated as
   throttled. Local requests are spaced by `min_interval_seconds`; a 429
   updates the backoff from `Retry-After`.
-- **HTTP/result mapping:** 404 is cached as `{"found": false}` with the
-  not-found TTL and maps to `LOW INCOMPLETE` (no record is not clean). 401,
-  403, 429, 5xx, other statuses and network errors -> `LOW INCOMPLETE` and
-  are not cached as valid reports. A 200 response must be a JSON object with
-  `data` as an object, `data.type == "file"`, `data.id` equal to the SHA-256
-  case-insensitively, `attributes` as an object and `last_analysis_stats`
-  with all eight integer keys (`malicious`, `suspicious`, `undetected`,
-  `harmless`, `timeout`, `confirmed-timeout`, `failure`,
-  `type-unsupported`). Malformed 200 responses are INCOMPLETE and not
-  cached.
-- **Cached payload:** normalized stats, detection preview, names,
-  `meaningful_name`, reputation, last analysis date, type description.
-  Found reports use `cache_ttl_seconds` (24 h); no-record results use
+- **HTTP/result mapping:** a 404 is treated as a definitive "no record" only
+  when its JSON body has `error.code == "NotFoundError"` and an
+  `error.message` naming the exact queried SHA-256. That confirmed negative is
+  cached with the not-found TTL and maps to `LOW INCOMPLETE` (no record is
+  not clean). Any other 404 (HTML proxy page, missing/mismatched error detail,
+  wrong hash) is `LOW INCOMPLETE` "VirusTotal returned an unexpected 404
+  response" and is never cached. 401, 403, 429, 5xx, other statuses and
+  network errors -> `LOW INCOMPLETE` and are not cached as valid reports. A
+  200 response must be a JSON object with `data` as an object,
+  `data.type == "file"`, `data.id` equal to the SHA-256 case-insensitively,
+  `attributes` as an object and `last_analysis_stats` with all eight integer
+  keys (`malicious`, `suspicious`, `undetected`, `harmless`, `timeout`,
+  `confirmed-timeout`, `failure`, `type-unsupported`). Malformed 200
+  responses are INCOMPLETE and not cached.
+- **Cached payload:** found reports store normalized stats, detection preview,
+  names, `meaningful_name`, reputation, last analysis date and type
+  description. Reports produced by an opt-in upload additionally store upload
+  provenance: `uploaded_by_vet: true`, `analysis_id`, `uploaded_at` (UTC ISO),
+  `upload_endpoint` (`files` or `files/upload_url`), `analysis_attempts`,
+  `queried_sha256`, `lookup_http_status: 404` and `lookup_error_code:
+  "NotFoundError"`. Lookup-only found reports store `uploaded_by_vet: false`
+  (or omit it); cached evidence only claims `vet` uploaded the file when the
+  provenance says so. Confirmed no-record results store `found: false`,
+  `http_status: 404`, `provider_error_code: "NotFoundError"`,
+  `queried_sha256` and `queried_at`; upload failures are never cached as a
+  negative or a report (only 429 `Retry-After` metadata is recorded). Found
+  reports use `cache_ttl_seconds` (24 h); no-record results use
   `not_found_cache_ttl_seconds` (1 h). Expired entries are deleted on read;
   `ttl_seconds <= 0` is not cached.
 - **Refresh and cached negatives:** cached found and no-record answers are
-  reused until their TTL. A cached no-record finding (`No VirusTotal record for
-  this hash (cached)`) explains that the answer may be stale if the file was
-  uploaded afterwards and points to `--refresh-lookups` (GUI: Refresh cached
-  lookups); the uncached no-record evidence mentions the same option.
-  Refreshing deletes result rows only (see §5.5, §6.3 and §6.10), never
-  throttle/back-off metadata. The key is actually
+  reused until their TTL, except that when the current scan opts in to upload,
+  a cached no-record row is bypassed (a cached found row is still reused).
+  A cached no-record finding (`No VirusTotal record for this hash (cached)`)
+  explains that the answer may be stale if the file was uploaded afterwards and
+  points to `--refresh-lookups` (GUI: Refresh cached lookups). The uncached
+  (fresh HTTP 404) finding states that no report exists for the exact SHA-256,
+  asks the user to check that the uploaded file has the same SHA-256 (or wait
+  if analysis is still pending), mentions the same refresh option and notes
+  that `--upload-to-virustotal` / the GUI upload checkbox can upload a missing
+  file. Both fresh and cached negative evidence include the HTTP status,
+  provider error code, queried SHA-256 and query time. Refreshing deletes
+  result rows only (see §5.5, §6.3 and §6.10), never throttle/back-off
+  metadata. The key is actually
   `virustotal:v<version>:<config-digest>:result:<sha256>` plus the provider
   metadata keys; legacy plain keys are also cleared on refresh.
 - **Severity:** malicious count >= 3 -> `CRITICAL COMPLETE`; malicious 1-2
   -> `MEDIUM COMPLETE`; no malicious but suspicious >= 1 -> `LOW COMPLETE`;
-  zero -> `INFO COMPLETE`. Details include `found`, `cached`, `stats`,
-  `total_engines`, `detections`, `names`, `meaningful_name`, `reputation`,
-  `last_analysis_date`, `type_description` and a VirusTotal permalink.
+  zero -> `INFO COMPLETE`. Found-result details include `found`, `cached`,
+  `stats`, `total_engines`, `detections`, `names`, `meaningful_name`,
+  `reputation`, `last_analysis_date`, `type_description`, a VirusTotal
+  permalink and, for uploads and their cache reuse, the upload provenance
+  fields above. No-record details include `found`, `cached`, `http_status`,
+  `provider_error_code`, `queried_sha256`, `queried_at` and the permalink.
+  Incomplete upload details record `uploaded_by_vet` (true once the upload was
+  accepted), `analysis_id`, `analysis_attempts`, `analysis_status`,
+  `poll_attempts`/`poll_http_status`, `upload_http_status`,
+  `upload_endpoint`, `report_http_status`, `cancelled` and reason codes such as
+  `local_hash_mismatch`; raw transport error text and API/upload-URL secrets
+  are never included.
 
 ### 6.7 Trust subsystem: `tools.lock`, verification and signatures
 
@@ -1422,10 +1507,10 @@ exit code from 2 to 3 because 2 is reserved for `REJECT`.
 
 | Command | Purpose | Exit behavior |
 | --- | --- | --- |
-| `vet scan TARGET [options]` | Read-only local scan through shared `scan_local`; supports plugin selection, expectations/manifest, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, report format/output. | 0 PASS, 1 REVIEW, 2 REJECT, 3 operational error |
-| `vet download URL [options]` | HTTPS download into quarantine, optionally scanned with the same options, `--max-size-mb`, `--no-scan`, `--confidential`, `--refresh-lookups`. | verdict code when scanned; 0 for `--no-scan`; 3 operational error |
-| `vet package REGISTRY NAME [--version V] [options]` | PyPI/npm archive fetch into quarantine, registry digest/SRI check, recommended package profile, `--refresh-lookups`, shared `scan_package`; never installs/runs package code. | verdict code; 3 operational error |
-| `vet repo URL [--ref REF] [options]` | GitHub HTTPS repository metadata + codeload tarball into quarantine, recommended repository profile, `--refresh-lookups`, shared `scan_repo`; no clone/hooks/code execution. | verdict code; 3 operational error |
+| `vet scan TARGET [options]` | Read-only local scan through shared `scan_local`; supports plugin selection, expectations/manifest, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal` (opt-in, default off), report format/output. | 0 PASS, 1 REVIEW, 2 REJECT, 3 operational error |
+| `vet download URL [options]` | HTTPS download into quarantine, optionally scanned with the same options, `--max-size-mb`, `--no-scan`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`. | verdict code when scanned; 0 for `--no-scan`; 3 operational error |
+| `vet package REGISTRY NAME [--version V] [options]` | PyPI/npm archive fetch into quarantine, registry digest/SRI check, recommended package profile, `--refresh-lookups`, `--upload-to-virustotal`, shared `scan_package`; never installs/runs package code. | verdict code; 3 operational error |
+| `vet repo URL [--ref REF] [options]` | GitHub HTTPS repository metadata + codeload tarball into quarantine, recommended repository profile, `--refresh-lookups`, `--upload-to-virustotal`, shared `scan_repo`; no clone/hooks/code execution. | verdict code; 3 operational error |
 | `vet report SCAN_ID` | Load stored report by exact ID or unique prefix; latest approval attached; supports formats/output. | 0 on success; 3 unknown/ambiguous/error |
 | `vet history [--limit N] [--json]` | Newest-first compact scan summaries (`N` from 1 to 500, default 20). | 0 or 3 |
 | `vet approve SHA256 --note TEXT [--force]` | Record human approval tied to the full SHA-256 and latest scan. | 0 or 3 |
@@ -1666,7 +1751,8 @@ is the `Report.complete` value contributed by the listed outcome.
 | Archive member cannot be hashed/read, or its scan raises | `LOW INCOMPLETE` aggregate finding for that member | `False` | REVIEW | `core/pipeline.py` |
 | Child archive report aggregation | See §5.4 table: `HIGH COMPLETE`, `HIGH INCOMPLETE`, `LOW INCOMPLETE`, `MEDIUM COMPLETE` or `INFO COMPLETE` | Inherited from child | Worst child / incomplete | `core/pipeline.py` |
 | VirusTotal disabled or missing API key | `LOW INCOMPLETE` | `False` | REVIEW | `scanners/virustotal.py` |
-| VirusTotal 404 / no record | `LOW INCOMPLETE` (cached as `found=false` for the no-record TTL) | `False` | REVIEW | `scanners/virustotal.py` |
+| VirusTotal confirmed 404 (`NotFoundError` for the exact SHA-256) | `LOW INCOMPLETE` (cached as `found=false` with lookup provenance for the no-record TTL) | `False` | REVIEW | `scanners/virustotal.py` |
+| VirusTotal unconfirmed 404 (HTML, wrong/missing error detail) | `LOW INCOMPLETE` "unexpected 404 response"; never cached | `False` | REVIEW | `scanners/virustotal.py` |
 | VirusTotal 401/403/429/5xx/network error or malformed 200 | `LOW INCOMPLETE`; malformed/current-failure responses not cached as clean | `False` | REVIEW | `scanners/virustotal.py` |
 | Checksum expectation missing | `LOW INCOMPLETE` | `False` | REVIEW | `scanners/artifact.py` |
 | Checksum matches / differs | `INFO COMPLETE` / `CRITICAL COMPLETE` | `True` | none / REJECT | `scanners/artifact.py` |
@@ -1727,7 +1813,7 @@ is never evidence.
 | Local state is not tamper-evident | `.vet/vet.db`, logs, reports, `tools.lock`, `config/default.yaml`, `.venv` are same-user writable; SQLite has no signing/audit chain | A same-user attacker can alter trust pins, reports, DB rows or verifier binaries | OS ACLs only today; backup/restore and permission checks are Phase 7 |
 | Downloads allow private/loopback/metadata hosts | HTTPS + host + no credentials enforced; no SSRF block | Intended for a user-supplied URL on the local machine; unsafe if embedded as a service fetching untrusted URLs | Accepted limitation in README/plan §6.2; do not expose as a service |
 | URL metadata in logs/reports | Query/fragment/userinfo redacted in download/VT paths; host, path and quarantine location are logged/recorded | Local log/report readers can see which hosts/files were inspected | Accepted/documented; do not put secrets in URLs |
-| External lookup disclosure and cache staleness | VirusTotal/MalwareBazaar receive only SHA-256 (no upload/sample download); OSV receives parsed names/versions; GitHub/registries/Scorecard receive metadata. Per-file `--confidential`/manifest/config marker skips every `external_lookup` plugin with explicit INCOMPLETE findings (children inherit it); generic cache with provider/version/config keys and TTLs | Providers still learn the hash or metadata when not confidential; cached reputation can be stale within TTL; package/repo intake still needs registry/GitHub access to fetch the artifact | Accepted limitation; public API failures/rate limits are INCOMPLETE; confidential mode is not a complete network sandbox |
+| External lookup disclosure and cache staleness | VirusTotal/MalwareBazaar receive only SHA-256 by default (no upload/sample download); explicit per-scan VirusTotal upload opt-in sends full file bytes after a confirmed 404 and adds the file to VirusTotal's dataset; OSV receives parsed names/versions; GitHub/registries/Scorecard receive metadata. Per-file `--confidential`/manifest/config marker skips every `external_lookup` plugin with explicit INCOMPLETE findings (children inherit it) and never uploads even when the opt-in is set; generic cache with provider/version/config keys and TTLs | Providers still learn the hash or metadata when not confidential; an opted-in upload discloses the file's contents to VirusTotal (and potentially its partners) permanently; cached reputation can be stale within TTL; package/repo intake still needs registry/GitHub access to fetch the artifact | Accepted limitation, with upload gated behind an explicit default-off flag/checkbox per scan; public API failures/rate limits/upload errors are INCOMPLETE and not cached; confidential mode is not a complete network sandbox |
 | Archive resource limits are per archive/member | Entry/total/ratio/depth limits and streaming checks; no global wall-clock/total scan budget; successful `.extracted` trees accumulate; only ZIP/tar | Crafted multi-archive inputs can still consume time/disk; 7z/RAR/encrypted/corrupt remain INCOMPLETE | Add global budget/cleanup later; do not treat unsupported archives as clean |
 | Non-Windows hosts lack Authenticode | `inspect_pe_windows` returns `Unsupported` | Artifact or tool signature checks fail closed (INCOMPLETE) outside Windows | Windows-first product; document as expected |
 | Release page and expectations are human input | URL shape validated, never fetched; checksum/signature expectations come from CLI/manifest | Wrong or malicious expectations can produce false assurance/REJECT | Clearly labeled in UI/reports; no “official domain” inference |
@@ -1742,9 +1828,15 @@ is never evidence.
 
 - `vet` never executes, installs, builds or runs package scripts from an
   artifact, repository or archive member.
-- `vet` never uploads artifact bytes to VirusTotal, MalwareBazaar or another
-  lookup service; hash lookups send only the SHA-256, OSV sends parsed package
-  names/versions, and package/repository/Scorecard calls send metadata.
+- `vet` does not upload artifact bytes by default. Hash lookups send only the
+  SHA-256, OSV sends parsed package names/versions, and
+  package/repository/Scorecard calls send metadata. A deliberate, documented
+  exception exists: the explicit per-scan VirusTotal upload opt-in
+  (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal**)
+  uploads a non-confidential local file after a confirmed VirusTotal no-record
+  404; it is never a config default, never applies to confidential scans, and
+  raw transport/secret data is not logged. MalwareBazaar and all other lookups
+  remain hash/metadata-only with no upload path.
 - `vet` is not a sandbox for untrusted software and not a proof-of-safety
   oracle. `PASS` never justifies skipping real-time protection, backups,
   least-privilege execution or a VM for unvetted software.
@@ -1908,7 +2000,7 @@ each area to where it is realized and its actual status.
 | §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 2; SQLite migrates v1→v2 idempotently; old rows default `children_json='[]'` and `verification_method='authenticode'`. `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
 | §5 Phases | §11.2 | Mixed | Phases 0-3 delivered with the EICAR gate blocked on ClamAV/YARA human approval; later phases partial/planned. |
 | §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Partial** | Delivered: drag/drop + Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, shared local/package/repo workflow, plugin/confidential/archive options, progress/cancel, pending/unavailable notices, package/repo subject, signature, tool and archive-child display, explicit approval dialog using the shared service, launcher/fallback tests. Pending: coverage/score breakdown (Phase 5 core fields). |
-| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, quarantine ACLs, HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups, per-file/confidential config marker skipping all external lookups, token redaction (VT/MalwareBazaar/GitHub). Pending: OS sandbox, pinned worker/detached verifiers, dependency hash-pinning, DB/quarantine permission checks. |
+| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, quarantine ACLs, HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub). Pending: OS sandbox, pinned worker/detached verifiers, dependency hash-pinning, DB/quarantine permission checks. |
 | §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval; Tk tests skip when Tk cannot start. CI matrix and golden/deterministic score tests are pending. |
 | §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Partial / in sync** | README, TCB, runbook, tool records and this document reflect Phases 0-3 (including pending ClamAV/YARA pins and unpinned guarddog). The Chinese guide is a dated snapshot (see §1.3) and still needs a separate update. |
 | Phase 6.4 cross-cutting | §10, §12, §13 | **Implemented** for current code | New plugin/adapter/trust/report guidance and documentation sync rules are captured here. |
@@ -1921,7 +2013,7 @@ each area to where it is realized and its actual status.
 | Phase 1: Trust management and execution boundary | **Complete with documented residual** | Trusted/pending states, `tools.lock` v1, checklist, Defender pin, `tools list`/`verify`, built-in/external trust classes, worker subprocess, generalized methods (`authenticode`, `gpg`, `minisign`, `cosign`, weak `sha256-pin`), re-pin runbook, worker-boundary tests. | OS-level sandbox is not implemented and is recorded as a residual risk in the TCB; worker is process-isolated as the same user. |
 | Phase 2: Intake, provenance and artifact verification | **Complete with documented limits** | HTTPS/manual redirects/size limits/quarantine, expectations CLI + manifest, checksum, Authenticode for artifacts, detached GPG/minisign/cosign, safe ZIP/tar recursion with limits, TOCTOU re-hash, snapshot, CLI `--scan-archives`, child report aggregation, schema v2. | Only ZIP/tar; 7z/RAR/encrypted/corrupt are INCOMPLETE. Detached verifier binaries are not yet pinned/worker-routed. |
 | Phase 3A: Local scanning engines | **Implemented; exit gate blocked on human approval** | Shared adapter framework in `scanners/external.py`; real Defender, ClamAV and YARA plugins through the worker; pinned YARA signature-base manifest/rules with preflight/age/hash checks; fake-worker tests for every adapter; real-engine tests for Defender EICAR, known-clean fixture, unavailable/pending scanner; ClamAV/YARA runtime-EICAR tests written. | Defender EICAR passes. ClamAV 1.5.5 and YARA 4.6.0 are pinned as weak `sha256-pin` but pending human approval, so their real tests and the two-engine EICAR gate skip; a throwaway temp-lockfile probe confirmed ClamAV detects EICAR (Defender+ClamAV gate) and YARA clean/marker paths. YARA's pinned signature-base has no EICAR rule. |
-| Phase 3B: Reputation | **Implemented** | VirusTotal and MalwareBazaar hash-only lookups (separate cache TTLs, optional keys never logged/cached), OSV.dev over parsed lockfiles, generic provider cache (provider/version/config keys + TTL/rate limit/`Retry-After`), explicit lookup refresh (`--refresh-lookups` / GUI checkbox clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata; skipped for confidential scans), per-file confidential skip (all `external_lookup` plugins, inherited by archive children, explicit INCOMPLETE), result complete/incomplete status everywhere. | Public API rate/availability can make scans incomplete by design; external lookups share hash or package metadata unless confidential is set; cached provider answers can be stale within TTL unless refreshed. |
+| Phase 3B: Reputation | **Implemented** | VirusTotal and MalwareBazaar hash-only lookups (separate cache TTLs, optional keys never logged/cached), VirusTotal explicit opt-in upload (`--upload-to-virustotal` on `scan`/`download`/`package`/`repo` and GUI **Upload missing files to VirusTotal (opt-in; sends file bytes)** checkbox, default off, no config key: re-hash exact handle, `POST /files` or verified `/files/upload_url`, poll `/analyses/{id}`, validate and cache final report with upload provenance; cached no-record bypassed; upload/poll/timeout/cancel failures LOW INCOMPLETE not cached; confidential never uploads), OSV.dev over parsed lockfiles, generic provider cache (provider/version/config keys + TTL/rate limit/`Retry-After`), explicit lookup refresh (`--refresh-lookups` / GUI checkbox clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata; skipped for confidential scans), per-file confidential skip (all `external_lookup` plugins, inherited by archive children, explicit INCOMPLETE), result complete/incomplete status everywhere. | Public API rate/availability can make scans incomplete by design; external lookups share hash or package metadata unless confidential is set; opt-in uploads send full file bytes to VirusTotal and join its dataset; cached provider answers can be stale within TTL unless refreshed; an accepted upload followed by a failure is recorded but not cached. |
 | Phase 3C: Package and repo provenance | **Implemented except guarddog pin** | `vet package` (PyPI/npm) and `vet repo` (GitHub tarballs), shared intake/verification workflow, typed package/repository subjects, registry SHA-256/SRI integrity + static script evidence, repository age/archived/maintainers metadata with missing-metadata gaps, typosquat heuristic, Scorecard HTTP API, guarddog worker adapter (fake-worker tested), shared CLI/GUI approval service and full no-execution tests. | Real `guarddog` binary is not installed/pinned in `tools.lock`, so that optional plugin fails closed as pending and is outside the recommended package profile. Scorecard uses the public API by design (no pinned CLI); API failure/404 is INCOMPLETE. |
 | Phase 4: Advanced static analysis | **Not started** | None. | No capa/FLOSS/DIE, source scanning, dependency/SBOM/Grype, custom YARA/Semgrep rules or fixtures. |
 | Phase 5: Risk engine, policy and reports | **Partial** | Severity normalization, hard rules, separate `complete`, `vet approve`, `vet history`, terminal/JSON/HTML reports with versions/timestamps/reasons, report schema version 2. | No weighted score/policy, allow/blocklists, full-coverage PASS guard (`coverage=partial`), `policy_version`, `score_breakdown`, `rule_id`/`fingerprint`, scoped suppression, deterministic-score golden tests or golden JSON/HTML reports. |
@@ -1975,6 +2067,23 @@ each area to where it is realized and its actual status.
   confidential scans. This addresses stale cached "no record" answers (for
   example a file later uploaded to VirusTotal) without changing default cache
   reuse within TTL.
+- **Opt-in VirusTotal upload (amends the earlier no-upload invariant):**
+  uploading is a per-scan user decision only: `--upload-to-virustotal` on
+  `scan`, `download`, `package` and `repo`, the GUI **Upload missing files to
+  VirusTotal (opt-in; sends file bytes)** checkbox (default off), and the shared
+  workflow/pipeline forward it to `build_plugins(..., upload_to_virustotal=...)`.
+  There is deliberately no config key that enables uploads, and confidential
+  scans clear the flag (and the plugin refuses confidential artifacts). The
+  plugin re-hashes the exact file handle, sends `POST /files` (or fetches and
+  validates `/files/upload_url` as HTTPS on the configured VirusTotal host/port
+  for >32 MB files), polls `/analyses/{id}`, then fetches and validates the
+  final `/files/{sha256}` report and caches it with upload provenance. Only a
+  confirmed `NotFoundError` 404 triggers upload; unconfirmed 404s never do.
+  Cached no-record answers are bypassed when upload is opted in while cached
+  found reports are reused. A failure after upload acceptance records
+  `uploaded_by_vet: True` and `analysis_id` but is INCOMPLETE and never cached;
+  a 429 records only `Retry-After` metadata. Upload URLs and API keys are never
+  logged or cached; upload config tuning lives under `virustotal.upload_*`.
 - **Signatures in reports/JSON:** `Artifact.signature` and `PackageSubject`/
   `RepoSubject` are serialized in the existing schema v2 report fields; no
   schema version bump was needed because the fields are additive and old
@@ -2004,7 +2113,7 @@ cross-cutting hardening.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The recorded baseline at this document's date (2026-12-27) is **1248 passed,
+The recorded baseline at this document's date (2026-12-28) is **1359 passed,
 4 skipped, 1 warning** (Windows, CPython 3.12.10) with Ruff clean. The warning
 is intentional in the test suite (invalid-input/expected-warning path), not a
 failed check. The four skips are all in
@@ -2056,12 +2165,12 @@ environment.
 | Tool trust | `test_trust.py`, `test_trust_methods.py`, `test_lockfile.py`, `test_signatures.py` | Strict TOML validation, Authenticode 9-check behavior, generalized methods, weak hash-only labeling, per-check failures/priority, detached verifier status parsing |
 | Storage | `test_storage.py`, `test_storage_migration.py` | Save/get/list/history, cascade, approvals latest, cache TTL, result-only cache clearing preserving throttle metadata and other providers, tool verification audit, v1→v2 migration idempotency, storage error translation |
 | Reporting | `test_reporting.py`, `test_reporting_phase2.py` | Terminal/HTML escaping, sections, children flattening, JSON schema v2 round-trip, approval overlay, no raw HTML injection |
-| VirusTotal / external lookups | `test_virustotal.py`, `test_malwarebazaar.py`, `test_osv.py`, `test_lockfiles.py`, `test_provider_cache.py`, `test_package_plugins.py`, `test_repo_plugins.py` | No upload/sample-download path, hash-only requests, disabled/missing key, 404/401/403/429/5xx/network/malformed, cache/TTLs/provider-version/config keys, throttle/`Retry-After`, cached-negative refresh guidance, `--refresh-lookups` CLI/GUI bypass of cached 404 (preserving metadata), severity mapping, OSV lockfile parsing fail-closed, typosquat/provenance/Scorecard mapping, confidential skip, archive children inheritance |
+| VirusTotal / external lookups | `test_virustotal.py`, `test_malwarebazaar.py`, `test_osv.py`, `test_lockfiles.py`, `test_provider_cache.py`, `test_package_plugins.py`, `test_repo_plugins.py` | Default-off never uploads; opt-in upload only after confirmed 404: re-hash/size/empty/too-large checks, direct `POST /files` and verified `/files/upload_url` path (`>32 MiB`), untrusted/malformed upload URL rejection, upload HTTP 400/401/403/429/5xx/network/invalid responses, analysis poll timeout/interval/cancel/HTTP/network/malformed/status/stats failures, final report HTTP/network/invalid failures, provenance kept for failures after upload acceptance, no result caching and 429 `Retry-After`-only metadata, cached-negative bypass vs cached-found reuse, confidential no-HTTP even when opted in, secret/upload-URL leak checks, malicious mapping with upload evidence, CLI (`scan`/`download`/`package`/`repo`) and GUI service/window forwarding (default off, confidential clears), plus default hash-only: disabled/missing key, confirmed vs unconfirmed 404 (HTML/wrong/missing error detail never cached), 401/403/429/5xx/network/malformed, cache/TTLs/provider-version/config keys, lookup provenance fields, throttle/`Retry-After`, cached-negative refresh guidance, `--refresh-lookups` CLI/GUI bypass of cached 404 (preserving metadata), severity mapping, OSV lockfile parsing fail-closed, typosquat/provenance/Scorecard mapping, confidential skip, archive children inheritance |
 | Local engine adapters and worker | `test_external_adapters.py`, `test_yara_rules.py`, `test_worker.py` | Fake-worker clean/detected/timeout/crash/malformed/missing/untrusted for Defender/ClamAV/YARA/guarddog; YARA version/version-failure; YARA manifest hash/commit/license/age/empty tests; preflight blocks before worker |
 | Package/repository intake and CLI | `test_package_intake.py`, `test_repo_intake.py` | PyPI SHA-256/npm SRI verify-mismatch-missing, static install scripts (never executed), argument validation before network, GitHub URL parsing, API metadata/commit/contributors, optional tokens never logged, missing metadata recorded, tarball failure cleanup |
 | Shared workflow and approval | `test_workflow_approval.py` | Plugin profile resolution, local/package/repo orchestration, refresh forwarding and pipeline cache clearing/confidential skip, cancellation between plugins/children, confidential skips, shared approval rules (note/SHA/prior scan/REJECT force) |
 | GUI helpers and service | `test_gui_presentation.py` | Drop target selection, badge/title/detail/meta, approval summary, file-type text, reason tone, subject rows, signature/tool/archive helpers, scanner notices; `test_gui_service.py` runs the shared workflow, package/repo, confidential/archive forwarding, cancel event, approval and HTML export |
-| GUI window | — | `test_gui_app.py`: hidden-root drop/browse/scan/render/error/actions, no concurrent scan, HTML open path, fallback behavior, options forwarding (including Refresh cached lookups), package/repo buttons, cancel, pending-tool/tool rows/subject/signature/archive rendering, approval dialog (note/confirmation/force/errors) |
+| GUI window | — | `test_gui_app.py`: hidden-root drop/browse/scan/render/error/actions, no concurrent scan, HTML open path, fallback behavior, options forwarding (including Refresh cached lookups and the opt-in Upload missing files to VirusTotal checkbox, default off), package/repo buttons, cancel, pending-tool/tool rows/subject/signature/archive rendering, approval dialog (note/confirmation/force/errors) |
 | CLI commands | — | `test_cli_scan.py`, `test_cli_download.py`, `test_cli_package_repo.py`, `test_cli_reports.py` (report + history), `test_cli_approve.py`, `test_cli_provenance.py`, `test_cli_gui.py`, `test_cli_tools.py` |
 | Windows-specific / real engines | — | `test_windows_authenticode.py` (PowerShell inspector and live Defender pin verification), `test_real_engines.py` (real Defender EICAR, ClamAV/YARA tests when pins are trusted, known-clean System32 `whoami.exe`, two-engine EICAR gate, unavailable/pending scanner => REVIEW/incomplete; skipped off Windows or when pin untrusted/absent) |
 
@@ -2075,7 +2184,7 @@ guarddog execution (binary unpinned); real malicious-sample detections;
 deterministic weighted-score/golden report tests, CI on Windows and Linux,
 backup/restore and permission checks, and GUI scenarios for coverage/score
 once Phase 5 core fields exist. `tests/integration/test_real_engines.py` has
-4 skips on 2026-12-27 for these approval/pin reasons; they are not treated as
+4 skips on 2026-12-28 for these approval/pin reasons; they are not treated as
 PASS.
 
 When changing behavior, run the full suite and Ruff, then add or update tests
@@ -2094,7 +2203,7 @@ unstarted and that leaked environment variables/DB paths are absent.
 | [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-3 (plus pending-approval/unpinned notes); user-facing entry point |
 | [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, Sprint 1 design snapshot | **Stale snapshot 2026-12-22** at “Sprint 1 + GUI”; see §1.3. Do not use its status lists as current Phase 1-3 truth. |
 | [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; updated for Phase 3 with explicit Partial notes for human-approval/pin blockers. |
-| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-3 (2026-12-27); update with behavior/schema changes |
+| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-3 including opt-in VirusTotal upload (2026-12-28); update with behavior/schema changes |
 | [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; updated for Phase 3 engines, YARA rules, external services, pending pins, guarddog/Scorecard gaps |
 | [`docs/tool-repin-runbook.md`](tool-repin-runbook.md) | Maintainers/operators | Re-pin procedure when a scanner updates | Current; includes pending ClamAV/YARA notes and unsigned-tool `sha256-pin` procedure |
 | [`docs/tool-verification/microsoft-defender.md`](tool-verification/microsoft-defender.md) | Maintainers/auditors | Hand-verification evidence for the pinned Defender build | Update when the pin changes |
@@ -2117,13 +2226,13 @@ where the snapshot is stale.
 | 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | §2.3 “尚未实现” list is outdated for Phases 1-3 |
 | 3 (总体架构与数据流) | Layered architecture, `scan`/`download` flows | §3, §4, §5.1–§5.2 | Stale baseline: lacks worker, provenance, archives, auto `artifact` plugin, TOCTOU, package/repo flows |
 | 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Add schema v2, `children`, expectations/signature, `PluginRun` worker fields, package/repository subjects |
-| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | Plugin table incomplete (missing `artifact`/`archive`, engines, MalwareBazaar, OSV, package/repo plugins); execution classes/worker absent in snapshot |
+| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | Plugin table incomplete (missing `artifact`/`archive`, engines, MalwareBazaar, OSV, package/repo plugins); execution classes/worker absent in snapshot; opt-in upload (`--upload-to-virustotal`, GUI checkbox) absent in snapshot |
 | 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Still Authenticode-only nine-check description; generalized methods, pending ClamAV/YARA weak pins and worker gating are current |
 | 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Mostly current; keep the note that scanning a quarantine file directly does not read the download sidecar |
 | 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | Add archive config section and schema v2 details if absent |
-| 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Commands gained Phase 2/3 flags, `vet package`/`vet repo`; GUI gained options (including Refresh cached lookups), package/repo, cancel and approval dialog |
+| 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Commands gained Phase 2/3 flags, `vet package`/`vet repo`; GUI gained options (including Refresh cached lookups and opt-in Upload missing files to VirusTotal), package/repo, cancel and approval dialog |
 | 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Good operational workflow; note current coverage/limit caveats and pending ClamAV/YARA pins |
-| 11 (命令参考) | CLI reference | §6.12 | Add expectation flags, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `vet package`/`vet repo`, `--force` semantics as needed |
+| 11 (命令参考) | CLI reference | §6.12 | Add expectation flags, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `vet package`/`vet repo`, `--force` semantics as needed |
 | 12 (退出码、stdout/stderr、脚本) | Exit codes and scripting | §6.12, §5.1 | 0/1/2/3 semantics unchanged; usage errors are remapped to 3 |
 | 13 (SQLite 存储与审计记录) | SQLite schema and audit | §6.10, §7.3 | Snapshot predates schema v2 (`children_json`, `verification_method` migration), generic provider cache keys and package/repository subject JSON |
 | 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Snapshot says archives are not unpacked and omits worker/detached-verifier residuals, external lookup disclosure/confidential mode, pending ClamAV/YARA pins, unpinned guarddog and package/repo no-execution guarantees |

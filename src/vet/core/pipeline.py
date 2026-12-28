@@ -19,6 +19,9 @@ Boundaries enforced here:
     external plugin and after the plugin loop; if the bytes change, all
     findings, plugin runs and children are discarded and the result is a
     single INCOMPLETE ``integrity`` finding (REVIEW, never PASS).
+  * External lookups stay hash-only by default. A VirusTotal upload only
+    happens when the caller explicitly opts in per scan
+    (``upload_to_virustotal=True``), and never for confidential artifacts.
 """
 
 from __future__ import annotations
@@ -109,6 +112,7 @@ class ScanEngine:
         expectation: ProvenanceExpectation | None = None,
         confidential: bool | None = None,
         refresh_lookups: bool = False,
+        upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Report:
         """Scan a local file read-only (never copied, moved or executed unless snapshot).
@@ -120,6 +124,10 @@ class ScanEngine:
         external lookup plugin and records the skip as INCOMPLETE.
         ``refresh_lookups=True`` clears cached results for the selected
         external lookup plugins before scanning (never for confidential scans).
+        ``upload_to_virustotal=True`` is the explicit per-scan opt-in that lets
+        the VirusTotal plugin upload a non-confidential file after a confirmed
+        no-record (404) answer; it is off by default and always ignored for
+        confidential scans.
         """
         artifact = build_local_artifact(path)
         if expectation is not None:
@@ -142,6 +150,7 @@ class ScanEngine:
             artifact,
             plugin_names,
             refresh_lookups=refresh_lookups,
+            upload_to_virustotal=upload_to_virustotal,
             cancel_event=cancel_event,
         )
 
@@ -151,6 +160,7 @@ class ScanEngine:
         plugin_names: Sequence[str] | None = None,
         *,
         refresh_lookups: bool = False,
+        upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Report:
         """Run the selected plugins on an artifact, evaluate it and persist the report."""
@@ -159,7 +169,29 @@ class ScanEngine:
             and not artifact.confidential
         ):
             artifact = replace(artifact, confidential=True)
-        plugins = list(build_plugins(self.config, self.db, plugin_names))
+        effective_upload = bool(upload_to_virustotal)
+        if effective_upload and artifact.confidential:
+            # Confidential scans never contact external lookup services, so an
+            # upload opt-in cannot apply to them.
+            logger.info(
+                "scan upload to virustotal skipped: artifact is confidential "
+                "(external lookups disabled)"
+            )
+            effective_upload = False
+        plugins = list(
+            build_plugins(
+                self.config,
+                self.db,
+                plugin_names,
+                upload_to_virustotal=effective_upload,
+            )
+        )
+        if effective_upload and not any(
+            plugin.metadata.name == "virustotal" for plugin in plugins
+        ):
+            logger.info(
+                "scan upload to virustotal requested but the virustotal plugin is not selected"
+            )
         if refresh_lookups:
             if artifact.confidential:
                 logger.info("scan refresh lookups skipped: artifact is confidential")
@@ -645,6 +677,9 @@ class ScanEngine:
                 ]
             else:
                 try:
+                    # Long-running in-process plugins (for example VirusTotal
+                    # upload polling) can observe scan cancellation.
+                    plugin.bind_cancel_event(cancel_event)
                     # Deep-copy at the boundary: the pipeline owns the findings it
                     # evaluates and stores, so a plugin cannot mutate them later.
                     findings = [copy.deepcopy(finding) for finding in plugin.run(artifact)]
@@ -659,6 +694,8 @@ class ScanEngine:
                             evidence=f"{type(exc).__name__}: {exc}",
                         )
                     ]
+                finally:
+                    plugin.bind_cancel_event(None)
                 if not findings:
                     findings = [
                         Finding(

@@ -420,9 +420,20 @@ def test_scan_with_virustotal_weak_signal_is_review(runner, tmp_path, sample_fil
 
 def test_scan_with_virustotal_not_found_is_review_incomplete(runner, tmp_path, sample_file, monkeypatch):
     config = vt_config(tmp_path)
-    calls = install_vt_transport(
-        monkeypatch, lambda request: httpx.Response(404, json={"error": {"code": "NotFoundError"}})
-    )
+    sample_sha = hash_file(sample_file).sha256
+
+    def not_found(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={
+                "error": {
+                    "code": "NotFoundError",
+                    "message": f'File "{sample_sha}" not found',
+                }
+            },
+        )
+
+    calls = install_vt_transport(monkeypatch, not_found)
     result = invoke(runner, config, "scan", str(sample_file), "--format", "json")
     assert result.exit_code == 1, result.output
     data = json.loads(result.stdout)
@@ -431,6 +442,9 @@ def test_scan_with_virustotal_not_found_is_review_incomplete(runner, tmp_path, s
     finding = data["findings"][0]
     assert finding["status"] == "incomplete"
     assert "No VirusTotal record" in finding["title"]
+    assert finding["details"]["queried_sha256"] == sample_sha
+    assert finding["details"]["http_status"] == 404
+    assert finding["details"]["provider_error_code"] == "NotFoundError"
     assert "api key" not in result.output.lower()
 
     cached = invoke(runner, config, "scan", str(sample_file), "--format", "json")
@@ -449,7 +463,15 @@ def test_scan_refresh_lookups_bypasses_cached_negative_result(
     def handler(request: httpx.Request) -> httpx.Response:
         request_count["value"] += 1
         if request_count["value"] == 1:
-            return httpx.Response(404, json={"error": {"code": "NotFoundError"}})
+            return httpx.Response(
+                404,
+                json={
+                    "error": {
+                        "code": "NotFoundError",
+                        "message": f'File "{sample_sha}" not found',
+                    }
+                },
+            )
         return httpx.Response(200, json=vt_response(sha256=sample_sha))
 
     calls = install_vt_transport(monkeypatch, handler)
@@ -458,6 +480,8 @@ def test_scan_refresh_lookups_bypasses_cached_negative_result(
     first_finding = json.loads(first.stdout)["findings"][0]
     assert "No VirusTotal record" in first_finding["title"]
     assert first_finding["details"]["cached"] is False
+    assert "fresh lookup" in first_finding["evidence"]
+    assert "same SHA-256" in first_finding["evidence"]
     assert "--refresh-lookups" in first_finding["evidence"]
 
     cached = invoke(runner, config, "scan", str(sample_file), "--format", "json")
@@ -514,3 +538,249 @@ def test_scan_with_virustotal_failures_is_review_incomplete(runner, tmp_path, sa
     assert data["complete"] is False
     assert data["findings"][0]["status"] == "incomplete"
     assert str(status) in data["findings"][0]["title"]
+
+
+# --------------------------------------------- opt-in VirusTotal upload flow
+def vt_upload_config(tmp_path: Path) -> Path:
+    return write_config(
+        tmp_path,
+        {
+            "virustotal": {
+                "enabled": True,
+                "api_key": "test-key",
+                "min_interval_seconds": 0,
+                "cache_ttl_seconds": 3600,
+                "not_found_cache_ttl_seconds": 600,
+                "upload_poll_interval_seconds": 0,
+                "upload_poll_timeout_seconds": 5,
+                "upload_max_file_size_mb": 650,
+            }
+        },
+    )
+
+
+def vt_not_found(sha256: str) -> httpx.Response:
+    return httpx.Response(
+        404,
+        json={
+            "error": {
+                "code": "NotFoundError",
+                "message": f'File "{sha256}" not found',
+            }
+        },
+    )
+
+
+def vt_completed_analysis(analysis_id: str = "analysis-cli") -> dict:
+    return {
+        "data": {
+            "type": "analysis",
+            "id": analysis_id,
+            "attributes": {
+                "status": "completed",
+                "stats": {
+                    "malicious": 0,
+                    "suspicious": 0,
+                    "undetected": 5,
+                    "harmless": 60,
+                    "timeout": 0,
+                    "confirmed-timeout": 0,
+                    "failure": 0,
+                    "type-unsupported": 1,
+                },
+                "results": {},
+            },
+        }
+    }
+
+
+def test_scan_with_upload_to_virustotal_uploads_after_confirmed_404(
+    runner, tmp_path, sample_file, monkeypatch
+):
+    config = vt_upload_config(tmp_path)
+    sample_sha = hash_file(sample_file).sha256
+    sample_bytes = sample_file.read_bytes()
+    state = {"file_gets": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST":
+            assert url == "https://www.virustotal.com/api/v3/files"
+            assert request.headers["x-apikey"] == "test-key"
+            assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+            assert sample_bytes in request.content
+            return httpx.Response(
+                200, json={"data": {"type": "analysis", "id": "analysis-cli"}}
+            )
+        if url.endswith("/analyses/analysis-cli"):
+            assert request.headers["x-apikey"] == "test-key"
+            return httpx.Response(200, json=vt_completed_analysis())
+        assert url == f"https://www.virustotal.com/api/v3/files/{sample_sha}"
+        state["file_gets"] += 1
+        if state["file_gets"] == 1:
+            return vt_not_found(sample_sha)
+        return httpx.Response(200, json=vt_response(sha256=sample_sha))
+
+    calls = install_vt_transport(monkeypatch, handler)
+    result = invoke(
+        runner,
+        config,
+        "scan",
+        str(sample_file),
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["verdict"] == "PASS"
+    assert data["complete"] is True
+    finding = data["findings"][0]
+    assert finding["check"] == "virustotal"
+    assert finding["status"] == "complete"
+    assert finding["details"]["uploaded_by_vet"] is True
+    assert finding["details"]["analysis_id"] == "analysis-cli"
+    assert finding["details"]["analysis_attempts"] == 1
+    assert finding["details"]["lookup_http_status"] == 404
+    assert finding["details"]["upload_endpoint"] == "files"
+    assert "VET uploaded this file to VirusTotal" in finding["evidence"]
+    assert "test-key" not in result.stdout
+    assert "test-key" not in result.stderr
+    assert [request.method for request in calls] == ["GET", "POST", "GET", "GET"]
+
+    stored = db_for(config).get_report(data["scan_id"])
+    assert stored is not None
+    assert stored.findings[0].details["uploaded_by_vet"] is True
+    assert stored.findings[0].details["analysis_id"] == "analysis-cli"
+
+    # A later plain scan reuses the cached uploaded report without new traffic.
+    plain = invoke(runner, config, "scan", str(sample_file), "--format", "json")
+    assert plain.exit_code == 0, plain.output
+    plain_finding = json.loads(plain.stdout)["findings"][0]
+    assert plain_finding["details"]["cached"] is True
+    assert plain_finding["details"]["uploaded_by_vet"] is True
+    assert "cached report came from a VirusTotal upload" in plain_finding["evidence"]
+    assert len(calls) == 4
+
+
+def test_scan_without_upload_flag_never_uploads_and_optin_bypasses_cached_negative(
+    runner, tmp_path, sample_file, monkeypatch
+):
+    config = vt_upload_config(tmp_path)
+    sample_sha = hash_file(sample_file).sha256
+    state = {"uploads": 0, "analysis_complete": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "POST":
+            state["uploads"] += 1
+            return httpx.Response(
+                200, json={"data": {"type": "analysis", "id": "analysis-cli"}}
+            )
+        if "/analyses/" in url:
+            state["analysis_complete"] = True
+            return httpx.Response(200, json=vt_completed_analysis())
+        assert url == f"https://www.virustotal.com/api/v3/files/{sample_sha}"
+        if state["analysis_complete"]:
+            return httpx.Response(200, json=vt_response(sha256=sample_sha))
+        return vt_not_found(sample_sha)
+
+    calls = install_vt_transport(monkeypatch, handler)
+    default = invoke(runner, config, "scan", str(sample_file), "--format", "json")
+    assert default.exit_code == 1, default.output
+    default_data = json.loads(default.stdout)
+    assert default_data["verdict"] == "REVIEW"
+    assert default_data["complete"] is False
+    default_finding = default_data["findings"][0]
+    assert default_finding["title"] == "No VirusTotal record for this hash"
+    assert "uploaded_by_vet" not in default_finding["details"]
+    assert "--upload-to-virustotal" in default_finding["evidence"]
+    assert "Upload missing files to VirusTotal" in default_finding["evidence"]
+    assert state["uploads"] == 0
+    assert [request.method for request in calls] == ["GET"]
+
+    opted_in = invoke(
+        runner,
+        config,
+        "scan",
+        str(sample_file),
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert opted_in.exit_code == 0, opted_in.output
+    opted_data = json.loads(opted_in.stdout)
+    assert opted_data["verdict"] == "PASS"
+    assert opted_data["complete"] is True
+    opted_finding = opted_data["findings"][0]
+    assert opted_finding["details"]["uploaded_by_vet"] is True
+    assert opted_finding["details"]["cached"] is False
+    assert opted_finding["details"]["analysis_id"] == "analysis-cli"
+    assert state["uploads"] == 1
+    # First default lookup, then the opted-in fresh lookup + upload + poll +
+    # final report fetch (the cached negative was bypassed, not reused).
+    assert [request.method for request in calls] == ["GET", "GET", "POST", "GET", "GET"]
+    assert "test-key" not in opted_in.stdout
+
+    cached = invoke(runner, config, "scan", str(sample_file), "--format", "json")
+    assert cached.exit_code == 0, cached.output
+    assert json.loads(cached.stdout)["findings"][0]["details"]["cached"] is True
+    assert len(calls) == 5
+    assert state["uploads"] == 1
+
+
+def test_scan_confidential_never_uploads_even_with_flag(
+    runner, tmp_path, sample_file, monkeypatch
+):
+    config = vt_upload_config(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"no external request expected, got {request.method} {request.url}")
+
+    calls = install_vt_transport(monkeypatch, handler)
+    result = invoke(
+        runner,
+        config,
+        "scan",
+        str(sample_file),
+        "--confidential",
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert result.exit_code == 1, result.output
+    assert calls == []
+    data = json.loads(result.stdout)
+    assert data["verdict"] == "REVIEW"
+    assert data["complete"] is False
+    finding = data["findings"][0]
+    assert finding["check"] == "virustotal"
+    assert finding["status"] == "incomplete"
+    assert finding["title"] == "External lookup skipped: virustotal"
+    assert finding["details"]["confidential"] is True
+    assert "test-key" not in result.output
+    log_text = (tmp_path / "state" / "vet.log").read_text(encoding="utf-8")
+    assert "scan upload to virustotal skipped: artifact is confidential" in log_text
+    assert "test-key" not in log_text
+
+
+def test_scan_upload_flag_without_virustotal_plugin_is_ignored(
+    runner, app_config, sample_file
+):
+    result = invoke(
+        runner,
+        app_config,
+        "scan",
+        str(sample_file),
+        "--plugin",
+        "dummy",
+        "--upload-to-virustotal",
+        "--format",
+        "json",
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["verdict"] == "PASS"
+    assert [run["name"] for run in data["plugins"]] == ["dummy"]
+    log_text = (app_config.parent / "state" / "vet.log").read_text(encoding="utf-8")
+    assert "upload to virustotal requested but the virustotal plugin is not selected" in log_text

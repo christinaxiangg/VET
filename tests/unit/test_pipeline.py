@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import re
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from helpers import make_finding, write_config
+from helpers import make_artifact, make_finding, write_config
 from vet.core.config import load_config
 from vet.core.errors import UnknownPluginError
 from vet.core.models import CheckStatus, Finding, Severity, Verdict
@@ -67,7 +69,10 @@ def tool_result(*, trusted: bool, version: str | None = "4.18.26110.10") -> Tool
 
 
 def use_plugins(monkeypatch, *plugins: ScannerPlugin) -> None:
-    monkeypatch.setattr("vet.core.pipeline.build_plugins", lambda config, db, names: list(plugins))
+    monkeypatch.setattr(
+        "vet.core.pipeline.build_plugins",
+        lambda config, db, names, **kwargs: list(plugins),
+    )
 
 
 def test_dummy_scan_is_pass_complete_and_persisted(tmp_path, sample_file):
@@ -139,6 +144,79 @@ def test_refresh_lookups_clears_only_selected_external_results(tmp_path, sample_
         sample_file, ["virustotal"], confidential=True, refresh_lookups=True
     )
     assert engine.db.cache_get("virustotal", result_key) == {"found": False}
+
+
+def test_upload_to_virustotal_is_forwarded_except_for_confidential(
+    tmp_path, sample_file, monkeypatch
+):
+    captured: list[bool | None] = []
+    plugin = FakePlugin(
+        PluginMetadata(name="virustotal", version="1.0", description="capture"),
+    )
+
+    def fake_build_plugins(config, db, names, **kwargs):
+        captured.append(kwargs.get("upload_to_virustotal"))
+        return [plugin]
+
+    monkeypatch.setattr("vet.core.pipeline.build_plugins", fake_build_plugins)
+    engine = make_engine(tmp_path)
+
+    engine.scan_path(sample_file, ["virustotal"], upload_to_virustotal=True)
+    assert captured[-1] is True
+
+    engine.scan_path(sample_file, ["virustotal"])
+    assert captured[-1] is False
+
+    engine.scan_path(
+        sample_file, ["virustotal"], confidential=True, upload_to_virustotal=True
+    )
+    assert captured[-1] is False
+
+    engine.scan_artifact(
+        make_artifact(), ["virustotal"], upload_to_virustotal=True
+    )
+    assert captured[-1] is True
+
+    engine.scan_artifact(
+        replace(make_artifact(), confidential=True),
+        ["virustotal"],
+        upload_to_virustotal=True,
+    )
+    assert captured[-1] is False
+
+
+def test_pipeline_binds_cancel_event_while_external_plugin_runs(
+    tmp_path, sample_file, monkeypatch
+):
+    cancel = threading.Event()
+    observed: list[threading.Event | None] = []
+
+    class CancelAwarePlugin(FakePlugin):
+        def __init__(self):
+            super().__init__(
+                PluginMetadata(name="virustotal", version="1.0", description="cancel")
+            )
+            self.bound: threading.Event | None = None
+
+        def bind_cancel_event(self, cancel_event: threading.Event | None) -> None:
+            self.bound = cancel_event
+
+        def run(self, artifact):
+            observed.append(self.bound)
+            return super().run(artifact)
+
+    plugin = CancelAwarePlugin()
+    use_plugins(monkeypatch, plugin)
+    engine = make_engine(tmp_path)
+
+    engine.scan_path(
+        sample_file,
+        ["virustotal"],
+        upload_to_virustotal=True,
+        cancel_event=cancel,
+    )
+    assert observed == [cancel]
+    assert plugin.bound is None
 
 
 def test_unknown_plugin_name_is_rejected(tmp_path, sample_file):

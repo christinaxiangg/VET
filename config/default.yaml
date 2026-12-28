@@ -52,6 +52,11 @@ virustotal:
   # The free public API allows 4 requests per minute, so vet spaces requests
   # at least this many seconds apart. Set to 0 to disable local throttling.
   min_interval_seconds: 15
+  # Opt-in upload tuning. Uploading only happens when a scan explicitly asks
+  # for it (--upload-to-virustotal or the GUI checkbox); it is never a default.
+  upload_poll_interval_seconds: 20   # wait between analysis status polls
+  upload_poll_timeout_seconds: 300   # give up (INCOMPLETE) after this long
+  upload_max_file_size_mb: 650       # VirusTotal's upload size limit
 
 malwarebazaar:
   enabled: true

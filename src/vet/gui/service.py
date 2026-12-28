@@ -103,24 +103,28 @@ class GuiScanService:
         confidential: bool | None = None,
         scan_archives: bool = False,
         refresh_lookups: bool = False,
+        upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Run the same steps as ``vet scan`` and return the stored outcome.
 
         Config is loaded on every scan so edits to the YAML file take effect the
         next time a file is dropped. Environment variables are process-wide and
-        therefore need a restart after they change.
+        therefore need a restart after they change. ``upload_to_virustotal`` is
+        the explicit per-scan opt-in for uploading missing files to VirusTotal;
+        it is off by default and ignored for confidential scans.
         """
         config = load_config(self.config_path)
         setup_logging(config.logging.level, config.logging.file)
         logger.info(
             "GUI scan requested target=local path=%s plugins=%s confidential=%s archives=%s "
-            "refresh=%s",
+            "refresh=%s upload=%s",
             Path(path).name or path,
             list(plugin_names) if plugin_names else "default",
             confidential if confidential is not None else "config",
             scan_archives,
             refresh_lookups,
+            upload_to_virustotal,
         )
         # Validate the local target before opening the database so a missing
         # file or folder never leaves an empty state database behind.
@@ -145,6 +149,7 @@ class GuiScanService:
                 confidential=confidential,
                 scan_archives=scan_archives,
                 refresh_lookups=refresh_lookups,
+                upload_to_virustotal=upload_to_virustotal,
                 cancel_event=cancel_event,
             )
         except VetError as exc:
@@ -162,16 +167,19 @@ class GuiScanService:
         confidential: bool | None = None,
         scan_archives: bool = False,
         refresh_lookups: bool = False,
+        upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Fetch and statically scan one PyPI/npm package (never installs or runs it)."""
         config, db = self._bootstrap()
         logger.info(
-            "GUI scan requested target=package registry=%s name=%s version=%s refresh=%s",
+            "GUI scan requested target=package registry=%s name=%s version=%s refresh=%s "
+            "upload=%s",
             registry,
             name,
             version or "latest",
             refresh_lookups,
+            upload_to_virustotal,
         )
         try:
             report = scan_package(
@@ -184,6 +192,7 @@ class GuiScanService:
                 confidential=confidential,
                 scan_archives=scan_archives,
                 refresh_lookups=refresh_lookups,
+                upload_to_virustotal=upload_to_virustotal,
                 cancel_event=cancel_event,
             )
         except VetError as exc:
@@ -206,15 +215,17 @@ class GuiScanService:
         confidential: bool | None = None,
         scan_archives: bool = False,
         refresh_lookups: bool = False,
+        upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> ScanOutcome:
         """Fetch and statically scan one GitHub repository snapshot."""
         config, db = self._bootstrap()
         logger.info(
-            "GUI scan requested target=repo url=%s ref=%s refresh=%s",
+            "GUI scan requested target=repo url=%s ref=%s refresh=%s upload=%s",
             url,
             ref or "default",
             refresh_lookups,
+            upload_to_virustotal,
         )
         try:
             report = scan_repo(
@@ -226,6 +237,7 @@ class GuiScanService:
                 confidential=confidential,
                 scan_archives=scan_archives,
                 refresh_lookups=refresh_lookups,
+                upload_to_virustotal=upload_to_virustotal,
                 cancel_event=cancel_event,
             )
         except VetError as exc:

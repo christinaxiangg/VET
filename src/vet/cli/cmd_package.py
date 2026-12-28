@@ -17,6 +17,12 @@ _PLUGIN_HELP = (
     "(virustotal, malwarebazaar, package_provenance, typosquat, osv)."
 )
 
+_UPLOAD_HELP = (
+    "Opt-in: when VirusTotal has no record of the file's SHA-256 (confirmed 404), upload "
+    "the file to VirusTotal, wait for the analysis and report the result. Uploaded files "
+    "are added to VirusTotal's dataset. Off by default; never used for confidential scans."
+)
+
 
 def package(
     ctx: typer.Context,
@@ -47,6 +53,11 @@ def package(
             "results (rate limits still apply; ignored for confidential scans)."
         ),
     ),
+    upload_to_virustotal: bool = typer.Option(
+        False,
+        "--upload-to-virustotal",
+        help=_UPLOAD_HELP,
+    ),
     output_format: str = typer.Option(
         "terminal", "--format", "-f", help="Report format: terminal, json or html."
     ),
@@ -69,6 +80,7 @@ def package(
             scan_archives=scan_archives,
             confidential=confidential or None,
             refresh_lookups=refresh_lookups,
+            upload_to_virustotal=upload_to_virustotal,
             expectation=expectation,
         )
         approval = state.db.get_latest_approval(report.artifact.sha256)

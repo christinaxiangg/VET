@@ -111,7 +111,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         prog="vet-gui",
         description=(
             "Open the vet desktop window. Drop a local file onto it to scan it read-only; "
-            "nothing is executed, installed, or uploaded."
+            "nothing is executed or installed, and file bytes are only sent to VirusTotal "
+            "when the opt-in upload option is ticked."
         ),
     )
     parser.add_argument("target", nargs="?", help="Optional local file to scan on startup.")
