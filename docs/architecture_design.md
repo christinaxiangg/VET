@@ -8,8 +8,10 @@
 > **Baseline.** `vet 0.1.0`, 2026-12-28. Phases 0-3 of the revised plan are
 > implemented; Phase 3's two-engine EICAR gate is blocked on human approval of
 > the ClamAV/YARA weak `sha256-pin` entries, and the optional `guarddog` binary
-> is not yet pinned. Later phases and unbuilt parts are marked **Partial** or
-> **Planned**.
+> is not yet pinned. Runtime/dev/GUI/build dependencies are hash-pinned in
+> `requirements.lock`, and quarantine plus SQLite state/database files are
+> owner-only permission-hardened on every open. Later phases and unbuilt parts
+> are marked **Partial** or **Planned**.
 >
 > **Primary references.** Requirement plan:
 > [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md).
@@ -52,35 +54,19 @@ records the difference instead of hiding it.
 
 The Chinese guide
 [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)
-is a usage and operations snapshot dated **2026-12-22**, written at the
-**“Sprint 1 + desktop GUI”** baseline. It predates the Phase 1, Phase 2 and
-Phase 3 work now in the tree. In particular:
+is synchronized with the **2026-12-28** baseline. It now covers Phases 0-3
+plus the later cross-cutting work: all 14 registered plugins and execution
+classes, the external worker boundary, provenance expectations and artifact
+verification, safe archive recursion, TOCTOU re-hashing/snapshots, package and
+repository intake, generalized `tools.lock` methods and the trusted
+Defender/pending ClamAV/YARA entries, opt-in VirusTotal upload and confidential
+mode, lookup refresh, report schema v2, CLI/GUI command and option changes,
+`requirements.lock` installation, and SQLite/quarantine permission hardening.
 
-- its §2.3 still lists archive expansion and artifact
-  Authenticode/checksum/detached-signature verification as “尚未实现”;
-- its §3 and §5 module/plugin tables list only `dummy` and `virustotal`, and
-  do not describe the `artifact`, `archive`, external-engine (`defender`,
-  `clamav`, `yara`, `guarddog`), reputation (`malwarebazaar`, `osv`) or
-  package/repository (`package_provenance`, `repo_provenance`, `typosquat`,
-  `scorecard`) plugins, the external worker, provenance expectations, TOCTOU
-  re-hashing or recursive archive children;
-- its §6 describes the original Authenticode-only, nine-check tool pin,
-  while the verifier now also supports `sha256-pin`, `gpg`, `minisign` and
-  `cosign` methods on the same `tools.lock` version 1 file, and the lockfile
-  now has trusted Defender plus pending (unsigned weak `sha256-pin`) ClamAV
-  and YARA entries;
-- its command reference and GUI description lack `vet package`, `vet repo`,
-  `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, plugin
-  selection for local engines, GUI package/repo inputs, cancel/progress,
-  scanner notices and the explicit GUI approval dialog;
-- parts of §4, §13 and §14 predate report schema v2, package/repository
-  subject sections and the Phase 1/2/3 behavior.
-
-The guide's installation, command, exit-code and operational advice remains
-useful. For implementation status, prefer this document, the README, the
-TCB document, the plan, and finally the code/tests. **This document does not
-edit the Chinese guide**; bringing that guide forward is a separate
-documentation task.
+The guide is the detailed Chinese usage and operations companion; this
+document, the README, the TCB, the requirement plan and the code/tests remain
+the authority for implementation status. When behavior changes, update all of
+them as described in §13.3 rather than leaving the guide as a dated snapshot.
 
 ### 1.4 The system in one paragraph
 
@@ -138,7 +124,7 @@ proof of benign behavior.
 | **Core owns the verdict and storage** | Only `ScanEngine` builds `Report` and calls `Database.save_report`; only `evaluate()` decides the verdict. Plugins return `list[Finding]` and at most receive an `Artifact` plus a namespaced `PluginCache`. | `core/pipeline.py`, `core/risk.py`, `storage/db.py`, `scanners/base.py` | Built-in plugins are first-party code and part of the TCB; third-party in-process plugin loading is disabled in code. |
 | **Trust is explicit, never popularity** | Tools are trusted only when every `tools.lock` check passes. Human expectations come from CLI flags or a YAML manifest and are recorded with their source. A release-page URL is evidence only and is never fetched or treated as proof. | `trust/lockfile.py`, `trust/verifier.py`, `intake/expectations.py`, `scanners/artifact.py` | `tools.lock`, config and local state are trusted configuration; a same-user attacker can edit them (see §9). |
 | **Identity is the exact SHA-256** | Artifacts, quarantine files, approval rows, cache keys and tool pins are keyed or compared by SHA-256, using `hmac.compare_digest` for pin/checksum comparisons where applicable. Filenames are display-only. | `intake/hashing.py`, `intake/quarantine.py`, `core/pipeline.py`, `cli/cmd_approve.py`, `trust/verifier.py` | SHA-256 proves byte identity, not safety. |
-| **Least privilege** | Runs as a normal user; quarantine root is ACL-hardened with `icacls` on Windows (inheritance removed, current user only) and `0700` on POSIX; worker gets an allowlisted environment and fresh temporary cwd; no database path or API key enters the worker. | `intake/quarantine.py`, `scanners/worker.py`, `core/config.py` | The worker runs as the same user; process isolation is not an OS sandbox. |
+| **Least privilege** | Runs as a normal user; shared `core/permissions.py` removes inherited ACLs via `icacls` and rejects inherited `(I)` entries on Windows, or enforces `0700`/`0600` with no group/world bits on POSIX. Used for quarantine directories, dedicated `.vet` state directories, and database files plus `-wal`/`-shm`/`-journal` sidecars (shared-directory DBs harden only the DB files); hardening failures become `QuarantineError`/`StorageError`. Worker gets an allowlisted environment and fresh temporary cwd; no database path or API key enters the worker. | `core/permissions.py`, `intake/quarantine.py`, `storage/db.py`, `scanners/worker.py`, `core/config.py` | The worker runs as the same user; process isolation is not an OS sandbox. Owner-only state permissions do not protect against a same-user attacker. |
 | **Record evidence** | Findings carry severity, status, title, evidence and structured `details`; `PluginRun` records version/tool/timing; `tool_verifications` records each pin check; downloads keep redirect chain and provenance; reports are versioned. | `core/models.py`, `core/pipeline.py`, `storage/db.py`, `reporting/*` | SQLite and quarantine metadata are not cryptographically tamper-evident. |
 | **Operational errors are distinct from verdicts** | Expected `VetError` failures produce a clean stderr message and exit 3; unexpected exceptions are allowed to surface as bugs. Usage errors are remapped to exit 3 so they cannot be mistaken for `REJECT`. | `core/errors.py`, `cli/output.py`, `cli/main.py` | In scan-like commands, an operational error means no saved report from that run. |
 
@@ -255,7 +241,7 @@ weighted policy are tracked in §11.
 | Pinned external tools (local engines and guarddog adapter) | Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe`; `guarddog` registered but unpinned. | Not trusted by default; must verify against `tools.lock` before the worker starts. Defender is trusted; ClamAV/YARA are explicit weak `sha256-pin` entries pending human approval; guarddog is unpinned/pending. |
 | YARA ruleset manifest (`rules/yara/manifest.yaml`) | Pins the vendored `signature-base` rule files and provenance. | Trusted repository configuration reviewed like code; hashes, non-empty set and age limit are verified by core preflight and the worker; failures are INCOMPLETE. |
 | Detached-signature verifiers | `gpg`, `minisign` or `cosign` checking artifact signatures. | Currently resolved from `PATH`; trusted local executables, not yet pinned or worker-routed. |
-| Local state (`vet.db`, quarantine, logs, `tools.lock`, config, `.venv`) | Persistence, configuration and trust anchors. | Protected by same-user OS permissions; not tamper-evident against a same-user attacker. |
+| Local state (`vet.db`, quarantine, logs, `tools.lock`, config, `.venv`) | Persistence, configuration and trust anchors. | Quarantine and dedicated `.vet` state directories plus database files/sidecars are owner-only permission-hardened via `core/permissions.py` (shared-directory databases harden only DB files); still not tamper-evident against a same-user attacker. |
 | Desktop browser | Opens a locally written HTML report. | The HTML is self-contained, escaped, script-free and makes no external requests. |
 
 ### 3.2 Context diagram
@@ -299,7 +285,7 @@ weighted policy are tracked in §11.
 | Core → detached verifier | Artifact path, signature path, expected identity/issuer, verifier subprocess. | Explicit argv, timeout, no keyserver lookup; exact identity comparison; `valid`, `invalid`, `identity_mismatch` and `unavailable` mapped separately. | `gpg`/`minisign`/`cosign` come from `PATH`, are not pinned in `tools.lock`, are not worker-routed and inherit the process environment/local keyring. |
 | Finding text → terminal/JSON/HTML | Dynamic names, URLs, evidence, details, error text. | Terminal uses `rich.text.Text` for dynamic values; HTML escapes every value with `html.escape(..., quote=True)`, has inline CSS, no scripts and no external resource loads; JSON uses standard serialization. | Download/VT code redacts URL secrets and API keys; quarantine paths, URL hosts/paths and other metadata can still appear in logs and reports. |
 | User → approval | A SHA-256, note, optional `--force` (CLI) or note + confirmation + explicit force checkbox (GUI). | Shared `core.approval.record_approval` service: full 64-hex SHA-256 required; non-empty note; latest scan for the hash must exist; REJECT refused unless forced; verdict never changes; warning when latest verdict is not PASS. | No authentication of the approver and no database write protection; `--force` deliberately permits a documented override. |
-| Core → SQLite and local files | Reports, findings, approvals, caches, tool checks, quarantine files, logs. | Per-operation short-lived connections, foreign keys, busy timeout, transactions, `StorageError` translation. | SQLite is not tamper-evident or signed; same-user editing is possible. |
+| Core → SQLite and local files | Reports, findings, approvals, caches, tool checks, quarantine files, logs. | Per-operation short-lived connections, foreign keys, busy timeout, transactions, `StorageError` translation; `Database.initialize()` re-hardens dedicated state directories and every existing DB file/sidecar via `core/permissions.py` (owner-only ACL / `0700`–`0600`; shared-dir DB only files; failure aborts with `StorageError`); quarantine uses the same helper for its root. | SQLite is not tamper-evident or signed; owner-only permissions protect against other local accounts, not same-user editing; shared directories keep their parent ACL/mode. |
 
 ## 4. Layered architecture and code map
 
@@ -357,6 +343,7 @@ dependency leak.
 | `src/vet/gui/service.py`, `presentation.py` | Reuses the shared core workflow on a worker thread; pure display helpers with no Tk imports. | `GuiScanService.scan`, `.scan_package`, `.scan_repo`, `.approve`, `ScanOutcome.write_html`, `choose_drop_target`, `scanner_notices`, `scanner_run_text`, `subject_rows`, `signature_text`, `archive_children`, `verdict_*` helpers |
 | `src/vet/core/models.py` | Immutable data model, JSON round-trips, UTC timestamp helpers, typed package/repository subjects and signature records. | `Artifact`, `Finding`, `PluginRun`, `Report`, `Approval`, `PackageSubject`, `RepoSubject`, `Severity`, `CheckStatus`, `Verdict`, `to_iso`, `from_iso` |
 | `src/vet/core/config.py`, `logging.py`, `errors.py` | Strict YAML/env configuration (external lookups, engines, package/repo, guarddog, privacy, tools); rotating `vet.*` log setup; user-facing error hierarchy. | `load_config`, `Config.redacted`, `setup_logging`, `VetError` |
+| `src/vet/core/permissions.py` | Shared owner-only permission hardening for state/quarantine directories and files. | `PermissionHardeningError`, `harden_directory`, `harden_file`, `icacls_executable` |
 | `src/vet/core/risk.py` | Deterministic finding-to-verdict rules and reasons. | `evaluate` |
 | `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, preflight, confidential skips, upload-opt-in forwarding (cleared for confidential), cancellation, TOCTOU integrity, archive coordination, report persistence, structured workflow logging. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `_verify_tool`, `new_scan_id` |
 | `src/vet/core/workflow.py`, `approval.py` | Shared CLI/GUI workflows: plugin resolution and local/package/repo scan orchestration (including `refresh_lookups` and `upload_to_virustotal` forwarding); shared human-approval validation and persistence. | `scan_local`, `scan_package`, `scan_repo`, `resolve_scan_plugins`, `record_approval`, `ApprovalOutcome` |
@@ -364,7 +351,7 @@ dependency leak.
 | `src/vet/intake/expectations.py` | Parse CLI expectations and YAML manifests (including `confidential`); validate before any scan/network. | `build_expectation`, `ExpectationError` (defined in `core.errors`) |
 | `src/vet/intake/download.py` | HTTPS-only download, manual redirects, streaming size cap, sanitized failures, quarantine commit. | `download_to_quarantine`, `validate_download_url` |
 | `src/vet/intake/package.py`, `repo.py` | HTTPS package (PyPI/npm) and GitHub repository intake into quarantine; digest/SRI verification, static script/metadata extraction, optional API tokens never logged, missing metadata recorded, nothing executed or installed. | `fetch_package`, `fetch_repo`, `parse_repo_url`, package/repository subject helpers |
-| `src/vet/intake/quarantine.py` | Hardened quarantine layout, atomic commit, sidecars, extraction directories, tree removal. | `Quarantine`, `harden_directory`, `remove_tree` |
+| `src/vet/intake/quarantine.py` | Hardened quarantine layout, atomic commit, sidecars, extraction directories, tree removal; directory hardening delegates to `core.permissions` and wraps failures as `QuarantineError`. | `Quarantine`, `harden_directory`, `remove_tree` |
 | `src/vet/intake/archive.py` | Guarded ZIP/tar extraction and `looks_like_archive`. | `extract_archive`, `looks_like_archive` |
 | `src/vet/scanners/base.py`, `registry.py` | Plugin protocol (including the optional `bind_cancel_event` hook), metadata, trust classes, builder registry, plugin selection, per-scan `upload_to_virustotal` builder option. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
 | `src/vet/scanners/dummy.py`, `virustotal.py`, `artifact.py`, `archive.py` | Baseline built-in plugins (`VirusTotal` includes default hash-only lookup and explicit opt-in upload/poll flow). | `DummyCheck`, `VirusTotalPlugin`, `ArtifactProvenancePlugin`, `ArchivePlugin` |
@@ -373,7 +360,7 @@ dependency leak.
 | `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol (worker module dispatches to `external.ADAPTERS`). | `execute_worker`, `worker_environment`, `_parse_response`, `main` |
 | `src/vet/trust/lockfile.py`, `models.py`, `verifier.py` | Parse/validate `tools.lock`; pin and verification records; single tool-verification path. | `load_lockfile`, `ToolPin`, `TrustManager.verify`, `verify_all` |
 | `src/vet/trust/authenticode.py`, `signatures.py` | Windows Authenticode inspector; GPG/minisign/cosign detached verification. | `inspect_pe_windows`, `verify_detached_signature` |
-| `src/vet/storage/db.py` | SQLite schema v2, idempotent migration, repositories, cache (including result-only refresh), plugin cache handle. | `Database`, `Database.cache_clear_results`, `SqlitePluginCache` |
+| `src/vet/storage/db.py` | SQLite schema v2, idempotent migration, repositories, cache (including result-only refresh), plugin cache handle, state/DB permission hardening on every initialize. | `Database`, `Database.initialize`, `_secure_permissions`, `Database.cache_clear_results`, `SqlitePluginCache` |
 | `src/vet/reporting/serialize.py`, `terminal.py`, `html_report.py` | Schema-v2 JSON, Rich terminal output, self-contained HTML. | `report_to_dict`, `report_to_json`, `render_terminal`, `render_html` |
 
 ### 4.3 Composition and dependency injection
@@ -901,15 +888,17 @@ and provenance sidecar (with the repair behavior in §5.2).
   .extracted/<parent_sha>/<nonce>/  guarded archive extraction
 ```
 
-`ensure()` hardens the root and creates the subdirectories. On Windows,
-`harden_directory` uses `icacls <path> /inheritance:r /grant:r
+`ensure()` hardens the root and creates the subdirectories. The local
+`harden_directory` wrapper delegates to `core.permissions.harden_directory` and
+wraps any `PermissionHardeningError` as `QuarantineError` (no silent fallback).
+On Windows, that helper runs `icacls <path> /inheritance:r /grant:r
 <DOMAIN\USER>:(OI)(CI)F` and verifies that the resulting ACL listing contains
-no inherited `(I)` entries; otherwise it raises `QuarantineError` (no silent
-fallback). On POSIX it uses `chmod 700`. `commit` writes the sidecar via an
-atomic temp-file replace, sets files read-only (`0444` on POSIX) and rolls
-back the committed file if sidecar writing fails. `read_entry` raises
-`QuarantineError` on corrupt metadata; `list_entries` returns newest first;
-`remove_tree` clears read-only flags before deleting extraction trees.
+no inherited `(I)` entries; POSIX directories become `0700` with no group/world
+bits. `commit` writes the sidecar via an atomic temp-file replace, sets files
+read-only (`0444` on POSIX) and rolls back the committed file if sidecar
+writing fails. `read_entry` raises `QuarantineError` on corrupt metadata;
+`list_entries` returns newest first; `remove_tree` clears read-only flags
+before deleting extraction trees.
 
 ### 6.3 Scan engine and plugin orchestration
 
@@ -1426,6 +1415,20 @@ parent directory, opens short-lived connections per operation with
 value/type/key errors into `StorageError` via a decorator. Writes commit or
 roll back explicitly.
 
+Permission hardening: `Database.initialize()` calls `_secure_permissions()`
+after creating/migrating the schema. On every initialize it decides whether
+the database's parent is a dedicated vet state directory (its entries must all
+be the database name, `-wal`/`-shm`/`-journal` sidecars, `logs` or `reports`);
+if so it hardens that directory with `core.permissions.harden_directory`
+(Windows `icacls` inheritance removed, current user only and no inherited
+`(I)` entries; POSIX `0700`). In every case it hardens each existing database
+file and sidecar (`harden_file`: Windows user-only ACL, POSIX `0600`). A
+custom `db_path` in a shared directory therefore hardens only the database
+files and leaves the parent and unrelated files untouched. Hardening failures
+are wrapped as `StorageError("Cannot secure database storage ...")`, so the
+database is never used with weaker permissions. This re-checks replaced or
+re-ACLed files on each open instead of trusting a one-time setup.
+
 | Table | Role | Key columns / notes |
 | --- | --- | --- |
 | `schema_meta` | Schema version marker. | `key`, `value` (`version`) |
@@ -1533,8 +1536,10 @@ Cross-cutting CLI behavior:
   error`. Shell and CI automation should branch on these codes, not parse
   terminal text.
 - Entry points: `vet = vet.cli.main:main`, `vet-gui =
-  vet.gui.__main__:main`; `python -m vet` also works. Dependencies are
-  `typer`, `rich`, `pyyaml` and `httpx`; optional GUI extra `tkinterdnd2`.
+  vet.gui.__main__:main`; `python -m vet` also works. Runtime dependencies are
+  `typer`, `rich`, `pyyaml` and `httpx`; optional GUI extra `tkinterdnd2`;
+  `pyproject.toml` keeps version ranges while `requirements.lock` hash-pins
+  runtime, dev, GUI and the Hatchling build backend for CPython 3.12/Windows.
 
 ### 6.13 Desktop GUI implementation
 
@@ -1688,8 +1693,9 @@ current working directory.
 <root>/
   config/default.yaml                 default config (repo)
   tools.lock                          pinned tool trust file
+  requirements.lock                   hash-pinned Python dependencies (CPython 3.12/Windows)
   .vet/
-    vet.db                            SQLite schema v2
+    vet.db                            SQLite schema v2 (owner-only ACL/mode)
     logs/vet.log                      rotating log (1,000,000 bytes x 3 backups)
     reports/<scan_id>.html            HTML exports written by the GUI
   quarantine/
@@ -1710,8 +1716,9 @@ Retention rules in the current baseline:
 - Successful archive extraction trees are left under `.extracted/` with no
   cleanup job; failed trees are removed immediately.
 - Logs rotate by size (three backups); there is no retention job beyond that.
-- No database backup/restore or permission-check feature is implemented yet
-  (plan Phase 7).
+- Database and dedicated state-directory permissions are re-hardened on every
+  `Database.initialize()` (see §6.10); there is still no backup/restore or
+  standalone permission-audit command (plan Phase 7).
 
 ### 7.5 Artifact lifecycle
 
@@ -1810,15 +1817,15 @@ is never evidence.
 | Worker is process-isolated, not OS-sandboxed | Same non-admin user, fresh cwd, allowlisted env, timeout, output cap, process-tree termination; no DB/API key | A compromised external tool can still read user files and reach the network | Plan Phase 1/6.2: AppContainer, restricted token or low-privilege account; recorded in TCB |
 | Detached verifiers from `PATH`, unpinned, not worker-routed | `gpg`/`minisign`/`cosign` invoked directly, inheriting the full process environment and local keyring | A tampered verifier/keyring can report a false `valid`; not a sandboxed trust boundary | Pin verifiers and route through worker in later hardening; TCB lists it |
 | PowerShell inspector inherits full process environment | Invoked with encoded command and timeout; `VET_INSPECT_PATH` carries the target path | Environment-level interference and certificate-store compromise affect results | Same-user threat bounds; no OS sandbox |
-| Local state is not tamper-evident | `.vet/vet.db`, logs, reports, `tools.lock`, `config/default.yaml`, `.venv` are same-user writable; SQLite has no signing/audit chain | A same-user attacker can alter trust pins, reports, DB rows or verifier binaries | OS ACLs only today; backup/restore and permission checks are Phase 7 |
+| Local state is not tamper-evident | Dedicated `.vet` state dirs, DB files/sidecars and quarantine are owner-only hardened at initialize/setup (`core/permissions.py`), but `.vet/vet.db`, logs, reports, `tools.lock`, `config/default.yaml` and `.venv` remain same-user writable and SQLite has no signing/audit chain | Another local account is blocked by the ACLs/modes, but a same-user attacker can still alter trust pins, reports, DB rows or verifier binaries | Permission hardening is implemented; backup/restore and a standalone permission audit remain Phase 7 |
 | Downloads allow private/loopback/metadata hosts | HTTPS + host + no credentials enforced; no SSRF block | Intended for a user-supplied URL on the local machine; unsafe if embedded as a service fetching untrusted URLs | Accepted limitation in README/plan §6.2; do not expose as a service |
 | URL metadata in logs/reports | Query/fragment/userinfo redacted in download/VT paths; host, path and quarantine location are logged/recorded | Local log/report readers can see which hosts/files were inspected | Accepted/documented; do not put secrets in URLs |
 | External lookup disclosure and cache staleness | VirusTotal/MalwareBazaar receive only SHA-256 by default (no upload/sample download); explicit per-scan VirusTotal upload opt-in sends full file bytes after a confirmed 404 and adds the file to VirusTotal's dataset; OSV receives parsed names/versions; GitHub/registries/Scorecard receive metadata. Per-file `--confidential`/manifest/config marker skips every `external_lookup` plugin with explicit INCOMPLETE findings (children inherit it) and never uploads even when the opt-in is set; generic cache with provider/version/config keys and TTLs | Providers still learn the hash or metadata when not confidential; an opted-in upload discloses the file's contents to VirusTotal (and potentially its partners) permanently; cached reputation can be stale within TTL; package/repo intake still needs registry/GitHub access to fetch the artifact | Accepted limitation, with upload gated behind an explicit default-off flag/checkbox per scan; public API failures/rate limits/upload errors are INCOMPLETE and not cached; confidential mode is not a complete network sandbox |
 | Archive resource limits are per archive/member | Entry/total/ratio/depth limits and streaming checks; no global wall-clock/total scan budget; successful `.extracted` trees accumulate; only ZIP/tar | Crafted multi-archive inputs can still consume time/disk; 7z/RAR/encrypted/corrupt remain INCOMPLETE | Add global budget/cleanup later; do not treat unsupported archives as clean |
 | Non-Windows hosts lack Authenticode | `inspect_pe_windows` returns `Unsupported` | Artifact or tool signature checks fail closed (INCOMPLETE) outside Windows | Windows-first product; document as expected |
 | Release page and expectations are human input | URL shape validated, never fetched; checksum/signature expectations come from CLI/manifest | Wrong or malicious expectations can produce false assurance/REJECT | Clearly labeled in UI/reports; no “official domain” inference |
-| Dependencies and verifier binaries are not hash-locked | `pyproject.toml` uses version ranges; `.venv` is trusted; detached verifiers unpinned | Local dependency/binary tampering affects trust | Review dependencies deliberately; future pinning |
-| Approvals are unauthenticated and mutable by the local user | Append-only CLI rows, exact SHA-256, required note, REJECT needs `--force`, verdict unchanged, latest attached at render time | A local writer can insert/alter approvals or DB; re-rendering old reports shows newer approval | No signatures/auth on approvals; SQLite not protected; plan Phase 7 backups/permissions |
+| Dependencies are hash-pinned but not attested; verifier binaries are unpinned | `requirements.lock` pins runtime/dev/GUI/build-backend versions and hashes (CPython 3.12/Windows, installed with `--require-hashes`); `pyproject.toml` stays version-ranged; CPython build/wheel provenance and the mutable `.venv` are not attested; detached verifiers (`gpg`/`minisign`/`cosign`) remain unpinned | A compromised interpreter/wheel or same-user `.venv`/verifier change defeats the pins; another Python/platform needs a reviewed lock regeneration | Review lock updates deliberately; record interpreter build / consider attested artifacts; pin detached verifiers and route them through the worker |
+| Approvals are unauthenticated and mutable by the local user | Append-only CLI rows, exact SHA-256, required note, REJECT needs `--force`, verdict unchanged, latest attached at render time; DB files and dedicated state dirs are owner-only hardened, but same-user edits remain possible | A same-user writer can insert/alter approvals or DB rows; re-rendering old reports shows newer approval | No signatures/auth on approvals; plan Phase 7 backup/restore and standalone permission audit |
 | Coverage and weighted policy are absent | `evaluate` uses hard severity/status rules; no required-plugin set, `coverage`, score, allow/blocklists | `--plugin dummy` or a clean VT-only check can yield PASS; no partial-coverage state | Phase 5; until then read PASS as “checks that ran” |
 | Extension mismatch is display-only | Stored in `FileTypeInfo`, rendered in terminal/HTML/GUI, not turned into a Finding | A renamed executable can show PASS if the checks that ran found nothing | Make it a finding in a later policy/Phase 5 change if desired |
 | GUI has no coverage/score breakdown, download or snapshot UI | Shared workflow and approval service, options, package/repo inputs, progress/cancel, pending notices, subject/signature/tool/archive display and explicit approval dialog are implemented | Not a full policy console; coverage/score fields do not exist in the core until Phase 5 | Remaining plan §6.1 item: coverage/score display |
@@ -1989,7 +1996,7 @@ each area to where it is realized and its actual status.
 
 | Plan section | Implementation and architecture location | Status | Note |
 | --- | --- | --- | --- |
-| §1 Purpose and invariants | §2.2, §2.3, §9; `core/risk.py`, `core/pipeline.py`, `scanners/worker.py`, `trust/verifier.py` | **Implemented**, with one planned exception | The fail-closed, core-ownership, no-execution/no-upload, exact-SHA-256 and least-privilege rules are enforced. The §1 coverage rule (`coverage=partial`, capped REVIEW, not approvable) is **not implemented**; see §2.4. |
+| §1 Purpose and invariants | §2.2, §2.3, §9; `core/risk.py`, `core/pipeline.py`, `scanners/worker.py`, `trust/verifier.py` | **Implemented**, with one planned exception | The fail-closed, core-ownership, no-execution, no-upload-by-default-with-explicit-per-scan-VirusTotal-opt-in, exact-SHA-256 and least-privilege rules are enforced. The §1 coverage rule (`coverage=partial`, capped REVIEW, not approvable) is **not implemented**; see §2.4. |
 | §3.1 Components | §4.1–§4.3 | **Implemented** | CLI, GUI, intake, pipeline, built-in plugins, external tools boundary, external services and artifacts all exist in the listed layers. |
 | §3.2 Plugin contract | §6.3, §6.5, §6.6, `scanners/base.py`, `registry.py` | **Implemented** | Deep-copied findings, forced enum values, empty→INCOMPLETE, exception→INCOMPLETE, no DB handle, namespaced cache, external adapters routed to worker, third-party in-process loading disabled. `applicability` metadata exists but policy does not enforce it yet. |
 | §3.3 External scanner worker | §6.8, `scanners/worker.py`, `scanners/external.py`, `scanners/engines.py`, `scanners/yara_rules.py` | **Implemented** boundary with real adapters; **Partial** overall | Protocol, allowlisted environment, temp cwd, timeout, output cap, process-tree termination, cancellation and response validation are implemented and tested. Real adapters: `defender` (trusted, EICAR tested), `clamav` and `yara` (pinned pending human approval; fake-worker and throwaway real-path verified), `guarddog` (adapter/fake tests, binary unpinned). YARA preflight verifies manifest/hashes/age. OS sandboxing is an explicit residual risk. |
@@ -2000,9 +2007,9 @@ each area to where it is realized and its actual status.
 | §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 2; SQLite migrates v1→v2 idempotently; old rows default `children_json='[]'` and `verification_method='authenticode'`. `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
 | §5 Phases | §11.2 | Mixed | Phases 0-3 delivered with the EICAR gate blocked on ClamAV/YARA human approval; later phases partial/planned. |
 | §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Partial** | Delivered: drag/drop + Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, shared local/package/repo workflow, plugin/confidential/archive options, progress/cancel, pending/unavailable notices, package/repo subject, signature, tool and archive-child display, explicit approval dialog using the shared service, launcher/fallback tests. Pending: coverage/score breakdown (Phase 5 core fields). |
-| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, quarantine ACLs, HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub). Pending: OS sandbox, pinned worker/detached verifiers, dependency hash-pinning, DB/quarantine permission checks. |
-| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval; Tk tests skip when Tk cannot start. CI matrix and golden/deterministic score tests are pending. |
-| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Partial / in sync** | README, TCB, runbook, tool records and this document reflect Phases 0-3 (including pending ClamAV/YARA pins and unpinned guarddog). The Chinese guide is a dated snapshot (see §1.3) and still needs a separate update. |
+| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, shared quarantine/state/DB permission hardening (`core/permissions.py`, `Database.initialize()` re-hardens dedicated state dirs and DB files/sidecars; shared-dir DBs harden only DB files), HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub), hash-pinned `requirements.lock` for runtime/dev/GUI/Hatchling on CPython 3.12/Windows. Pending: OS sandbox, pinned worker/detached verifiers, interpreter/wheel attestation and backup/restore/standalone permission audit. |
+| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode, permission-hardening and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval and the two POSIX permission tests skipped on Windows; Tk tests skip when Tk cannot start. CI matrix and golden/deterministic score tests are pending. |
+| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Implemented / in sync** | README, TCB, runbook, tool records, this document and the Chinese guide now reflect Phases 0-3, opt-in VirusTotal upload, hash-pinned dependencies and state/DB permission hardening (2026-12-28). Pending approval/guarddog notes are explicit. |
 | Phase 6.4 cross-cutting | §10, §12, §13 | **Implemented** for current code | New plugin/adapter/trust/report guidance and documentation sync rules are captured here. |
 
 ### 11.2 Phase status
@@ -2018,7 +2025,7 @@ each area to where it is realized and its actual status.
 | Phase 4: Advanced static analysis | **Not started** | None. | No capa/FLOSS/DIE, source scanning, dependency/SBOM/Grype, custom YARA/Semgrep rules or fixtures. |
 | Phase 5: Risk engine, policy and reports | **Partial** | Severity normalization, hard rules, separate `complete`, `vet approve`, `vet history`, terminal/JSON/HTML reports with versions/timestamps/reasons, report schema version 2. | No weighted score/policy, allow/blocklists, full-coverage PASS guard (`coverage=partial`), `policy_version`, `score_breakdown`, `rule_id`/`fingerprint`, scoped suppression, deterministic-score golden tests or golden JSON/HTML reports. |
 | Phase 6: Dynamic analysis | **Not started** | None. | Deferred until Phases 0-5 are stable; no VM harness/network capture/fake internet. |
-| Phase 7: Automation, rescanning and hardening | **Not started / early partial** | Optional desktop GUI delivered early. | No Downloads-folder monitor, scanner/signature update scheduling, rescan jobs/runs, notifications, backup/restore/permission checks or CI matrix. |
+| Phase 7: Automation, rescanning and hardening | **Not started / early partial** | Hash-pinned dependency lock (`requirements.lock`), hash-pinned tool/state permissions (`core/permissions.py` + `Database.initialize()`) and optional desktop GUI delivered early. | No Downloads-folder monitor, scanner/signature update scheduling, rescan jobs/runs, notifications, backup/restore, standalone permission audit or CI matrix. |
 | §6.1 GUI | **Partial** | Working scan UI with Phase 1-3 data presentation, package/repo inputs, options, progress/cancel, notices and explicit approval dialog (see §6.13). | Coverage/score breakdown pending Phase 5 core fields; no download/snapshot GUI or manifest picker. |
 
 ### 11.3 Implementation deltas and known stale plan items
@@ -2091,18 +2098,36 @@ each area to where it is realized and its actual status.
 - **Detached signatures:** verification is implemented directly by
   `ArtifactProvenancePlugin` using `trust/signatures.py`, not through the
   worker; `gpg`/`minisign`/`cosign` are resolved from `PATH`.
+- **Dependency lock:** runtime, dev, GUI and Hatchling build-backend packages
+  are hash-pinned in `requirements.lock` for CPython 3.12/Windows, constrained
+  to the versions exercised by the full suite on 2026-12-28. `setup.ps1` and
+  the README install with `pip install --require-hashes -r requirements.lock`
+  then `pip install --no-deps --no-build-isolation -e .`; `pyproject.toml`
+  stays version-ranged. The lock pins versions/hashes but does not attest the
+  CPython build or wheel provenance, and other Python/platform combinations
+  need a reviewed regeneration.
+- **State/database permissions:** `core/permissions.py` is the shared
+  owner-only hardening helper (Windows `icacls` inheritance removed/user-only
+  with inherited `(I)` verification; POSIX `0700`/`0600`). Quarantine wraps its
+  failures as `QuarantineError`; `Database.initialize()` re-hardens dedicated
+  state directories (DB name, sidecars, `logs`, `reports`) and every existing
+  DB file/sidecar on each open, hardens only DB files in shared directories,
+  and turns failures into `StorageError`. Backup/restore and a standalone
+  permission audit remain open.
 - **Plan checklist:** the plan is the active requirements authority and was
   updated alongside the code. Items that are genuinely blocked or partial
-  (two-engine EICAR, guarddog, coverage/score UI, Chinese guide sync,
-  dependency hash-pinning) remain unticked with explicit Partial notes.
+  (two-engine EICAR approval, guarddog pin, coverage/score UI,
+  backup/restore/standalone permission audit, interpreter/wheel attestation)
+  remain unticked with explicit Partial notes.
 - **Old plan:** `vet build plan and checklist.md` is the original plan and
   Sprint 1 note; the “new” plan is the active requirement document.
 
 The dependency order for remaining work stays as the plan's §7: finish the
 Phase 3 human-approval gate (approve ClamAV/YARA pins, run real-engine tests),
 then static analysis (Phase 4), policy/coverage (Phase 5), and automation
-(Phase 7), with OS sandboxing and guarddog/dependency pinning as
-cross-cutting hardening.
+(Phase 7), with OS sandboxing, guarddog pinning, reviewed dependency-lock
+regeneration / interpreter attestation and backup/restore/standalone permission
+audit as cross-cutting hardening.
 
 ## 12. Verification and test map
 
@@ -2113,16 +2138,17 @@ cross-cutting hardening.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The recorded baseline at this document's date (2026-12-28) is **1359 passed,
-4 skipped, 1 warning** (Windows, CPython 3.12.10) with Ruff clean. The warning
+The recorded baseline at this document's date (2026-12-28) is **1366 passed,
+6 skipped, 1 warning** (Windows, CPython 3.12.10) with Ruff clean. The warning
 is intentional in the test suite (invalid-input/expected-warning path), not a
-failed check. The four skips are all in
-`tests/integration/test_real_engines.py`: the ClamAV EICAR test, the two YARA
-real-engine tests and the two-engine EICAR gate, because the ClamAV/YARA
-weak `sha256-pin` entries are pending human approval. The real Defender EICAR,
+failed check. Four skips are in `tests/integration/test_real_engines.py`: the
+ClamAV EICAR test, the two YARA real-engine tests and the two-engine EICAR
+gate, because the ClamAV/YARA weak `sha256-pin` entries are pending human
+approval. The other two are the POSIX-only permission tests in
+`tests/unit/test_permissions.py` skipped on Windows. The real Defender EICAR,
 known-clean fixture and unavailable/pending-scanner tests run and pass, as do
-all fake-worker adapter tests. Follow the README Development section for the
-environment.
+all fake-worker adapter tests and the Windows ACL/DB permission tests. Follow
+the README Development section for the environment.
 
 ### 12.2 Test architecture
 
@@ -2157,7 +2183,7 @@ environment.
 | Config, logging, errors | `test_config.py` | YAML/env precedence, path resolution, redaction, validation failures |
 | Hashing, file type | `test_hashing.py`, `test_filetype.py` | Streaming hashes, magic detection, text heuristic, extension mismatch flags |
 | Expectations and manifests | `test_expectations.py` | YAML keys/unknown keys, CLI override, signature-type rules, validation before scan/network |
-| Download and quarantine | `test_download.py`, `test_quarantine.py` | HTTPS/redirects/size caps, error cleanup, URL redaction, duplicate/repair, sidecar rollback, ACL behavior (platform-gated) |
+| Download, quarantine and state permissions | `test_download.py`, `test_quarantine.py`, `test_permissions.py` | HTTPS/redirects/size caps, error cleanup, URL redaction, duplicate/repair, sidecar rollback, shared `core.permissions` helper (Windows `icacls` inheritance removal/verification, failure → `PermissionHardeningError`; POSIX `0700`/`0600`, two tests skipped on Windows), dedicated `.vet` dir + DB/sidecar hardening, shared-dir leaves parent/unrelated files untouched, hardening failure → `StorageError` |
 | Archive extraction and recursion | `test_archive.py` | Traversal/absolute/drive/ADS/symlink/hardlink/duplicate/encrypted/zip-bomb/depth/size cases, partial tree cleanup, nested aggregation |
 | Pipeline and TOCTOU | `test_pipeline.py`, `test_pipeline_phase2.py` | Plugin selection/order, auto `artifact`, integrity invalidation, snapshot, archive children, signature enrichment, schema v2 |
 | Plugin boundary and worker | `test_plugin_boundary.py`, `test_worker.py` | Trust classes, no DB/API-key leakage, untrusted tool never starts worker, timeout/crash/malformed/empty/flood, environment/cwd, protocol validation |
@@ -2182,10 +2208,11 @@ marker/clean runs in the default suite while their pins await human approval
 verified the real paths); the two-engine EICAR gate (same blocker); real
 guarddog execution (binary unpinned); real malicious-sample detections;
 deterministic weighted-score/golden report tests, CI on Windows and Linux,
-backup/restore and permission checks, and GUI scenarios for coverage/score
-once Phase 5 core fields exist. `tests/integration/test_real_engines.py` has
-4 skips on 2026-12-28 for these approval/pin reasons; they are not treated as
-PASS.
+backup/restore and a standalone permission-audit command, interpreter/wheel
+attestation, and GUI scenarios for coverage/score once Phase 5 core fields
+exist. `tests/integration/test_real_engines.py` has 4 skips on 2026-12-28 for
+these approval/pin reasons, and `tests/unit/test_permissions.py` has 2
+POSIX-only skips on Windows; none are treated as PASS or as failed checks.
 
 When changing behavior, run the full suite and Ruff, then add or update tests
 at the lowest layer that can prove the rule, plus an end-to-end CLI/GUI test
@@ -2200,8 +2227,8 @@ unstarted and that leaked environment variables/DB paths are absent.
 
 | Document | Audience | Role | Authority / sync state |
 | --- | --- | --- | --- |
-| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-3 (plus pending-approval/unpinned notes); user-facing entry point |
-| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, Sprint 1 design snapshot | **Stale snapshot 2026-12-22** at “Sprint 1 + GUI”; see §1.3. Do not use its status lists as current Phase 1-3 truth. |
+| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-3, opt-in VirusTotal upload, hash-pinned `requirements.lock` and state/DB permission hardening (plus pending-approval/unpinned notes); user-facing entry point |
+| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, design and operations guide | **Synchronized 2026-12-28** with Phases 0-3, VT opt-in upload, package/repo, generalized tools, schema v2, permissions and dependency lock; see §1.3 / §13.2 |
 | [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; updated for Phase 3 with explicit Partial notes for human-approval/pin blockers. |
 | [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-3 including opt-in VirusTotal upload (2026-12-28); update with behavior/schema changes |
 | [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; updated for Phase 3 engines, YARA rules, external services, pending pins, guarddog/Scorecard gaps |
@@ -2212,34 +2239,34 @@ unstarted and that leaked environment variables/DB paths are absent.
 | [`rules/yara/manifest.yaml`](../rules/yara/manifest.yaml) | Maintainers/auditors | Pinned YARA ruleset provenance/hashes | Reviewed like code; refreshed via YARA rule-management tests |
 | [`config/default.yaml`](../config/default.yaml) | Operators | Default repository configuration | Keep defaults documented in §6.1 |
 | [`tools.lock`](../tools.lock) | Maintainers/auditors | Pinned tool trust anchors | Reviewed like code; never trust by popularity |
+| [`requirements.lock`](../requirements.lock) | Maintainers/operators | Hash-pinned runtime/dev/GUI/Hatchling dependencies for CPython 3.12/Windows | Regenerate deliberately after dependency review; `pyproject.toml` stays version-ranged; not an interpreter/wheel attestation |
 | `vet build plan and checklist.md` | Historical | Original plan and Sprint 1 notes | Historical only |
 
 ### 13.2 Chinese guide section map
 
-The guide remains a valid *how-to* reference where it does not contradict
-current behavior; this table points to the current explanation and flags
-where the snapshot is stale.
+The Chinese guide was rewritten/synchronized on 2026-12-28. This table maps
+each section to its English counterpart and records what it now covers.
 
-| Guide section (Chinese) | Topic | Current counterpart in this document | Snapshot note |
+| Guide section (Chinese) | Topic | Current counterpart in this document | Sync note (2026-12-28) |
 | --- | --- | --- | --- |
-| 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | PASS wording needs the §2.4 coverage caveat |
-| 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | §2.3 “尚未实现” list is outdated for Phases 1-3 |
-| 3 (总体架构与数据流) | Layered architecture, `scan`/`download` flows | §3, §4, §5.1–§5.2 | Stale baseline: lacks worker, provenance, archives, auto `artifact` plugin, TOCTOU, package/repo flows |
-| 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Add schema v2, `children`, expectations/signature, `PluginRun` worker fields, package/repository subjects |
-| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | Plugin table incomplete (missing `artifact`/`archive`, engines, MalwareBazaar, OSV, package/repo plugins); execution classes/worker absent in snapshot; opt-in upload (`--upload-to-virustotal`, GUI checkbox) absent in snapshot |
-| 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Still Authenticode-only nine-check description; generalized methods, pending ClamAV/YARA weak pins and worker gating are current |
-| 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Mostly current; keep the note that scanning a quarantine file directly does not read the download sidecar |
-| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | Add archive config section and schema v2 details if absent |
-| 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Commands gained Phase 2/3 flags, `vet package`/`vet repo`; GUI gained options (including Refresh cached lookups and opt-in Upload missing files to VirusTotal), package/repo, cancel and approval dialog |
-| 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Good operational workflow; note current coverage/limit caveats and pending ClamAV/YARA pins |
-| 11 (命令参考) | CLI reference | §6.12 | Add expectation flags, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `vet package`/`vet repo`, `--force` semantics as needed |
-| 12 (退出码、stdout/stderr、脚本) | Exit codes and scripting | §6.12, §5.1 | 0/1/2/3 semantics unchanged; usage errors are remapped to 3 |
-| 13 (SQLite 存储与审计记录) | SQLite schema and audit | §6.10, §7.3 | Snapshot predates schema v2 (`children_json`, `verification_method` migration), generic provider cache keys and package/repository subject JSON |
-| 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Snapshot says archives are not unpacked and omits worker/detached-verifier residuals, external lookup disclosure/confidential mode, pending ClamAV/YARA pins, unpinned guarddog and package/repo no-execution guarantees |
-| 15 (故障排查 FAQ) | Troubleshooting | §8, §9, §12 | Use the failure catalogue for current behavior; pending ClamAV/YARA and unavailable/pending scanner paths produce `REVIEW (incomplete)`, not errors |
-| 16 (开发、测试与扩展) | Development, tests, extension | §10, §12, §13 | Add worker adapter/trust-method extension path, YARA manifest rule refresh, real-engine tests (skips pending approval) and the Phase 3 test map |
-| Appendix A (术语表) | Glossary | §2, §7, §9 | Terms remain valid; add coverage gap, worker, provenance expectation, provider cache, package/repository subject, weak `sha256-pin`, confidential marker |
-| Appendix B (源码与文档索引) | Source/doc index | §4.2, §13.1 | Add Phase 1/2/3 modules, `rules/yara/manifest.yaml`, `docs/tool-verification/clamav.md`, `yara.md`, `docs/tool-verification/microsoft-defender.md` and this architecture document |
+| 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | Covers PASS caveat, opt-in VT upload, fail-closed behavior and the current baseline |
+| 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | Updated implemented-status matrix for Phases 1-3, pending ClamAV/YARA approval and unpinned guarddog |
+| 3 (总体架构与数据流) | Layered architecture, `scan`/`download`/package/repo flows | §3, §4, §5 | Includes worker boundary, provenance, archives, auto `artifact` plugin, TOCTOU/snapshot and package/repository flows |
+| 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Schema v2, `children`, expectations/signature, `PluginRun` worker fields and package/repository subjects |
+| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | All 14 plugins, execution classes/worker, encrypted VT upload opt-in/confidential/refresh, package/repo/reputation checks |
+| 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Generalized verification methods, trusted Defender, pending weak ClamAV/YARA pins, unpinned guarddog and worker gating |
+| 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Current; includes shared permission helper, SQLite state hardening and the note that scanning a quarantine file directly does not read the download sidecar |
+| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | All config sections/keys and environment variables, archive/VT-upload settings, schema v2 files and `.vet` permissions |
+| 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Hash-pinned `requirements.lock` install, current CLI flags, `vet package`/`vet repo`, GUI package/repo/options/cancel/approval dialog |
+| 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Workflow plus coverage/limit caveats, pending ClamAV/YARA pins and opt-in upload privacy |
+| 11 (命令参考) | CLI reference | §6.12 | All commands and flags including provenance, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `package`/`repo` and `--force` |
+| 12 (退出码、stdout/stderr、脚本) | Exit codes and scripting | §6.12, §5.1 | 0/1/2/3 semantics with usage errors remapped to 3 |
+| 13 (SQLite 存储与审计记录) | SQLite schema and audit | §6.10, §7.3 | Schema v2 (`children_json`, `verification_method`), provider cache keys, subject JSON and DB/state permission hardening |
+| 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Worker/detached-verifier residuals, opt-in upload disclosure/confidential mode, pending pins, guarddog, dependency-lock scope and owner-only DB/state ACLs |
+| 15 (故障排查 FAQ) | Troubleshooting | §8, §9, §12 | Current failure catalogue plus pending engines, subprocess worker, blocking upload URL, DB permission and dependency-lock symptoms |
+| 16 (开发、测试与扩展) | Development, tests, extension | §10, §12, §13 | Current 1366 passed/6 skipped baseline, test map, worker/adapter/trust-method extension paths, YARA manifest refresh, dependency-lock regeneration and permission-helper changes |
+| Appendix A (术语表) | Glossary | §2, §7, §9 | Includes coverage gap, worker, provenance expectation, provider cache, package/repository subject, weak `sha256-pin`, confidential marker, CT/TOCTOU, permission hardening and dependency lock |
+| Appendix B (源码与文档索引) | Source/doc index | §4.2, §13.1 | Lists Phase 1/2/3 modules, `core/permissions.py`, `requirements.lock`, `rules/yara/manifest.yaml`, tool records and this architecture document |
 
 ### 13.3 Documentation synchronization matrix
 
@@ -2251,7 +2278,9 @@ where the snapshot is stale.
 | A schema, report or JSON field | `storage/db.py` migration + version, serialization/HTML/terminal renderers, round-trip/migration tests, this document §7, Chinese guide §13, plan §4 |
 | A CLI command, flag, exit code or stdout contract | README commands/quick start, this document §5/§6.12/§8, Chinese guide §11/§12, integration tests |
 | A security boundary, residual risk or accepted limitation | `docs/trusted-computing-base.md`, README safety notes, this document §3/§9/§11, plan §6.2/§11 exception record, Chinese guide §14 |
-| A phase item completed or blocked on human approval | Plan checkbox/Current state (with an explicit Partial note when blocked), README Project status, TCB gaps, this document §11/§12, the Chinese guide if it is being maintained |
+| A phase item completed or blocked on human approval | Plan checkbox/Current state (with an explicit Partial note when blocked), README Project status, TCB gaps, this document §11/§12, Chinese guide §2/§10/§16 |
+| A dependency version, build backend or lock policy | Regenerate/review `requirements.lock` and verify a fresh venv with `--require-hashes` + editable `--no-deps --no-build-isolation`, README Requirements/Install/Development, TCB Python-runtime row/assumptions/gaps, this document §6.12/§12, plan §6.2, Chinese guide §9/§14/§16 |
+| Quarantine, `.vet` state or SQLite permission handling | `core/permissions.py`, `intake/quarantine.py` or `storage/db.py` tests (`test_permissions.py`/`test_quarantine.py`), README Quarantine and Safety notes, TCB permissions/SQLite/gaps, this document §3/§6.2.5/§6.10/§7.4/§9, plan §6.2/§7, Chinese guide §7/§8/§13/§14 |
 
 ### 13.4 Final mental model
 

@@ -4,7 +4,7 @@ Revised: 2026-12-23. Supersedes `vet build plan and checklist.md` (2026-12-19).
 
 This revision is **dependency-ordered, not calendar-ordered**. A phase is a gate, not a time box. Work may be delivered early only when it does not weaken an earlier gate. The current early deliveries are the desktop GUI, HTML/JSON reporting, the setup script and the Chinese guide.
 
-**Baseline at revision:** 329 tests passing, Ruff clean, commit `d44893b`. Existing commands: `scan`, `download`, `report`, `history`, `approve`, `gui`, `tools list`, `tools verify`. Registered plugins: `dummy` and `virustotal` only. There is no local antivirus engine yet.
+**Historical baseline at revision (2026-12-23; superseded by the Current state notes below):** 329 tests passing, Ruff clean, commit `d44893b`. Existing commands at that revision: `scan`, `download`, `report`, `history`, `approve`, `gui`, `tools list`, `tools verify`. Registered plugins then: `dummy` and `virustotal` only. There was no local antivirus engine yet.
 
 **How to use this document:** tick a box only when the code, tests and documentation are all present. `[ ]` with a "Partial" note means the item is not done. Each phase ends with an exit test; do not treat the next phase as started until the previous gate is met, except for explicitly listed early work.
 
@@ -171,7 +171,7 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 ### Phase 1: Trust management and execution boundary
 
-**Current state:** All Phase 1 items are implemented. Built-in plugins (`dummy`, `virustotal`, `artifact`, `archive`) are trusted computing base code and run in-process; external scanner adapters subclass `ExternalScannerPlugin` (`execution="external"`) and run through `vet.scanners.worker` with an allowlisted environment, temporary working directory, timeout, output cap and process-tree termination. Third-party in-process plugin loading is disabled in code. `tools.lock` stays at version 1 and supports `authenticode`, `gpg`, `minisign`, `cosign` and explicit weak `sha256-pin`. OS-level sandboxing is not implemented: the worker is process-isolated, same user, and that residual risk plus the not-yet-pinned detached verifier binaries are recorded in `docs/trusted-computing-base.md`.
+**Current state:** All Phase 1 items are implemented. Built-in plugins (`dummy`, `virustotal`, `artifact`, `archive`, `malwarebazaar`, `osv`, `package_provenance`, `repo_provenance`, `typosquat`, `scorecard`) are trusted computing base code and run in-process; external scanner adapters subclass `ExternalScannerPlugin` (`execution="external"`) and run through `vet.scanners.worker` with an allowlisted environment, temporary working directory, timeout, output cap and process-tree termination. Third-party in-process plugin loading is disabled in code. `tools.lock` stays at version 1 and supports `authenticode`, `gpg`, `minisign`, `cosign` and explicit weak `sha256-pin`. OS-level sandboxing is not implemented: the worker is process-isolated, same user, and that residual risk plus the not-yet-pinned detached verifier binaries are recorded in `docs/trusted-computing-base.md`.
 
 - [x] Create trusted and pending states: a tool is trusted only when every check passes; unpinned or failed tools are pending and cannot contribute to PASS.
 - [x] Write `tools.lock` with tool, pinned version, SHA-256, verification evidence, approval date and reviewer.
@@ -286,7 +286,7 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 **Exit test:** EICAR is caught by at least two engines, a well-known clean tool scores clean, and an unavailable scanner produces REVIEW. Package and repository commands must never execute downloaded code.
 
-**Exit-test status (2026-12-27): Partial — blocked on human tool-pin approval.** A signed Windows system binary (`System32\whoami.exe`) is copied to a temp directory and scores clean (PASS, complete) with every trusted installed local engine (currently Defender; the test automatically includes ClamAV/YARA once their pins are trusted). An unavailable scanner and a pending pin both produce `REVIEW (incomplete)` without starting a worker. `vet package` / `vet repo` tests prove downloaded package and repository code is never executed or installed, install scripts are static evidence only, and lockfile parsing is fail-closed. EICAR is caught by Defender today, and a throwaway temp-lockfile probe confirmed Defender+ClamAV both catch EICAR; however the gate test in `tests/integration/test_real_engines.py` requires two pins actually trusted in `tools.lock` and skips until a human approves the pending ClamAV and/or YARA weak `sha256-pin` entries. YARA's pinned signature-base rules have no EICAR rule; Defender+ClamAV are the two engines for this gate after approval.
+**Exit-test status (2026-12-28): Partial — blocked on human tool-pin approval.** A signed Windows system binary (`System32\whoami.exe`) is copied to a temp directory and scores clean (PASS, complete) with every trusted installed local engine (currently Defender; the test automatically includes ClamAV/YARA once their pins are trusted). An unavailable scanner and a pending pin both produce `REVIEW (incomplete)` without starting a worker. `vet package` / `vet repo` tests prove downloaded package and repository code is never executed or installed, install scripts are static evidence only, and lockfile parsing is fail-closed. EICAR is caught by Defender today, and a throwaway temp-lockfile probe confirmed Defender+ClamAV both catch EICAR; however the gate test in `tests/integration/test_real_engines.py` requires two pins actually trusted in `tools.lock` and skips until a human approves the pending ClamAV and/or YARA weak `sha256-pin` entries. YARA's pinned signature-base rules have no EICAR rule; Defender+ClamAV are the two engines for this gate after approval.
 
 ---
 
@@ -375,7 +375,7 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 - [ ] Test against known-safe tools and known-bad samples (MalwareBazaar samples handled only inside the VM).
 - [x] Optional: a Windows GUI (delivered early; see cross-cutting workstream).
 - [ ] Add a rescan job store and notifications when an approved hash's verdict changes or a required check becomes incomplete.
-- [ ] Add backup/restore and permission checks for the SQLite database and quarantine metadata.
+- [ ] Add backup/restore and standalone permission checks for the SQLite database and quarantine metadata. **Partial.** Permission hardening is implemented and enforced on every `Database.initialize()` and quarantine setup (dedicated state directory, DB files/sidecars, POSIX modes, failure becomes `StorageError`/`QuarantineError`); backup/restore and a standalone audit command remain.
 - [ ] Add CI that runs unit tests on Windows and Linux, plus Windows integration tests when pinned tools are installed.
 
 **Technical notes:**
@@ -409,8 +409,8 @@ The GUI is already implemented with Tkinter, optional `tkinterdnd2` drag-and-dro
 - [x] Keep secrets in environment variables or a user-only config; never log API keys, URL credentials, query strings or fragments.
 - [x] Document the accepted SSRF/private-host limitation for user-supplied download URLs; do not silently expand it.
 - [x] Add a per-file confidential marker that skips all external lookups and records the skip as incomplete.
-- [ ] Review dependencies and pin/update them deliberately; run static checks on vet itself. **Partial.** Ruff runs clean on `src` and `tests`; Python dependencies remain version-ranged rather than hash-pinned (recorded as a TCB gap).
-- [ ] Verify quarantine and database permissions on Windows and document behavior on other platforms. **Partial.** Quarantine ACL hardening and POSIX modes are implemented, documented and tested where the platform permits; database files rely on the same user-only state directory and are not separately permission-checked.
+- [x] Review dependencies and pin/update them deliberately; run static checks on vet itself. Runtime, dev, GUI and hatchling build-backend dependencies are hash-pinned in `requirements.lock` (CPython 3.12/Windows, constrained to the versions tested on 2026-12-28); `scripts/setup.ps1` and the README install with `--require-hashes -r requirements.lock` followed by `--no-deps --no-build-isolation -e .`. `pyproject.toml` stays version-ranged, and lock updates are deliberate reviews. Ruff runs clean on `src` and `tests`.
+- [x] Verify quarantine and database permissions on Windows and document behavior on other platforms. Shared `src/vet/core/permissions.py` removes inherited ACLs via `icacls` and re-checks for inherited `(I)` entries on Windows, or enforces `0700`/`0600` with no group/world bits on POSIX. `Database.initialize()` re-hardens dedicated state directories (including existing DB files and `-wal`/`-shm`/`-journal` sidecars) on every open, hardens only database files in shared directories, and turns a failure into `StorageError`. Documented in the TCB/README and tested in `tests/unit/test_permissions.py` (Windows ACL tests plus POSIX tests skipped on Windows).
 
 ### 6.3 Testing strategy
 
@@ -422,7 +422,7 @@ The GUI is already implemented with Tkinter, optional `tkinterdnd2` drag-and-dro
 
 ### 6.4 Documentation
 
-- [ ] Keep `README.md`, `docs/trusted-computing-base.md`, tool-verification records and `docs/系统设计与使用指南.md` in sync with behavior. **Partial.** README, TCB, tool records, runbook and architecture document reflect Phases 0-3; the Chinese guide remains a dated 2026-12-22 snapshot (see `docs/architecture_design.md` §1.3 / §13.2).
+- [x] Keep `README.md`, `docs/trusted-computing-base.md`, tool-verification records and `docs/系统设计与使用指南.md` in sync with behavior. README, TCB, tool records, runbook, architecture document and the Chinese guide now reflect Phases 0-3, opt-in VirusTotal upload, hash-pinned dependencies and database/state permission hardening; the Chinese guide is synchronized as of 2026-12-28 (see `docs/architecture_design.md` §1.3 / §13.2).
 - [x] Add a re-pin runbook for updated scanners, an incident-response note, and a clear explanation of PASS/REVIEW/REJECT and incomplete checks.
 - [x] Keep [`docs/architecture_design.md`](docs/architecture_design.md) in sync with the implemented architecture and mark every plan area it covers as implemented, partial or planned; it is the implementation-side companion to the Chinese user guide.
 - [x] Record every design exception (for example, Defender and Scorecard) in the plan or TCB document.

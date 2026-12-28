@@ -31,10 +31,21 @@ from vet.core.models import (
     to_iso,
     utc_now,
 )
+from vet.core.permissions import (
+    PermissionHardeningError,
+    harden_directory,
+    harden_file,
+)
 from vet.trust.models import CheckResult, ToolVerification
 
 SCHEMA_VERSION = 2
 _BUSY_TIMEOUT_MS = 5000
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+# Directories containing only these entries are treated as vet's dedicated
+# state directory and restricted to the current user. A custom db_path placed
+# in a shared directory has its database file(s) hardened without changing the
+# permissions of unrelated files in that directory.
+_STATE_DIR_EXTRA_ENTRIES = frozenset({"logs", "reports"})
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -207,6 +218,42 @@ class Database:
                 (str(SCHEMA_VERSION),),
             )
 
+    def _sidecar_paths(self) -> list[Path]:
+        return [
+            self.path.with_name(self.path.name + suffix)
+            for suffix in _SQLITE_SIDECAR_SUFFIXES
+        ]
+
+    def _is_dedicated_state_dir(self, directory: Path) -> bool:
+        allowed = {
+            self.path.name,
+            *_STATE_DIR_EXTRA_ENTRIES,
+            *(self.path.name + suffix for suffix in _SQLITE_SIDECAR_SUFFIXES),
+        }
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            return False
+        return all(entry.name in allowed for entry in entries)
+
+    def _secure_permissions(self) -> None:
+        """Restrict the state directory (when dedicated) and database files.
+
+        Runs on every initialize so a replaced or re-ACLed database is verified
+        again instead of being trusted just because it was hardened once.
+        """
+        directory = self.path.parent
+        try:
+            if directory.is_dir() and self._is_dedicated_state_dir(directory):
+                harden_directory(directory)
+            for candidate in (self.path, *self._sidecar_paths()):
+                if candidate.is_file():
+                    harden_file(candidate)
+        except PermissionHardeningError as exc:
+            raise StorageError(
+                f"Cannot secure database storage {self.path}: {exc}"
+            ) from exc
+
     @_translate_storage_errors("initialize the database")
     def initialize(self) -> None:
         """Create the schema if needed, migrate older databases and record the version."""
@@ -218,6 +265,7 @@ class Database:
             raise
         except sqlite3.Error as exc:
             raise StorageError(f"Cannot initialize database {self.path}: {exc}") from exc
+        self._secure_permissions()
 
     # ------------------------------------------------------------------ scans
     @_translate_storage_errors("save a scan")

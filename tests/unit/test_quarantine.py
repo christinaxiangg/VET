@@ -150,9 +150,9 @@ def test_list_entries_newest_first(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="icacls is Windows-only")
 def test_windows_acl_failure_raises(tmp_path, monkeypatch):
-    import vet.intake.quarantine as quarantine_module
+    import vet.core.permissions as permissions_module
 
-    monkeypatch.setattr(quarantine_module, "_icacls_executable", lambda: "definitely-not-icacls")
+    monkeypatch.setattr(permissions_module, "icacls_executable", lambda: "definitely-not-icacls")
     directory = tmp_path / "hardened"
     directory.mkdir()
     from vet.core.errors import QuarantineError
@@ -222,14 +222,14 @@ def test_commit_rolls_back_file_when_metadata_write_fails(tmp_path, monkeypatch)
 
 @pytest.mark.skipif(sys.platform != "win32", reason="icacls is Windows-only")
 def test_acl_verification_listing_failure_raises(tmp_path, monkeypatch):
-    import vet.intake.quarantine as quarantine_module
+    import vet.core.permissions as permissions_module
 
     def fake_run(args, **kwargs):
         if len(args) <= 2:
             return subprocess.CompletedProcess(args, 1, stdout="", stderr="access denied")
         return subprocess.CompletedProcess(args, 0, stdout="Successfully processed", stderr="")
 
-    monkeypatch.setattr(quarantine_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(permissions_module.subprocess, "run", fake_run)
     directory = tmp_path / "hardened"
     directory.mkdir()
     with pytest.raises(QuarantineError, match="Failed to verify permissions"):

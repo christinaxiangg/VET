@@ -9,7 +9,7 @@ Run from anywhere in the repository:
 
 Options:
   -AddToPath      Add .venv\Scripts to your user PATH (new terminals pick it up).
-  -Reinstall      Re-run pip install -e ".[dev,gui]" even if vet is already importable.
+  -Reinstall      Re-run the hash-pinned dependency install and editable vet install even if vet is already importable.
   -Recreate       Delete and rebuild .venv from scratch.
   -SkipSmokeTest  Skip the post-install offline self-checks.
 #>
@@ -188,12 +188,20 @@ if ($Reinstall -or -not $alreadyInstalled) {
     if ($importCode -eq 0 -and -not $Reinstall) {
         Write-Step "Updating the existing .venv with the desktop GUI extra"
     }
-    Write-Step "Installing vet (editable, with dev tools and desktop GUI) into .venv"
+    $LockFile = Join-Path $RepoRoot "requirements.lock"
+    if (-not (Test-Path -LiteralPath $LockFile)) {
+        Fail "requirements.lock was not found at $LockFile."
+    }
+    Write-Step "Installing hash-pinned dependencies and vet (editable) into .venv"
     $previous = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $VenvPython -m pip install --disable-pip-version-check -e ".[dev,gui]"
+        & $VenvPython -m pip install --disable-pip-version-check --require-hashes -r $LockFile
         $installCode = $LASTEXITCODE
+        if ($installCode -eq 0) {
+            & $VenvPython -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e $RepoRoot
+            $installCode = $LASTEXITCODE
+        }
     }
     finally {
         $ErrorActionPreference = $previous

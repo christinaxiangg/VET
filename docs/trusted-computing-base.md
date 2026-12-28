@@ -9,19 +9,19 @@ problems were found by these checks"; it never means the software is safe.
 
 | Component | Why it is trusted | How it is verified | If it fails |
 | --- | --- | --- | --- |
-| Windows user account and access control | `vet` runs as the current non-admin user; Windows enforces file and process permissions | OS; quarantine root ACL hardened with `icacls` (inheritance removed, current user only); `vet` never elevates | Quarantine setup fails with an error; no silent fallback |
+| Windows user account and access control | `vet` runs as the current non-admin user; Windows enforces file and process permissions | OS; quarantine root and dedicated `.vet` state directories plus database files/sidecars are ACL-hardened through `src/vet/core/permissions.py` (`icacls` inheritance removed, current user only, inherited `(I)` entries rejected); `vet` never elevates | Quarantine setup or database initialization fails with an error (`QuarantineError` / `StorageError`); no silent fallback |
 | Windows Authenticode and certificate stores | Verifies signed tools and scanned artifacts | Windows PowerShell `Get-AuthenticodeSignature`; local Windows certificate stores, Microsoft Root Program (for Defender: Windows Production PCA 2023) | Tool verification fails closed (`inspection_failed` / `signature_invalid`); artifact signature check is INCOMPLETE or REJECT |
 | Windows Update / Defender servicing | Delivers the Defender platform and security intelligence | Platform version checked against the pin; the `defender` plugin invokes the pinned `MpCmdRun.exe` with `-DisableRemediation` and captures platform/engine/signature-database versions per scan | Updated binary no longer matches the pin and becomes untrusted until re-verified; an unknown/absent signature version is INCOMPLETE |
 | HTTPS and TLS | Protects downloaded artifacts and opt-in VirusTotal uploads in transit, plus external API calls | `httpx` with certificate verification on, using Python `ssl` and the CA bundle shipped with `certifi` (override with standard `SSL_CERT_FILE` / `SSL_CERT_DIR`). VirusTotal upload URLs must be HTTPS on the configured VirusTotal host/port | Request/upload fails; no plaintext fallback or upload-URL downgrade |
 | Hashing | Identifies artifacts and pins tools by content | Python `hashlib` (OpenSSL-backed SHA-256, SHA-1, MD5); `hmac.compare_digest` for pin and checksum comparison | n/a; an unreadable file is INCOMPLETE |
 | ZIP/tar archive parsing | Unpacks archives so each member can be scanned as its own artifact | Python stdlib `zipfile`/`tarfile` plus `vet`'s streaming safe extractor: path validation, traversal/absolute/drive/backslash/NUL rejection, symlink/hardlink/special-member rejection, encrypted-archive rejection, duplicate-name rejection, declared and streamed size/compression-ratio limits, depth limit, exclusive file creation | Unsafe or oversized archive: HIGH complete REJECT; unsupported/encrypted/corrupt: LOW INCOMPLETE (REVIEW); partial extraction is removed |
-| SQLite state | Stores scans, findings, approvals, caches, tool verification history | Python stdlib `sqlite3`; local files under `.vet/`; schema v2 with idempotent v1 migration | Storage errors are reported as operational errors |
+| SQLite state | Stores scans, findings, approvals, caches, tool verification history | Python stdlib `sqlite3`; local files under `.vet/`; schema v2 with idempotent v1 migration; `Database.initialize()` re-hardens a dedicated state directory (owner-only ACL on Windows / `0700` on POSIX) and every existing database file plus `-wal`/`-shm`/`-journal` sidecars (`icacls` user-only / `0600`) on every open. A custom `db_path` in a shared directory hardens only the database files and leaves the parent directory and unrelated files untouched. | Storage errors, including permission-hardening failures (`Cannot secure database storage ...`), are reported as operational errors |
 | `vet` core logic | Decides verdicts, enforces trust gating and writes reports | Code review and automated tests (`pytest`, `ruff`) | A plugin error or empty result is INCOMPLETE, never PASS |
 | Pinned external tools | Real local scanners and the guarddog adapter run only through pins: Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe` (guarddog is registered but not pinned yet) | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval. Defender is trusted (9 Authenticode checks). ClamAV 1.5.5 and YARA 4.6.0 are unsigned Windows binaries pinned as explicit weak `sha256-pin` entries and are **pending human approval**. See the [Defender](tool-verification/microsoft-defender.md), [ClamAV](tool-verification/clamav.md) and [YARA](tool-verification/yara.md) records and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, pending/unapproved or unverifiable tools cannot contribute to a PASS; the scan gets `REVIEW (incomplete)` and no worker starts |
 | YARA ruleset manifest | Pinned rules determine YARA matches; a missing/stale ruleset would silently turn YARA clean | `rules/yara/manifest.yaml` pins source (`Neo23x0/signature-base`), commit `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`, retrieved date, DRL 1.1 license and SHA-256 of each of the six `.yar` files. Core preflight and the worker re-verify the manifest, file hashes, non-empty rule set and `max_rule_age_days` | Missing, changed, empty or stale rules are INCOMPLETE before/without a clean result |
 | External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination. Adapters: `defender`, `clamav`, `yara`, `guarddog` (plus `selftest` in tests); cancellation terminates the process tree | Timeout, crash, malformed/empty output, untrusted tool, preflight failure or cancellation becomes an INCOMPLETE finding |
 | Reputation and metadata services | VirusTotal, MalwareBazaar, OSV.dev, GitHub API/codeload, PyPI/npm registries and OpenSSF Scorecard API supply evidence; package/repository intake fetches bytes over HTTPS | Only SHA-256 hashes go to VT/MalwareBazaar by default (MalwareBazaar and all other lookups are hash/metadata-only, never upload/download samples). VirusTotal upload is an explicit per-scan opt-in only (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal**, default off, no config key): only after a confirmed hash-matched `NotFoundError` 404 of a non-confidential file, `vet` re-hashes the exact file handle and uploads the bytes (`POST /files`, or a verified HTTPS VirusTotal-host `/files/upload_url` for >32 MB), polls `/analyses/{id}`, validates and caches the final report with upload provenance; upload/poll/timeout/cancel/network/429/5xx/malformed failures are LOW INCOMPLETE and not cached (an accepted upload before a later failure is recorded in finding details). OSV receives parsed package name/version; GitHub/PyPI/npm/Scorecard receive public metadata; tokens/keys and upload-URL capability tokens are optional/one-time values, never logged or cached; strict response validation, TTL/throttle/`Retry-After`, fail-closed incomplete on any error, and no caching of malformed/incomplete results; explicit `--refresh-lookups` / GUI refresh clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata and is skipped for confidential scans; opt-in upload bypasses a cached no-record answer but reuses cached found reports. `--confidential` / manifest / config marker skips every `external_lookup` plugin with an explicit INCOMPLETE finding and is cleared/refused for uploads | Missing key/disabled/confidential/rate-limit/404/network/malformed/upload failure is INCOMPLETE (REVIEW), never clean; registry checksum/SRI mismatch is REJECT, missing digest is INCOMPLETE; uploaded files join VirusTotal's dataset |
-| Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10, Typer 0.29.5, Rich 15.0.0, PyYAML, httpx 0.29.0 (development only: pytest 9.2.0, Ruff 0.17.8) | n/a |
+| Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10; runtime, dev, GUI and editable-build dependencies are hash-pinned in `requirements.lock` (Typer 0.29.5, Rich 15.0.0, PyYAML 6.0.5, httpx 0.29.0; optional GUI `tkinterdnd2` 0.7.0; development-only pytest 9.2.0 and Ruff 0.17.8; Hatchling 1.33.0 build backend) and installed with `pip install --require-hashes -r requirements.lock` plus `pip install --no-deps --no-build-isolation -e .`. `pyproject.toml` remains version-ranged; the lock was generated for CPython 3.12 on Windows constrained to the versions tested on 2026-12-28. | Unhashed or mismatched artifacts are refused by pip; install/build failure stops setup. The lock pins versions and hashes but does not attest the CPython build, wheel contents/publisher identity or the mutable `.venv` (see gaps). |
 
 ## Trust boundaries
 
@@ -194,13 +194,18 @@ problems were found by these checks"; it never means the software is safe.
 - The machine clock is approximately correct; timestamps and cache expiry rely
   on it.
 - The Python environment in `.venv` and the installed dependencies are
-  trustworthy. Dependencies are currently version-ranged in `pyproject.toml`,
-  not hash-pinned; this is a known supply-chain gap.
+  trustworthy. `requirements.lock` hash-pins runtime, dev, GUI and build-backend
+  packages for CPython 3.12 on Windows and setup installs with
+  `--require-hashes`, but `pyproject.toml` stays version-ranged, the CPython
+  build and wheel provenance are not attested, and other Python/platform
+  combinations require a deliberate lock regeneration and review. This is a
+  reduced but still open supply-chain gap.
 - An attacker with the same user's rights can modify `.venv`, `.vet/vet.db`,
   `tools.lock` or `config/default.yaml`, or replace `gpg`/`minisign`/`cosign`
-  on `PATH`. Protecting against a local same-user attacker is outside the
-  current threat model; use a separate account, disk encryption and OS
-  hardening for that.
+  on `PATH`. Owner-only ACLs/POSIX modes on quarantine and state paths protect
+  against other local accounts, not against that same-user attacker.
+  Protecting against a local same-user attacker is outside the current threat
+  model; use a separate account, disk encryption and OS hardening for that.
 - `vet` is a user-mode tool: it never requests administrator rights and does
   not disable Defender's real-time protection or change Defender settings.
 - The public APIs (VirusTotal, MalwareBazaar, OSV, GitHub, PyPI, npm,
@@ -260,8 +265,13 @@ problems were found by these checks"; it never means the software is safe.
 - **Detached signature verifiers are not pinned.** Pin `gpg`, `minisign` and
   `cosign` (and route their invocation through the worker boundary) before
   treating detached signature results as a hardened boundary.
-- **Hash-pin Python dependencies** and record the interpreter build; consider
-  running `vet` from a signed, reproducible package.
+- **Dependency locking is hash-pinned but not attested.** `requirements.lock`
+  covers runtime, dev, GUI and Hatchling build-backend packages for CPython
+  3.12/Windows and is enforced by `pip --require-hashes`, but it does not
+  attest the CPython interpreter build, wheel publisher identity or the
+  mutable `.venv`, and other Python/platform versions need a reviewed lock
+  regeneration. Record the interpreter build and consider running `vet` from a
+  signed, reproducible package.
 - **Archive limits are per archive and per member.** Entry count, per-entry
   and total uncompressed size, compression ratio and nesting depth are
   enforced, and unsafe archives are removed on failure; there is not yet a
@@ -276,16 +286,20 @@ problems were found by these checks"; it never means the software is safe.
 - **Only ZIP and tar archives** (tar, tar.gz, tar.bz2, tar.xz) are unpacked.
   7z, RAR, encrypted ZIP, corrupt archives and other formats are INCOMPLETE
   (REVIEW), never PASS.
-- **The SQLite audit trail can be edited by the local user**; it is a
-  convenience record, not tamper-evident storage.
+- **The SQLite audit trail can be edited by the local user.** Database files
+  and dedicated state directories are hardened to owner-only ACLs/modes on
+  every initialization (and shared-directory databases have only their DB
+  files/sidecars hardened), but a same-user attacker can still edit or replace
+  the database; it is a convenience record, not tamper-evident storage.
 
 ## Reviewing changes to the trusted computing base
 
 Changes to the trust verifier, `tools.lock` handling, risk engine, scan
 pipeline, external adapters/worker, the VirusTotal upload/poll path, YARA
 rules/manifest, package/repository intake or provenance plugins, archive
-extraction, provenance expectations, download policy, quarantine or reporting
-should be reviewed with extra care:
+extraction, provenance expectations, download policy, quarantine, database
+permission hardening (`core/permissions.py`, `storage/db.py`), dependency lock
+or reporting should be reviewed with extra care:
 
 1. Run `pytest` and `ruff check .`.
 2. Run `vet tools verify` and confirm every pinned tool that is expected to be
@@ -293,4 +307,8 @@ should be reviewed with extra care:
 3. Update the relevant verification record, YARA rule manifest and `tools.lock`
    evidence when a tool or ruleset changes, following
    [the re-pin runbook](tool-repin-runbook.md).
-4. Keep this document in sync with what the code actually trusts.
+4. Regenerate `requirements.lock` only after reviewing the dependency changes,
+   and verify a fresh venv with `pip install --require-hashes -r
+   requirements.lock` followed by `pip install --no-deps --no-build-isolation
+   -e .` before updating the test baseline.
+5. Keep this document in sync with what the code actually trusts.

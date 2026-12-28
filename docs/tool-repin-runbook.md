@@ -88,7 +88,7 @@ Statuses reported by `vet tools verify`:
 | `signer_mismatch` | Authenticode subject/thumbprint differ, or detached verification returned `identity_mismatch`. |
 | `inspection_failed` | Inspection or the verifier was unavailable, threw, returned something unusable, or an unknown method was reached. |
 
-## Current pending pins (2026-12-27)
+## Current pending pins (verified 2026-12-28)
 
 - `clamav-clamscan` 1.5.5 and `yara-yara64` 4.6.0 are pinned with
   `verification_method = "sha256-pin"` because their Windows binaries are

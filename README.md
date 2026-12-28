@@ -44,7 +44,14 @@ item blocked on human approval and one optional package scanner unpinned:
 - Immutable data model (`Artifact`, `Finding`, `Report`, `PluginRun`,
   `Approval`, expectations, signature records, package/repository subjects),
   SQLite storage schema v2 (idempotent migration from v1) for scans, findings,
-  approvals, reputation cache, tool verification history and key/value state
+  approvals, reputation cache, tool verification history and key/value state;
+  `Database.initialize()` re-hardens dedicated state directories and database
+  files/sidecars to the current user on every open (shared-directory databases
+  harden only the DB files), and permission failures become `StorageError`
+- Hash-pinned dependency lock (`requirements.lock`) for runtime, dev, GUI and
+  the Hatchling build backend on CPython 3.12/Windows, installed with
+  `pip install --require-hashes`; `pyproject.toml` stays version-ranged and
+  lock updates are deliberate reviews
 - HTTPS-only download with manual redirect recording, size limits, streaming
   hashes and a read-only, hash-addressed quarantine with provenance sidecars
 - Local file intake: SHA-256/SHA-1/MD5, magic-byte file type detection and
@@ -115,8 +122,9 @@ item blocked on human approval and one optional package scanner unpinned:
   as the same user, and detached-signature verifier binaries
   (`gpg`/`minisign`/`cosign`) are not yet pinned in `tools.lock` or routed
   through the worker
-- GUI coverage/score breakdown (the core does not compute these fields yet);
-  Chinese guide refresh beyond its 2026-12-22 snapshot
+- GUI coverage/score breakdown (the core does not compute these fields yet)
+- Attestation of the CPython interpreter build and wheel provenance beyond the
+  hash-pinned `requirements.lock` (the lock itself does not attest them)
 
 See [`vet_build_plan_and_checklist_new.md`](vet_build_plan_and_checklist_new.md)
 for the full revised roadmap.
@@ -126,7 +134,9 @@ for the full revised roadmap.
 - Windows 10/11 (primary); the core is cross-platform, but tool verification
   needs Windows PowerShell and Authenticode, so pinned tools fail closed on
   other platforms
-- Python 3.11 or newer (developed and tested with CPython 3.12.10)
+- Python 3.11 or newer (developed and tested with CPython 3.12.10).
+  `requirements.lock` targets the CPython 3.12/Windows development environment;
+  another Python/platform combination needs a reviewed lock regeneration
 - For the desktop GUI: Tkinter (Tcl/Tk 8.6; included in the standard
   python.org Windows installer) and optionally `tkinterdnd2` for native
   Explorer drag-and-drop. Without `tkinterdnd2` (or if the bundled tkdnd
@@ -136,9 +146,11 @@ for the full revised roadmap.
 ## Install
 
 From the repository root, run the setup script once. It finds Python 3.11+,
-creates `.venv` (if needed), installs `vet` in editable mode with the dev tools
-and the desktop GUI extra (`.[dev,gui]`), and runs offline self-checks (a dummy
-CLI scan plus a GUI import check):
+creates `.venv` (if needed), installs the hash-pinned runtime, dev, GUI and
+build-backend dependencies from `requirements.lock` with
+`pip install --require-hashes -r requirements.lock`, installs `vet` in editable
+mode with `--no-deps --no-build-isolation -e .`, and runs offline self-checks
+(a dummy CLI scan plus a GUI import check):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
@@ -156,8 +168,17 @@ Manual equivalent:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,gui]"
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
+.\.venv\Scripts\python.exe -m pip install --no-deps --no-build-isolation -e .
 ```
+
+`requirements.lock` pins exact versions and hashes for runtime, dev, GUI and
+the Hatchling editable-build backend for CPython 3.12 on Windows, constrained
+to the versions exercised by the full test suite on 2026-12-28. Regenerate it
+deliberately after reviewing dependency updates (the header documents the
+`pip-compile --generate-hashes --all-build-deps --extra dev --extra gui`
+command). The lock pins package versions and hashes but does not attest the
+CPython build or wheel publisher identity.
 
 This installs the `vet` CLI launcher (`.venv\Scripts\vet.exe`) and the desktop
 GUI launcher (`.venv\Scripts\vet-gui.exe`, a `pythonw` GUI-subsystem executable
@@ -855,7 +876,7 @@ is intentional.
 
 Pinned tools currently in [`tools.lock`](tools.lock):
 
-| Tool | Pin | Status on 2026-12-27 | Record |
+| Tool | Pin | Status on 2026-12-28 | Record |
 | --- | --- | --- | --- |
 | `microsoft-defender-mpcmdrun` 4.18.26110.10 | `authenticode` (9 checks) | **trusted** (human-approved) | [`microsoft-defender.md`](docs/tool-verification/microsoft-defender.md) |
 | `clamav-clamscan` 1.5.5 | `sha256-pin` (unsigned Windows binary; 5 checks, explicitly weak) | **pending** human approval | [`clamav.md`](docs/tool-verification/clamav.md) |
@@ -979,10 +1000,18 @@ quarantine/
   .incoming/                          partial downloads/snapshots, always cleaned up
 ```
 
-The root is restricted to the current user: on Windows, inherited ACLs are
-removed with `icacls` and only the current user is granted full control
-(children inherit that single entry); on POSIX directories are `0700` and
-files `0444`. The sidecar records SHA-256, SHA-1, MD5, size, original
+The quarantine root is restricted to the current user: on Windows, inherited
+ACLs are removed with `icacls` and only the current user is granted full
+control (children inherit that single entry); on POSIX directories are `0700`
+and stored files `0444`. The SQLite state under `.vet/` is hardened by the same
+shared `vet.core.permissions` helper: on every `Database.initialize()`, a
+dedicated state directory (containing only the database, sidecars, `logs` and
+`reports`) is restricted owner-only and each existing database file plus
+`-wal`/`-shm`/`-journal` sidecars is hardened as well; a custom database placed
+in a shared directory has only the database files hardened, leaving the parent
+and unrelated files untouched. A permission-hardening failure is reported as
+`StorageError` and aborts initialization rather than continuing with weaker
+permissions. The sidecar records SHA-256, SHA-1, MD5, size, original
 filename, original URL, the full redirect chain, final URL, final domain,
 content type, download time and quarantine time. `vet scan` on a local file
 never copies it into quarantine unless `--snapshot` is given (verified bytes
@@ -1029,15 +1058,17 @@ found.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The current baseline is **1359 passed, 4 skipped, 1 warning** (Windows, CPython
-3.12.10, 2026-12-28) with Ruff clean. The four skips are the real-engine tests
-in `tests/integration/test_real_engines.py` that wait on human approval for the
-ClamAV/YARA pins plus the two-engine EICAR gate; all other real-engine tests
-(Defender EICAR, unavailable/pending scanner, known-clean fixture with the
-trusted engine) and every fake-worker test run. The warning is intentional in
-the test suite (invalid-input/expected-warning path), not a failed check. The
-suite covers unit tests (models, risk rules, hashing, file type, config,
-quarantine, download, VirusTotal, MalwareBazaar, OSV and lockfile parsers,
+The current baseline is **1366 passed, 6 skipped, 1 warning** (Windows, CPython
+3.12.10, 2026-12-28) with Ruff clean. Four skips are the real-engine tests in
+`tests/integration/test_real_engines.py` that wait on human approval for the
+ClamAV/YARA pins plus the two-engine EICAR gate; the other two are the
+POSIX-permission tests in `tests/unit/test_permissions.py` skipped on Windows.
+All other real-engine tests (Defender EICAR, unavailable/pending scanner,
+known-clean fixture with the trusted engine) and every fake-worker test run.
+The warning is intentional in the test suite (invalid-input/expected-warning
+path), not a failed check. The suite covers unit tests (models, risk rules,
+hashing, file type, config, quarantine and database/state permission hardening,
+download, VirusTotal, MalwareBazaar, OSV and lockfile parsers,
 provider cache and result-only lookup refresh, package/repository intake and plugins, pinned YARA manifest,
 external-engine fake-worker adapters, storage and v1 -> v2 migration, lockfile
 and generalized trust methods, detached signatures, expectations and manifests,
@@ -1059,7 +1090,7 @@ Layout:
 src/vet/
   __main__.py   `python -m vet` entry point
   cli/          Typer app and commands (scan, download, package, repo, report, history, approve, gui, tools)
-  core/         models, config, logging, errors, risk engine, scan pipeline, shared workflow, approval service
+  core/         models, config, logging, errors, owner-only permission hardening, risk engine, scan pipeline, shared workflow, approval service
   gui/          Tkinter desktop window, scan service and presentation helpers
   intake/       hashing, file type, local files, download, quarantine, expectations, safe archives, package/repo intake
   scanners/     plugin interface, registry, built-ins (dummy, VirusTotal, MalwareBazaar, OSV, artifact, archive,
@@ -1068,11 +1099,12 @@ src/vet/
   storage/      SQLite repository (schema v2 migration) and plugin cache
   trust/        Authenticode inspection, detached signatures, tools.lock parser, trust verifier
 rules/yara/     vendored signature-base rules + SHA-256 manifest
-scripts/setup.ps1  one-command Windows setup (venv, .[dev,gui] install, optional PATH, smoke + GUI checks)
+scripts/setup.ps1  one-command Windows setup (venv, hash-pinned requirements.lock install, editable vet install, optional PATH, smoke + GUI checks)
 vet.cmd            repo-root launcher for .venv\Scripts\vet.exe
 vet-gui.cmd        repo-root desktop GUI launcher (forwards dropped-file/CLI args)
 config/default.yaml
 tools.lock
+requirements.lock  hash-pinned runtime/dev/GUI/build-backend dependencies (CPython 3.12/Windows)
 docs/           trusted computing base, architecture design, re-pin runbook, tool verification records and the Chinese guide
 tests/          unit/, integration/, fixtures/
 quarantine/     default quarantine root (contents gitignored)
@@ -1130,10 +1162,14 @@ quarantine/     default quarantine root (contents gitignored)
   them. YARA's vendored `signature-base` rules are a snapshot with a manifest
   and age limit; missing, changed or stale rules are INCOMPLETE. Matching no
   YARA rule is not proof of safety.
-- **Local state is not tamper-evident.** A local user with your rights can edit
-  `.vet/vet.db`, `tools.lock`, `.venv` or replace verifier executables on
-  `PATH`. See [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md)
-  for the full list of assumptions and gaps.
+- **Local state is not tamper-evident.** Dedicated state/quarantine directories
+  and database files are hardened to owner-only ACLs/POSIX modes at
+  initialization, and `requirements.lock` hash-pins installed dependencies, but
+  the lock does not attest the CPython build or wheels. A local user with your
+  rights can still edit `.vet/vet.db`, `tools.lock`, `.venv` or replace
+  verifier executables on `PATH`. See
+  [`docs/trusted-computing-base.md`](docs/trusted-computing-base.md) for the
+  full list of assumptions and gaps.
 - **Downloads do not block private or loopback hosts.** `vet download` accepts
   any syntactically valid HTTPS URL, including `localhost`, loopback, LAN or
   cloud-metadata addresses. It performs no server-side request forgery
@@ -1166,6 +1202,6 @@ quarantine/     default quarantine root (contents gitignored)
 - [`docs/tool-verification/microsoft-defender.md`](docs/tool-verification/microsoft-defender.md)
 - [`docs/tool-verification/clamav.md`](docs/tool-verification/clamav.md) (pinned, pending human approval)
 - [`docs/tool-verification/yara.md`](docs/tool-verification/yara.md) (pinned, pending human approval)
-- [`docs/系统设计与使用指南.md`](docs/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) (detailed design and usage guide in Chinese; dated 2026-12-22 snapshot — see `docs/architecture_design.md` §1.3)
+- [`docs/系统设计与使用指南.md`](docs/%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) (detailed design and usage guide in Chinese; synchronized with the 2026-12-28 baseline — see `docs/architecture_design.md` §1.3 / §13.2)
 - [`vet_build_plan_and_checklist_new.md`](vet_build_plan_and_checklist_new.md) (revised plan)
 - [`vet build plan and checklist.md`](vet%20build%20plan%20and%20checklist.md)

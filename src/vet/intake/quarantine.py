@@ -22,7 +22,6 @@ import json
 import os
 import shutil
 import stat
-import subprocess
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,62 +30,17 @@ from typing import Any
 
 from vet.core.errors import QuarantineError
 from vet.core.models import SourceInfo, to_iso, utc_now
+from vet.core.permissions import PermissionHardeningError
+from vet.core.permissions import harden_directory as _harden_directory
 from vet.intake.hashing import Hashes
-
-
-def _icacls_executable() -> str:
-    system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
-    candidate = Path(system_root) / "System32" / "icacls.exe"
-    return str(candidate) if candidate.is_file() else "icacls"
 
 
 def harden_directory(path: Path) -> None:
     """Restrict a directory so only the current user can access it."""
-    path = Path(path)
-    if os.name == "nt":
-        user = os.environ.get("USERNAME", "").strip()
-        domain = os.environ.get("USERDOMAIN", "").strip()
-        if not user:
-            raise QuarantineError("Cannot restrict quarantine permissions: USERNAME is not set.")
-        principal = f"{domain}\\{user}" if domain else user
-        icacls = _icacls_executable()
-        try:
-            result = subprocess.run(
-                [icacls, str(path), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout or "").strip()
-                raise QuarantineError(
-                    f"Failed to restrict permissions on {path} (icacls exit {result.returncode}): {detail}"
-                )
-            listing = subprocess.run(
-                [icacls, str(path)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise QuarantineError(f"Failed to restrict permissions on {path}: {exc}") from exc
-        if listing.returncode != 0:
-            detail = (listing.stderr or listing.stdout or "").strip()
-            raise QuarantineError(
-                f"Failed to verify permissions on {path} (icacls exit "
-                f"{listing.returncode}): {detail}"
-            )
-        if "(I)" in listing.stdout:
-            raise QuarantineError(
-                f"Permissions on {path} still contain inherited entries after hardening."
-            )
-    else:
-        try:
-            os.chmod(path, 0o700)
-        except OSError as exc:
-            raise QuarantineError(f"Failed to restrict permissions on {path}: {exc}") from exc
+    try:
+        _harden_directory(path)
+    except PermissionHardeningError as exc:
+        raise QuarantineError(str(exc)) from exc
 
 
 def remove_tree(path: str | Path) -> None:
