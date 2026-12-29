@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import logging
 import lzma
 import stat
 import tarfile
@@ -509,6 +510,71 @@ def test_total_declared_carries_previous_entries(tmp_path):
             declared_size=4,
             total_declared=98,
             config=TinyLimits(max_entry_bytes=100, max_total_bytes=100),
+        )
+
+
+def test_declared_limits_are_inclusive_at_exact_boundary(tmp_path):
+    config = TinyLimits(max_entry_bytes=4, max_total_bytes=4, max_compression_ratio=1000.0)
+    entry, total_declared, total_actual = run_extract_member(
+        tmp_path,
+        data=b"abcd",
+        declared_size=4,
+        config=config,
+        archive_size=4,
+    )
+    assert entry.size_bytes == 4
+    assert total_declared == 4
+    assert total_actual == 4
+    with pytest.raises(
+        ArchiveLimitError, match="declares 5 bytes, exceeding the 4 byte per-entry limit"
+    ):
+        run_extract_member(
+            tmp_path,
+            data=b"abcde",
+            declared_size=5,
+            config=config,
+            archive_size=4,
+        )
+
+
+def test_large_declared_entry_limit_message_reports_exact_bytes_and_mib(tmp_path, caplog):
+    with caplog.at_level(logging.DEBUG, logger="vet.intake.archive"):
+        with pytest.raises(
+            ArchiveLimitError,
+            match=(
+                r"declares 305,750,088 bytes \(291\.6 MiB\), exceeding the "
+                r"67,108,864 byte \(64\.0 MiB\) per-entry limit "
+                r"\(archive\.max_entry_size_mb=64\)"
+            ),
+        ):
+            run_extract_member(
+                tmp_path,
+                declared_size=305_750_088,
+                config=ArchiveConfig(),
+                archive_size=225_800_047,
+            )
+    assert any(
+        "declared_size=305750088" in record.getMessage()
+        and "limit_bytes=67108864" in record.getMessage()
+        and "exceeds=True" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_declared_total_limit_message_reports_exact_bytes_and_mib(tmp_path):
+    with pytest.raises(
+        ArchiveLimitError,
+        match=(
+            r"268,435,456 byte \(256\.0 MiB\) total size limit "
+            r"at member 'member\.bin' \(archive\.max_total_size_mb=256\)"
+        ),
+    ):
+        run_extract_member(
+            tmp_path,
+            declared_size=4,
+            total_declared=268_435_456,
+            config=ArchiveConfig(max_entry_size_mb=512),
+            archive_size=225_800_047,
         )
 
 

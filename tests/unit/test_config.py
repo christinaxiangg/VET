@@ -20,6 +20,26 @@ def test_repo_default_config_resolves_against_repo(repo_root):
     assert cfg.virustotal.enabled is True
     assert cfg.virustotal.api_key == ""
     assert cfg.download.max_size_mb == 512
+    assert cfg.archive.max_entry_size_mb == 64
+    assert cfg.archive.max_total_size_mb == 256
+    assert cfg.archive.max_compression_ratio == 100.0
+
+
+def test_archive_limits_can_be_raised_for_trusted_large_archives(tmp_path):
+    cfg_path = write_config(
+        tmp_path,
+        {
+            "archive": {
+                "max_entry_size_mb": 512,
+                "max_total_size_mb": 1024,
+            }
+        },
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.archive.max_entry_size_mb == 512
+    assert cfg.archive.max_entry_bytes == 512 * 1024 * 1024
+    assert cfg.archive.max_total_size_mb == 1024
+    assert cfg.archive.max_total_bytes == 1024 * 1024 * 1024
 
 
 def test_repo_default_config_is_discovered_from_cwd(repo_root):

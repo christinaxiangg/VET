@@ -272,11 +272,14 @@ problems were found by these checks"; it never means the software is safe.
   mutable `.venv`, and other Python/platform versions need a reviewed lock
   regeneration. Record the interpreter build and consider running `vet` from a
   signed, reproducible package.
-- **Archive limits are per archive and per member.** Entry count, per-entry
-  and total uncompressed size, compression ratio and nesting depth are
-  enforced, and unsafe archives are removed on failure; there is not yet a
-  global wall-clock budget for scanning a highly nested archive in a single
-  command.
+- **Archive limits are per archive and per member.** Entry count (1000),
+  per-entry size (64 MiB), total uncompressed size (256 MiB), compression
+  ratio (100:1) and nesting depth (2) are enforced fail-closed, with partial
+  extraction trees removed on failure; limit findings report exact
+  thousands-grouped bytes and MiB plus the controlling config key. Raising the size limits in config is an
+  explicit operator decision for trusted large archives and increases local
+  resource use. There is not yet a global wall-clock budget for scanning a
+  highly nested archive in a single command.
 - **Approvals and `tools.lock` entries are human-readable records**, not
   cryptographically signed attestations; protect the repository and review
   changes. Re-pinning follows [the re-pin runbook](tool-repin-runbook.md).

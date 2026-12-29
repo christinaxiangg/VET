@@ -14,6 +14,18 @@ This revision is **dependency-ordered, not calendar-ordered**. A phase is a gate
 
 `vet` verifies downloaded software in layers by orchestrating existing scanners. It must verify its own scanners first, because a compromised scanner can report compromised software as clean. A PASS means **no known problems were found**, never that the software is safe.
 
+The system should detect:
+1. Malware, backdoors and trojans.
+2. Credential theft and data exfiltration.
+3. Reverse shells and unauthorized remote access.
+4. Obfuscated or dynamically generated code.
+5. Suspicious startup mechanisms and persistence.
+6. Malicious build scripts and installation hooks.
+7. Vulnerable or suspicious third-party dependencies.
+8. Unexpected network communication.
+9. Unauthorized file, registry and system modifications.
+10. Known malicious signatures and suspicious binary characteristics.
+
 These rules apply to every phase and every interface:
 
 - **Never trust popularity.** Open source, widely used, recommended or "official-looking" is not evidence. Trust only independently verifiable evidence, and keep that trust explicit, auditable and revocable.

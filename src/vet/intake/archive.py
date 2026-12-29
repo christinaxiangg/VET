@@ -20,6 +20,7 @@ Partial extraction trees are removed on every failure.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import stat
 import tarfile
@@ -33,6 +34,8 @@ from vet.core.config import ArchiveConfig
 from vet.core.errors import VetError
 from vet.core.models import FileTypeInfo
 from vet.intake.quarantine import remove_tree
+
+logger = logging.getLogger(__name__)
 
 _CHUNK_SIZE = 1024 * 1024
 
@@ -144,6 +147,21 @@ def _normalize_member_name(raw_name: str, *, is_dir_hint: bool) -> tuple[list[st
     return parts, is_dir
 
 
+def _format_size(value: int, *, plural: bool) -> str:
+    """Format a byte limit for diagnostics, adding MiB for large values."""
+    unit = "bytes" if plural else "byte"
+    text = f"{value:,} {unit}"
+    if value >= 1024 * 1024:
+        text += f" ({value / (1024 * 1024):.1f} MiB)"
+    return text
+
+
+def _config_hint(config: object, key: str) -> str:
+    """Name the config knob that controls a limit when it is available."""
+    value = getattr(config, key, None)
+    return "" if value is None else f" (archive.{key}={value})"
+
+
 def _check_declared_size(
     declared_size: int,
     total_declared: int,
@@ -154,35 +172,57 @@ def _check_declared_size(
     if declared_size < 0:
         raise ArchiveLimitError(f"Archive member {label!r} declares a negative size.")
     if declared_size > config.max_entry_bytes:
+        logger.debug(
+            "archive per-entry limit exceeded member=%r declared_size=%d "
+            "limit_bytes=%d exceeds=%s",
+            label,
+            declared_size,
+            config.max_entry_bytes,
+            declared_size > config.max_entry_bytes,
+        )
+        limit = _format_size(config.max_entry_bytes, plural=False)
+        hint = _config_hint(config, "max_entry_size_mb")
         raise ArchiveLimitError(
-            f"Archive member {label!r} declares {declared_size} bytes, exceeding the "
-            f"{config.max_entry_bytes} byte per-entry limit."
+            f"Archive member {label!r} declares {_format_size(declared_size, plural=True)}, "
+            f"exceeding the {limit} per-entry limit{hint}."
         )
     new_total = total_declared + declared_size
     if new_total > config.max_total_bytes:
+        logger.debug(
+            "archive total size limit exceeded member=%r declared_total=%d "
+            "limit_bytes=%d exceeds=%s",
+            label,
+            new_total,
+            config.max_total_bytes,
+            new_total > config.max_total_bytes,
+        )
+        limit = _format_size(config.max_total_bytes, plural=False)
+        hint = _config_hint(config, "max_total_size_mb")
         raise ArchiveLimitError(
-            f"Archive declares more than the {config.max_total_bytes} byte total size limit "
-            f"at member {label!r}."
+            f"Archive declares more than the {limit} total size limit "
+            f"at member {label!r}{hint}."
         )
     denominator = max(archive_size, 1)
+    ratio_hint = _config_hint(config, "max_compression_ratio")
     if declared_size > config.max_compression_ratio * denominator:
         raise ArchiveLimitError(
             f"Archive member {label!r} declares a compression ratio above "
-            f"{config.max_compression_ratio:g} relative to the archive size."
+            f"{config.max_compression_ratio:g} relative to the archive size{ratio_hint}."
         )
     if new_total > config.max_compression_ratio * denominator:
         raise ArchiveLimitError(
             f"Archive total declared size exceeds the {config.max_compression_ratio:g} "
-            "compression ratio limit relative to the archive size."
+            f"compression ratio limit relative to the archive size{ratio_hint}."
         )
     return new_total
 
 
 def _check_ratio(total_actual: int, config: ArchiveConfig, archive_size: int, label: str) -> None:
     if total_actual > config.max_compression_ratio * max(archive_size, 1):
+        hint = _config_hint(config, "max_compression_ratio")
         raise ArchiveLimitError(
             f"Archive member {label!r} expands beyond the {config.max_compression_ratio:g} "
-            "compression ratio limit relative to the archive size."
+            f"compression ratio limit relative to the archive size{hint}."
         )
 
 
@@ -241,15 +281,18 @@ def _extract_member(
                     break
                 actual += len(chunk)
                 if actual > config.max_entry_bytes:
+                    limit = _format_size(config.max_entry_bytes, plural=False)
+                    hint = _config_hint(config, "max_entry_size_mb")
                     raise ArchiveLimitError(
                         f"Archive member {label!r} expands beyond the "
-                        f"{config.max_entry_bytes} byte per-entry limit."
+                        f"{limit} per-entry limit{hint}."
                     )
                 new_total = total_actual + actual
                 if new_total > config.max_total_bytes:
+                    limit = _format_size(config.max_total_bytes, plural=False)
+                    hint = _config_hint(config, "max_total_size_mb")
                     raise ArchiveLimitError(
-                        f"Archive expands beyond the {config.max_total_bytes} byte total "
-                        "size limit."
+                        f"Archive expands beyond the {limit} total size limit{hint}."
                     )
                 _check_ratio(actual, config, archive_size, label)
                 _check_ratio(new_total, config, archive_size, label)

@@ -1389,7 +1389,10 @@ Guard sequence:
 - **Declared-size checks before extraction:** per-entry size, running total
   size and compression ratio relative to the archive size. Negative sizes
   are rejected. Actual bytes are counted per chunk while streaming, so a
-  lying header cannot bypass the limits.
+  lying header cannot bypass the limits. Size-limit diagnostics show the exact
+  byte counts (thousands-grouped) plus MiB for large values (observed and
+  limit), name the controlling `archive.*` config key, and debug-log the raw
+  comparison operands; limits are inclusive at the boundary.
 - **Target preparation:** reject symlink components and pre-existing files;
   create directories `0700`; create regular files with exclusive mode `"xb"`
   (never overwrite); set POSIX files to `0444`. Entry names must stay under
@@ -1405,7 +1408,12 @@ Guard sequence:
   cleanup job yet. The pipeline's mapping of extractor errors is in §5.4.
 
 Limits are per archive/member (plus depth), with no global wall-clock or
-total-scan-byte budget yet.
+total-scan-byte budget yet. Defaults are 2 levels, 1000 entries, 64 MiB per
+entry, 256 MiB total uncompressed and a 100:1 compression ratio; exceeding any
+of them is a genuine fail-closed HIGH REJECT, not a comparison warning. An
+operator who trusts a larger archive can raise `archive.max_entry_size_mb` or
+`archive.max_total_size_mb` in config and re-scan, accepting the increased
+disk/time cost; the defaults stay conservative for untrusted input.
 
 ### 6.10 SQLite storage
 

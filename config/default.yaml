@@ -35,6 +35,9 @@ download:
 
 archive:
   # Safety limits for unpacking archives before scanning (when --scan-archives is used).
+  # Exceeding any limit rejects the archive fail-closed (HIGH COMPLETE) and removes
+  # the partial extraction tree. Raise max_entry_size_mb / max_total_size_mb only
+  # when you trust a large archive; the rejection evidence reports exact bytes and MiB.
   max_depth: 2              # archive nesting depth expanded (0 = no nested archives)
   max_entries: 1000
   max_entry_size_mb: 64

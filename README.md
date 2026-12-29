@@ -405,7 +405,14 @@ Provenance and archive options:
   links, special files, duplicate names) and size/entry/ratio limit
   violations are rejected; encrypted, corrupt, unsupported or too-deeply
   nested archives are INCOMPLETE (REVIEW), never PASS. Depth, entry, size and
-  compression limits live under `archive` in the config.
+  compression limits live under `archive` in the config (defaults:
+  `max_depth: 2`, `max_entries: 1000`, `max_entry_size_mb: 64`,
+  `max_total_size_mb: 256`, `max_compression_ratio: 100.0`). Limit diagnostics
+  report the exact byte count (grouped with thousands separators) and MiB for
+  both the observed value and the limit, plus the config key that controls it. Raising
+  `archive.max_entry_size_mb` or `archive.max_total_size_mb` is an explicit
+  decision for trusted large archives; partial extraction trees are still
+  removed on any failure.
 - `--confidential` marks the artifact so every `external_lookup` plugin
   (VirusTotal, MalwareBazaar, OSV, Scorecard and other external reputation
   lookups) is skipped and recorded as an explicit LOW INCOMPLETE finding
@@ -955,7 +962,7 @@ directory.
 | `quarantine` | `path` - quarantine root |
 | `logging` | `level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`), `file` (empty/`null` disables) |
 | `download` | `max_size_mb`, `max_redirects`, `timeout_seconds`, `user_agent` |
-| `archive` | `max_depth`, `max_entries`, `max_entry_size_mb`, `max_total_size_mb`, `max_compression_ratio` |
+| `archive` | `max_depth` (2), `max_entries` (1000), `max_entry_size_mb` (64), `max_total_size_mb` (256), `max_compression_ratio` (100.0); over-limit archives are rejected fail-closed, so raise limits only for trusted large archives |
 | `virustotal` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds`, `upload_poll_interval_seconds`, `upload_poll_timeout_seconds`, `upload_max_file_size_mb`, `cache_version` |
 | `malwarebazaar` | `enabled`, `api_key`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `not_found_cache_ttl_seconds`, `min_interval_seconds`, `cache_version` |
 | `osv` | `enabled`, `base_url`, `timeout_seconds`, `cache_ttl_seconds`, `min_interval_seconds`, `cache_version`, `max_lockfile_bytes` |
