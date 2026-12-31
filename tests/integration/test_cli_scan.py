@@ -151,9 +151,10 @@ def test_scan_unknown_plugin_is_an_operational_error(runner, app_config, sample_
     assert "Unknown plugin 'nope'" in result.output
     normalized = " ".join(result.output.split())
     assert (
-        "Available: archive, artifact, clamav, defender, dummy, guarddog, "
-        "malwarebazaar, osv, package_provenance, repo_provenance, scorecard, "
-        "typosquat, virustotal, yara"
+        "Available: archive, artifact, bandit, capa, clamav, defender, die, dummy, "
+        "floss, gitleaks, grype, guarddog, malwarebazaar, osv, osv_scanner, "
+        "package_provenance, repo_provenance, scorecard, semgrep, syft, typosquat, "
+        "virustotal, yara"
     ) in normalized
     assert db_for(app_config).list_scans() == []
 

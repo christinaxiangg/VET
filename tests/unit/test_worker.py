@@ -339,15 +339,24 @@ def test_registry_metadata_for_builtin_plugins():
     assert set(plugins) == {
         "archive",
         "artifact",
+        "bandit",
+        "capa",
         "clamav",
         "defender",
+        "die",
         "dummy",
+        "floss",
+        "gitleaks",
+        "grype",
         "guarddog",
         "malwarebazaar",
         "osv",
+        "osv_scanner",
         "package_provenance",
         "repo_provenance",
         "scorecard",
+        "semgrep",
+        "syft",
         "typosquat",
         "virustotal",
         "yara",
@@ -363,6 +372,55 @@ def test_registry_metadata_for_builtin_plugins():
     assert default_plugin_names() == ["virustotal"]
 
 
+def test_phase4_plugin_metadata_is_opt_in_external_and_tool_bound():
+    from vet.scanners.engines import (
+        BanditPlugin,
+        CapaPlugin,
+        DiePlugin,
+        FlossPlugin,
+        GitleaksPlugin,
+        GrypePlugin,
+        OsvScannerPlugin,
+        SemgrepPlugin,
+        SyftPlugin,
+    )
+
+    expected_tools = {
+        "capa": "capa",
+        "floss": "floss",
+        "die": "die",
+        "semgrep": "semgrep",
+        "bandit": "bandit",
+        "gitleaks": "gitleaks",
+        "osv_scanner": "osv-scanner",
+        "syft": "syft",
+        "grype": "grype",
+    }
+    plugins = available_plugins()
+    for name, tool in expected_tools.items():
+        metadata = plugins[name]
+        assert metadata.default_enabled is False, name
+        assert metadata.execution == "external", name
+        assert metadata.requires_tool == tool, name
+        assert metadata.kind == "scanner", name
+    assert GrypePlugin.extra_tools == {"syft": "syft"}
+    for plugin_class in (
+        CapaPlugin,
+        FlossPlugin,
+        DiePlugin,
+        SemgrepPlugin,
+        BanditPlugin,
+        GitleaksPlugin,
+        OsvScannerPlugin,
+        SyftPlugin,
+    ):
+        assert plugin_class.extra_tools == {}, plugin_class.__name__
+    assert all(
+        name not in ("capa", "floss", "die", "semgrep", "bandit", "gitleaks", "osv_scanner", "syft", "grype")
+        for name in default_plugin_names()
+    )
+
+
 def test_resolve_plugin_names_handles_case_commas_and_defaults():
     assert resolve_plugin_names(None) == ["virustotal"]
     assert resolve_plugin_names(["ARCHIVE, dummy", "archive"]) == ["archive", "dummy"]
@@ -370,9 +428,10 @@ def test_resolve_plugin_names_handles_case_commas_and_defaults():
     with pytest.raises(UnknownPluginError) as excinfo:
         resolve_plugin_names(["nope"])
     assert (
-        "Available: archive, artifact, clamav, defender, dummy, guarddog, "
-        "malwarebazaar, osv, package_provenance, repo_provenance, scorecard, "
-        "typosquat, virustotal, yara"
+        "Available: archive, artifact, bandit, capa, clamav, defender, die, dummy, "
+        "floss, gitleaks, grype, guarddog, malwarebazaar, osv, osv_scanner, "
+        "package_provenance, repo_provenance, scorecard, semgrep, syft, typosquat, "
+        "virustotal, yara"
     ) in str(excinfo.value)
 
 

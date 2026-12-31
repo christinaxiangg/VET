@@ -1,0 +1,28 @@
+# Pinned Semgrep ruleset manifest for vet.
+#
+# The rules are project-local VET rules. The core verifies this manifest before
+# starting the external Semgrep worker and the worker verifies every file's
+# SHA-256 again before invoking Semgrep. A missing, changed or stale snapshot
+# is INCOMPLETE, never clean.
+
+source: "https://github.com/christinaxiangg/VET/blob/main/rules/semgrep/rules"
+license: "Project-local (VET repository)"
+retrieved_at: "2026-12-29"
+
+files:
+  - path: "rules/suspicious_powershell.yaml"
+    sha256: "aba7e17f749e2356a4e578a85cc26fa0dccef8194ace3794c3e3e16dbb0ba8fd"
+    source: "https://github.com/christinaxiangg/VET/blob/main/rules/semgrep/rules/suspicious_powershell.yaml"
+    license: "Project-local (VET repository)"
+  - path: "rules/install_scripts.yaml"
+    sha256: "0917f575251a30c9a5822c30f46571837795b58f2211b5d7ab2ff229fadab363"
+    source: "https://github.com/christinaxiangg/VET/blob/main/rules/semgrep/rules/install_scripts.yaml"
+    license: "Project-local (VET repository)"
+  - path: "rules/persistence.yaml"
+    sha256: "b7c2db28f55c91372fdc92782afe324bf27ea2b71ec7f716d47b1a67cd1b9273"
+    source: "https://github.com/christinaxiangg/VET/blob/main/rules/semgrep/rules/persistence.yaml"
+    license: "Project-local (VET repository)"
+  - path: "rules/installer.yaml"
+    sha256: "c105de0cc599a855de488ac584276ba42fc43e220cacb5b685f3db4eb716c6cf"
+    source: "https://github.com/christinaxiangg/VET/blob/main/rules/semgrep/rules/installer.yaml"
+    license: "Project-local (VET repository)"

@@ -1,0 +1,1 @@
+PowerShell is a scripting language and has cmdlets.

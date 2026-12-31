@@ -14,7 +14,8 @@ from vet.intake.expectations import build_expectation
 
 _PLUGIN_HELP = (
     "Plugin(s) to run: virustotal, malwarebazaar, osv, scorecard, artifact, archive, "
-    "package_provenance, repo_provenance, typosquat, defender, clamav, yara, guarddog, dummy. "
+    "package_provenance, repo_provenance, typosquat, defender, clamav, yara, guarddog, "
+    "capa, floss, die, semgrep, bandit, gitleaks, osv_scanner, syft, grype, dummy. "
     "Repeat the option or separate names with commas. Default: all default-enabled plugins."
 )
 

@@ -1,0 +1,15 @@
+rules:
+  - id: vet-suspicious-powershell-download-execute
+    languages:
+      - generic
+    severity: ERROR
+    message: Suspicious PowerShell download, encoded command or hidden-window execution pattern
+    metadata:
+      id: VET-SEMGREP-001
+      severity: high
+      description: Suspicious PowerShell download/execute or encoded command behavior
+      category: suspicious_powershell
+    pattern-regex: '(?i)(powershell|pwsh)(\.exe)?[^\n]{0,160}(-enc(odedcommand)?\b|-w(indowstyle)?\s+hidden\b|downloadstring|downloadfile|invoke-webrequest|net\.webclient|frombase64string|\biex\b|invoke-expression)'
+    paths:
+      include:
+        - "*"

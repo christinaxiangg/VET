@@ -24,16 +24,28 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vet.core.config import ArchiveConfig
 from vet.core.models import CheckStatus, Finding, Severity
+from vet.intake.archive import extract_archive
+from vet.intake.quarantine import remove_tree
+from vet.scanners.lockfiles import lockfile_kind
 
 MAX_CAPTURE_BYTES = 128 * 1024
 _OUTPUT_PREVIEW = 600
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MAX_REPORT_FINDINGS = 100
+_BINARY_KINDS = frozenset({"pe-exe", "pe-dll", "pe", "mz", "elf", "macho"})
+_SOURCE_SUBJECTS = frozenset({"package", "repo"})
+_VERSION_TOKEN_RE = re.compile(
+    r"(?<![0-9A-Za-z])[vV]?(\d+(?:\.\d+)+(?:[-+][0-9A-Za-z][0-9A-Za-z.-]*)?)"
+)
+_SBOM_SUFFIXES = (".spdx.json", ".cdx.json", ".spdx", ".cdx")
 
 
 @dataclass(frozen=True)
@@ -1165,9 +1177,2504 @@ def _guarddog(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+# ---------------------------------------------------------- Phase 4 helpers
+def _artifact_kind(raw: dict[str, Any]) -> str:
+    file_type = raw.get("file_type")
+    if isinstance(file_type, dict):
+        kind = str(file_type.get("kind") or "").strip().lower()
+        if kind:
+            return kind
+    return str(raw.get("kind") or "").strip().lower()
+
+
+def _subject_kind(raw: dict[str, Any]) -> str:
+    return str(raw.get("subject_kind") or "file").strip().lower()
+
+
+def _is_source_subject(raw: dict[str, Any]) -> bool:
+    return _subject_kind(raw) in _SOURCE_SUBJECTS
+
+
+def _is_binary_candidate(raw: dict[str, Any]) -> bool:
+    # Only recognized executable/container binary formats are sent to capa or
+    # FLOSS. Everything else gets an explicit neutral not-applicable result.
+    return _artifact_kind(raw) in _BINARY_KINDS
+
+
+def _extra_tool(request: dict[str, Any], name: str) -> Path:
+    tools = request.get("tools")
+    if not isinstance(tools, dict):
+        raise ValueError("Worker request did not include verified extra tool paths.")
+    raw = str(tools.get(name) or "").strip()
+    if not raw:
+        raise ValueError(f"Worker request did not include a verified '{name}' extra tool path.")
+    path = Path(raw)
+    if not path.is_file():
+        raise ValueError(f"Verified extra tool path is not a file: {path}")
+    return path
+
+
+def _archive_config(options: dict[str, Any]) -> ArchiveConfig:
+    raw = options.get("archive")
+    source = raw if isinstance(raw, dict) else {}
+    defaults = ArchiveConfig()
+
+    def bounded_int(key: str, default: int, minimum: int) -> int:
+        value = source.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            return default
+        return value
+
+    ratio = source.get("max_compression_ratio", defaults.max_compression_ratio)
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or ratio < 1.0:
+        ratio = defaults.max_compression_ratio
+    return ArchiveConfig(
+        max_depth=bounded_int("max_depth", defaults.max_depth, 0),
+        max_entries=bounded_int("max_entries", defaults.max_entries, 1),
+        max_entry_size_mb=bounded_int(
+            "max_entry_size_mb", defaults.max_entry_size_mb, 1
+        ),
+        max_total_size_mb=bounded_int(
+            "max_total_size_mb", defaults.max_total_size_mb, 1
+        ),
+        max_compression_ratio=float(ratio),
+    )
+
+
+def _extract_source_tree(
+    artifact_path: Path,
+    options: dict[str, Any],
+    check: str,
+    label: str,
+) -> tuple[Path | None, Path | None, Finding | None]:
+    """Safely extract a package/repo archive into a temporary source tree."""
+    temp_root = Path(tempfile.mkdtemp(prefix="vet-source-"))
+    tree = temp_root / "tree"
+    try:
+        entries = extract_archive(artifact_path, tree, _archive_config(options))
+    except Exception as exc:
+        remove_tree(temp_root)
+        return (
+            None,
+            None,
+            incomplete_finding(
+                check,
+                f"{label} source archive could not be safely unpacked",
+                f"{type(exc).__name__}: {exc}",
+                details={"extraction_failed": True},
+            ),
+        )
+    if not entries:
+        remove_tree(temp_root)
+        return (
+            None,
+            None,
+            incomplete_finding(
+                check,
+                f"{label} source archive contains no files to analyze",
+                "The archive was valid but contained no regular files; no clean result is assumed.",
+                details={"extraction_failed": True, "empty_archive": True},
+            ),
+        )
+    return tree, temp_root, None
+
+
+def parse_tool_version(output: str) -> str | None:
+    """Extract a dotted tool version token from version command output."""
+    for raw_line in (output or "").splitlines():
+        match = _VERSION_TOKEN_RE.search(raw_line.strip())
+        if match:
+            return match.group(1)
+    return None
+
+
+def _probe_version(
+    check: str,
+    tool: Path,
+    args: list[str],
+    *,
+    timeout: float,
+    label: str,
+) -> tuple[str | None, Finding | None]:
+    result = run_command([str(tool), *args], timeout=timeout)
+    tool_version = parse_tool_version(f"{result.stdout}\n{result.stderr}")
+    if (
+        result.timed_out
+        or result.error
+        or result.returncode != 0
+        or tool_version is None
+    ):
+        if result.timed_out:
+            detail = result.error or f"{label} version probe timed out."
+        elif result.error:
+            detail = result.error
+        elif result.returncode != 0:
+            detail = (
+                f"{label} version command exited {result.returncode}: "
+                f"{preview(result.stderr or result.stdout)}"
+            )
+        else:
+            detail = f"Unrecognized {label} version output: {preview(result.stdout)}"
+        return None, incomplete_finding(
+            check,
+            f"{label} version could not be verified",
+            detail,
+            details={"timed_out": result.timed_out, "returncode": result.returncode},
+        )
+    return tool_version, None
+
+
+def _parse_json_stdout(stdout: str, label: str) -> tuple[Any | None, str]:
+    text = (stdout or "").strip()
+    if not text:
+        return None, f"{label} returned no JSON output."
+    try:
+        return json.loads(text), ""
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"{label} returned malformed JSON: {exc}"
+
+
+def _severity_label(raw: Any) -> Severity | None:
+    value = str(raw or "").strip().lower()
+    if value in {"critical", "crit"}:
+        return Severity.CRITICAL
+    if value in {"high", "error"}:
+        return Severity.HIGH
+    if value in {"medium", "moderate", "warning", "warn"}:
+        return Severity.MEDIUM
+    if value in {"low", "negligible"}:
+        return Severity.LOW
+    if value in {"info", "informational", "none", "unknown"}:
+        return Severity.INFO if value in {"info", "informational"} else None
+    return None
+
+
+def _severity_from_cvss(score: Any) -> Severity | None:
+    if isinstance(score, bool):
+        return None
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if value >= 9.0:
+        return Severity.CRITICAL
+    if value >= 7.0:
+        return Severity.HIGH
+    if value >= 4.0:
+        return Severity.MEDIUM
+    return Severity.LOW
+
+
+def _max_severity(current: Severity | None, candidate: Severity | None) -> Severity | None:
+    if candidate is None:
+        return current
+    if current is None or candidate.rank > current.rank:
+        return candidate
+    return current
+
+
+def _add_limit_finding(
+    findings: list[Finding],
+    total: int,
+    check: str,
+    label: str,
+) -> None:
+    if total > MAX_REPORT_FINDINGS:
+        findings.append(
+            incomplete_finding(
+                check,
+                f"{label} produced more findings than the report limit",
+                f"{total} findings reported; only the first {MAX_REPORT_FINDINGS} are listed.",
+            )
+        )
+
+
+def _snippet(value: str, limit: int = 160) -> str:
+    cleaned = " ".join(str(value or "").split())
+    return cleaned[:limit] + ("..." if len(cleaned) > limit else "")
+
+
+def _not_applicable(
+    check: str,
+    title: str,
+    evidence: str,
+    *,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return AdapterResult(
+        findings=(
+            clean_finding(
+                check,
+                title,
+                evidence,
+                details={"applicable": False, **(details or {})},
+            ),
+        )
+    ).to_response(protocol=1, worker_version="1.0.0", duration_ms=0)
+
+
+def _adapter_response(
+    result: AdapterResult,
+    *,
+    protocol: int,
+    worker_version: str,
+    started: float,
+    tool_version: str | None = None,
+) -> dict[str, Any]:
+    return AdapterResult(
+        findings=result.findings,
+        tool_version=tool_version if tool_version is not None else result.tool_version,
+        signature_db_version=result.signature_db_version,
+        exit_code=result.exit_code,
+    ).to_response(
+        protocol=protocol,
+        worker_version=worker_version,
+        duration_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
+# -------------------------------------------------------------------------- capa
+_CAPA_CAPABILITY_KEYWORDS = (
+    "persist",
+    "credential",
+    "keylog",
+    "password",
+    "network",
+    "socket",
+    "http",
+    "inject",
+    "ransom",
+    "encrypt",
+    "anti-analysis",
+    "evasion",
+    "shell",
+)
+
+
+def _capa(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "capa"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_binary_candidate(raw):
+        return _not_applicable(
+            check,
+            "capa is not applicable to this file type",
+            (
+                "capa analyzes binary capabilities. The artifact is a recognized non-binary "
+                "file type, so capa was not run (not applicable, not a clean binary result)."
+            ),
+        )
+    overall_timeout = _timeout(request, 180.0)
+    version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+    tool_version, version_problem = _probe_version(
+        check,
+        tool,
+        ["--version"],
+        timeout=version_timeout,
+        label="capa",
+    )
+    if version_problem is not None:
+        return _adapter_response(
+            AdapterResult(findings=(version_problem,)),
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+        )
+    result = run_command(
+        [str(tool), "-j", str(artifact_path)],
+        timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+    )
+    if result.timed_out:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    "capa scan timed out",
+                    result.error or "capa exceeded its time limit; result is incomplete.",
+                    details={"timed_out": True},
+                ),
+            )
+        )
+    elif result.error:
+        response = AdapterResult(
+            findings=(incomplete_finding(check, "capa scan could not run", result.error),),
+            exit_code=result.returncode,
+        )
+    elif result.returncode != 0:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    f"capa returned an error (exit {result.returncode})",
+                    f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    else:
+        payload, parse_error = _parse_json_stdout(result.stdout, "capa")
+        if parse_error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "capa output could not be parsed", parse_error),),
+                exit_code=result.returncode,
+            )
+        elif not isinstance(payload, dict):
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "capa output could not be parsed",
+                        "capa JSON output was not an object.",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            source = payload
+            if not isinstance(source.get("rules"), dict) and isinstance(payload.get("data"), dict):
+                source = payload["data"]
+            rules = source.get("rules")
+            if not isinstance(rules, dict):
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "capa output could not be parsed",
+                            "capa JSON output did not contain a rules object.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            elif not rules:
+                response = AdapterResult(
+                    findings=(
+                        clean_finding(
+                            check,
+                            "capa matched no capabilities",
+                            "capa completed and reported no rule matches.",
+                            details={"rule_count": 0},
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                findings: list[Finding] = []
+                malformed = ""
+                items = list(rules.items())
+                for rule_name, rule_data in items[:MAX_REPORT_FINDINGS]:
+                    if not isinstance(rule_name, str) or not isinstance(rule_data, dict):
+                        malformed = "capa rule entry was not a JSON object."
+                        break
+                    meta = rule_data.get("meta")
+                    if meta is None:
+                        meta = {}
+                    if not isinstance(meta, dict):
+                        malformed = "capa rule metadata was not a JSON object."
+                        break
+                    namespace = str(meta.get("namespace") or meta.get("scope") or "")
+                    raw_severity = str(meta.get("severity") or "").strip().lower()
+                    mapped = _severity_label(raw_severity)
+                    if mapped is None:
+                        haystack = f"{rule_name} {namespace}".lower()
+                        suspicious = any(
+                            keyword in haystack for keyword in _CAPA_CAPABILITY_KEYWORDS
+                        )
+                        severity = Severity.MEDIUM if suspicious else Severity.LOW
+                    else:
+                        # Capability matches are heuristic evidence, not a verdict.
+                        # Cap metadata severity at MEDIUM so one capability match
+                        # is REVIEW, never an automatic REJECT.
+                        severity = (
+                            Severity.MEDIUM if mapped.rank > Severity.MEDIUM.rank else mapped
+                        )
+                    description = str(meta.get("description") or "")
+                    attacks = meta.get("attack") or meta.get("att&ck") or []
+                    if isinstance(attacks, str):
+                        attack_list = [attacks]
+                    elif isinstance(attacks, list):
+                        attack_list = [str(item) for item in attacks[:20]]
+                    else:
+                        attack_list = []
+                    findings.append(
+                        detection_finding(
+                            check,
+                            f"capa capability: {_snippet(rule_name, 120)}",
+                            (
+                                f"capa matched rule {rule_name}"
+                                + (f" ({_snippet(description, 160)})" if description else "")
+                                + (
+                                    f". Namespace: {namespace}."
+                                    if namespace
+                                    else "."
+                                )
+                                + " Capability observations are heuristic evidence, not an automatic "
+                                "malware verdict."
+                            ),
+                            severity=severity,
+                            details={
+                                "rule": rule_name,
+                                "namespace": namespace,
+                                "severity_metadata": raw_severity or None,
+                                "severity_capped": mapped is not None
+                                and mapped.rank > Severity.MEDIUM.rank,
+                                "attack": attack_list,
+                                "weak_signal": True,
+                                "capability_heuristic": True,
+                            },
+                        )
+                    )
+                if malformed:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "capa output could not be parsed",
+                                malformed,
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    _add_limit_finding(findings, len(items), check, "capa")
+                    response = AdapterResult(findings=tuple(findings), exit_code=result.returncode)
+    return _adapter_response(
+        response,
+        protocol=protocol,
+        worker_version=worker_version,
+        started=started,
+        tool_version=tool_version,
+    )
+
+
+# ------------------------------------------------------------------------- FLOSS
+_FLOSS_PATTERNS: tuple[tuple[str, re.Pattern[str], Severity], ...] = (
+    (
+        "powershell",
+        re.compile(r"(?i)\b(powershell|pwsh)(\.exe)?\b"),
+        Severity.MEDIUM,
+    ),
+    (
+        "shell_command",
+        re.compile(r"(?i)(cmd(\.exe)?\s+/c\b|/bin/(sh|bash)\b|bash\s+-c\b)"),
+        Severity.MEDIUM,
+    ),
+    (
+        "download_pipe",
+        re.compile(
+            r"(?i)\b(curl|wget)\b[^\n]{0,120}\|\s*(sudo\s+)?(sh|bash|pwsh|powershell)\b"
+        ),
+        Severity.MEDIUM,
+    ),
+    (
+        "persistence",
+        re.compile(
+            r"(?i)(currentversion\\run|schtasks|register-scheduledtask|crontab\s+-|"
+            r"systemctl\s+enable)"
+        ),
+        Severity.MEDIUM,
+    ),
+    (
+        "credentials",
+        re.compile(r"(?i)(password|passwd|credential|api[_-]?key|secret|login)"),
+        Severity.MEDIUM,
+    ),
+    (
+        "url",
+        re.compile(r"(?i)https?://[^\s\"']+"),
+        Severity.LOW,
+    ),
+    (
+        "base64",
+        re.compile(r"(?i)(frombase64string|base64\s+(-d|--decode)|[A-Za-z0-9+/]{60,}={0,2})"),
+        Severity.LOW,
+    ),
+)
+
+
+def _floss_strings(payload: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
+    groups = payload.get("strings")
+    if not isinstance(groups, dict):
+        return {}, "FLOSS JSON output did not contain a strings object."
+    extracted: dict[str, list[str]] = {}
+    for group_name, items in groups.items():
+        if not isinstance(group_name, str) or not isinstance(items, list):
+            return {}, f"FLOSS strings group {group_name!r} was not a list."
+        values: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                values.append(item)
+            elif isinstance(item, dict):
+                value = item.get("string", item.get("value"))
+                if not isinstance(value, str):
+                    return {}, f"FLOSS string entry in {group_name!r} was malformed."
+                values.append(value)
+            else:
+                return {}, f"FLOSS string entry in {group_name!r} was malformed."
+        extracted[group_name] = values
+    return extracted, ""
+
+
+def _floss(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "floss"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_binary_candidate(raw):
+        return _not_applicable(
+            check,
+            "FLOSS is not applicable to this file type",
+            (
+                "FLOSS extracts strings from binary artifacts. The artifact is a recognized "
+                "non-binary file type, so FLOSS was not run (not applicable, not clean)."
+            ),
+        )
+    overall_timeout = _timeout(request, 180.0)
+    version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+    tool_version, version_problem = _probe_version(
+        check, tool, ["--version"], timeout=version_timeout, label="FLOSS"
+    )
+    if version_problem is not None:
+        return _adapter_response(
+            AdapterResult(findings=(version_problem,)),
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+        )
+    result = run_command(
+        [str(tool), "-j", str(artifact_path)],
+        timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+    )
+    if result.timed_out:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    "FLOSS scan timed out",
+                    result.error or "FLOSS exceeded its time limit; result is incomplete.",
+                    details={"timed_out": True},
+                ),
+            )
+        )
+    elif result.error:
+        response = AdapterResult(
+            findings=(incomplete_finding(check, "FLOSS scan could not run", result.error),),
+            exit_code=result.returncode,
+        )
+    elif result.returncode != 0:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    f"FLOSS returned an error (exit {result.returncode})",
+                    f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    else:
+        payload, parse_error = _parse_json_stdout(result.stdout, "FLOSS")
+        if parse_error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "FLOSS output could not be parsed", parse_error),),
+                exit_code=result.returncode,
+            )
+        elif not isinstance(payload, dict):
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "FLOSS output could not be parsed",
+                        "FLOSS JSON output was not an object.",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            groups, group_error = _floss_strings(payload)
+            if group_error:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(check, "FLOSS output could not be parsed", group_error),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                total_strings = sum(len(values) for values in groups.values())
+                if total_strings == 0:
+                    response = AdapterResult(
+                        findings=(
+                            clean_finding(
+                                check,
+                                "FLOSS extracted no strings",
+                                "FLOSS completed but extracted no strings from the artifact.",
+                                details={"string_count": 0},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    findings = []
+                    matched_total = 0
+                    for group_name, values in groups.items():
+                        for value in values:
+                            category = ""
+                            severity = Severity.LOW
+                            for name, pattern, candidate_severity in _FLOSS_PATTERNS:
+                                if pattern.search(value):
+                                    category = name
+                                    severity = candidate_severity
+                                    break
+                            if not category:
+                                continue
+                            matched_total += 1
+                            if len(findings) >= MAX_REPORT_FINDINGS:
+                                continue
+                            snippet = _snippet(value, 160)
+                            findings.append(
+                                detection_finding(
+                                    check,
+                                    f"FLOSS suspicious string: {category}",
+                                    (
+                                        f"FLOSS {group_name} string matched heuristic "
+                                        f"'{category}': {snippet}"
+                                    ),
+                                    severity=severity,
+                                    details={
+                                        "category": category,
+                                        "group": group_name,
+                                        "snippet": snippet,
+                                        "weak_signal": True,
+                                        "heuristic": True,
+                                    },
+                                )
+                            )
+                    if not findings:
+                        response = AdapterResult(
+                            findings=(
+                                clean_finding(
+                                    check,
+                                    "FLOSS extracted no suspicious strings",
+                                    (
+                                        f"FLOSS extracted {total_strings} string(s); none matched "
+                                        "the heuristic suspicious-string patterns."
+                                    ),
+                                    details={
+                                        "string_count": total_strings,
+                                        "groups": {key: len(value) for key, value in groups.items()},
+                                    },
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        _add_limit_finding(findings, matched_total, check, "FLOSS")
+                        response = AdapterResult(
+                            findings=tuple(findings), exit_code=result.returncode
+                        )
+    return _adapter_response(
+        response,
+        protocol=protocol,
+        worker_version=worker_version,
+        started=started,
+        tool_version=tool_version,
+    )
+
+
+# --------------------------------------------------------------------------- DIE
+def _die_entries(raw_detects: Any) -> tuple[list[dict[str, Any]], str]:
+    if raw_detects is None:
+        return [], ""
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_detects, list):
+        for item in raw_detects:
+            if not isinstance(item, dict):
+                return [], "DIE detection entry was not a JSON object."
+            entries.append(item)
+        return entries, ""
+    if isinstance(raw_detects, dict):
+        for key, value in raw_detects.items():
+            if isinstance(value, list):
+                for item in value:
+                    if not isinstance(item, dict):
+                        return [], "DIE detection entry was not a JSON object."
+                    entry = dict(item)
+                    entry.setdefault("type", key)
+                    entries.append(entry)
+            elif isinstance(value, dict):
+                entry = dict(value)
+                entry.setdefault("type", key)
+                entries.append(entry)
+            else:
+                return [], "DIE detections mapping value was not a list or object."
+        return entries, ""
+    return [], "DIE 'detects' was not a list or object."
+
+
+def _die(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "die"
+    try:
+        _, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    overall_timeout = _timeout(request, 120.0)
+    version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+    tool_version, version_problem = _probe_version(
+        check, tool, ["--version"], timeout=version_timeout, label="Detect It Easy"
+    )
+    if version_problem is not None:
+        return _adapter_response(
+            AdapterResult(findings=(version_problem,)),
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+        )
+    result = run_command(
+        [str(tool), "-j", str(artifact_path)],
+        timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+    )
+    if result.timed_out:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    "Detect It Easy scan timed out",
+                    result.error or "DIE exceeded its time limit; result is incomplete.",
+                    details={"timed_out": True},
+                ),
+            )
+        )
+    elif result.error:
+        response = AdapterResult(
+            findings=(incomplete_finding(check, "Detect It Easy scan could not run", result.error),),
+            exit_code=result.returncode,
+        )
+    elif result.returncode != 0:
+        response = AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    f"Detect It Easy returned an error (exit {result.returncode})",
+                    f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    else:
+        payload, parse_error = _parse_json_stdout(result.stdout, "Detect It Easy")
+        if parse_error:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(check, "Detect It Easy output could not be parsed", parse_error),
+                ),
+                exit_code=result.returncode,
+            )
+        elif not isinstance(payload, dict):
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "Detect It Easy output could not be parsed",
+                        "DIE JSON output was not an object.",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            source = payload
+            if isinstance(payload.get("detectiteasy"), dict):
+                source = payload["detectiteasy"]
+            if "filetype" not in source and "detects" not in source:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Detect It Easy output could not be parsed",
+                            "DIE JSON output had neither 'filetype' nor 'detects'.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                filetype = str(source.get("filetype") or "").strip()
+                entries, entries_error = _die_entries(source.get("detects"))
+                if entries_error:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check, "Detect It Easy output could not be parsed", entries_error
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    findings = []
+                    malformed = ""
+                    if filetype:
+                        findings.append(
+                            normalize_finding(
+                                check,
+                                severity=Severity.INFO,
+                                status=CheckStatus.COMPLETE,
+                                title=f"Detect It Easy file format: {filetype}",
+                                evidence=f"DIE identified the artifact format as {filetype}.",
+                                details={"filetype": filetype, "evidence_only": True},
+                            )
+                        )
+                    suspicious_kinds = (
+                        "packer",
+                        "protector",
+                        "crypter",
+                        "obfuscator",
+                        "anti-debug",
+                    )
+                    for entry in entries[:MAX_REPORT_FINDINGS]:
+                        kind = str(entry.get("type") or "").strip()
+                        name = str(
+                            entry.get("string") or entry.get("name") or entry.get("value") or ""
+                        ).strip()
+                        version = str(entry.get("version") or "").strip()
+                        options_text = str(entry.get("options") or "").strip()
+                        if not kind and not name:
+                            malformed = "DIE detection entry had no type or name."
+                            break
+                        lowered = f"{kind} {name}".lower()
+                        suspicious = any(word in lowered for word in suspicious_kinds)
+                        severity = Severity.MEDIUM if suspicious else Severity.INFO
+                        label = " ".join(part for part in (kind, name) if part) or "detection"
+                        findings.append(
+                            detection_finding(
+                                check,
+                                f"Detect It Easy {label}",
+                                (
+                                    f"DIE reported {kind or 'detection'} {name or ''}"
+                                    + (f" version {version}" if version else "")
+                                    + (f" options {options_text}" if options_text else "")
+                                    + ". Heuristic format/packer evidence only; not a verdict."
+                                ),
+                                severity=severity,
+                                details={
+                                    "type": kind,
+                                    "name": name,
+                                    "version": version,
+                                    "options": options_text,
+                                    "weak_signal": suspicious,
+                                    "heuristic": suspicious,
+                                },
+                            )
+                        )
+                    if malformed:
+                        response = AdapterResult(
+                            findings=(
+                                incomplete_finding(
+                                    check, "Detect It Easy output could not be parsed", malformed
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    elif not findings:
+                        response = AdapterResult(
+                            findings=(
+                                clean_finding(
+                                    check,
+                                    "Detect It Easy reported no format or detections",
+                                    "DIE completed without reporting a file type or detection.",
+                                    details={"applicable": True, "evidence_only": True},
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        if len(entries) > MAX_REPORT_FINDINGS:
+                            findings.append(
+                                incomplete_finding(
+                                    check,
+                                    "Detect It Easy produced more detections than the report limit",
+                                    (
+                                        f"{len(entries)} detections reported; only the first "
+                                        f"{MAX_REPORT_FINDINGS} are listed."
+                                    ),
+                                )
+                            )
+                        response = AdapterResult(
+                            findings=tuple(findings), exit_code=result.returncode
+                        )
+    return _adapter_response(
+        response,
+        protocol=protocol,
+        worker_version=worker_version,
+        started=started,
+        tool_version=tool_version,
+    )
+
+
+# ----------------------------------------------------------------------- Semgrep
+def _verify_semgrep_rule_files(
+    raw_rules: Any, check: str
+) -> tuple[list[dict[str, str]], Finding | None]:
+    if not isinstance(raw_rules, list) or not raw_rules:
+        return [], incomplete_finding(
+            check,
+            "No pinned Semgrep rules were supplied",
+            "The Semgrep adapter needs at least one verified rule file.",
+        )
+    verified: list[dict[str, str]] = []
+    for item in raw_rules:
+        if not isinstance(item, dict):
+            return [], incomplete_finding(
+                check,
+                "Semgrep rule manifest entry is malformed",
+                "Each Semgrep rule entry must include a path and SHA-256 digest.",
+            )
+        path = Path(str(item.get("path") or ""))
+        expected = str(item.get("sha256") or "").lower()
+        if not path.is_file() or len(expected) != 64:
+            return [], incomplete_finding(
+                check,
+                "Pinned Semgrep rule file is missing or invalid",
+                f"Rule file {path} is missing or has no valid pinned SHA-256.",
+            )
+        observed = hashlib.sha256(path.read_bytes()).hexdigest().lower()
+        if observed != expected:
+            return [], incomplete_finding(
+                check,
+                "Pinned Semgrep rule file hash mismatch",
+                (
+                    f"Rule file {path.name} changed: expected {expected}, observed {observed}. "
+                    "The ruleset is treated as incomplete."
+                ),
+                details={
+                    "rule": path.name,
+                    "expected_sha256": expected,
+                    "observed_sha256": observed,
+                },
+            )
+        verified.append({"path": str(path), "sha256": expected})
+    return verified, None
+
+
+def _semgrep(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "semgrep"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_source_subject(raw):
+        return _not_applicable(
+            check,
+            "Semgrep is not applicable to this artifact",
+            (
+                "Semgrep source scanning only runs on package or repository source trees, "
+                "never on arbitrary files or binaries."
+            ),
+        )
+    options = _options(request)
+    verified, rule_problem = _verify_semgrep_rule_files(options.get("rules"), check)
+    if rule_problem is not None:
+        return _adapter_response(
+            AdapterResult(findings=(rule_problem,)),
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+        )
+    rules_dir: Path | None = None
+    temp_root: Path | None = None
+    try:
+        rules_dir = Path(tempfile.mkdtemp(prefix="vet-semgrep-rules-"))
+        copied: list[str] = []
+        for index, entry in enumerate(verified):
+            source = Path(entry["path"])
+            target = rules_dir / f"{index}-{source.name}"
+            shutil.copyfile(source, target)
+            if hashlib.sha256(target.read_bytes()).hexdigest().lower() != entry["sha256"]:
+                return _adapter_response(
+                    AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Pinned Semgrep rule file hash mismatch",
+                                f"Copied rule {source.name} did not match its pinned SHA-256.",
+                            ),
+                        )
+                    ),
+                    protocol=protocol,
+                    worker_version=worker_version,
+                    started=started,
+                )
+            copied.append(str(target))
+        tree, temp_root, extraction_problem = _extract_source_tree(
+            artifact_path, options, check, "Semgrep"
+        )
+        if extraction_problem is not None or tree is None:
+            return _adapter_response(
+                AdapterResult(findings=(extraction_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        overall_timeout = _timeout(request, 300.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["--version"], timeout=version_timeout, label="Semgrep"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        argv = [str(tool), "scan", "--json", "--metrics=off", "--disable-version-check"]
+        argv.append("--no-git-ignore")
+        for rule_path in copied:
+            argv.extend(["--config", rule_path])
+        argv.append(str(tree))
+        result = run_command(
+            argv, timeout=max(1.0, overall_timeout - version_timeout - 1.0)
+        )
+        if result.timed_out:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "Semgrep scan timed out",
+                        result.error or "Semgrep exceeded its time limit; result is incomplete.",
+                        details={"timed_out": True},
+                    ),
+                )
+            )
+        elif result.error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "Semgrep scan could not run", result.error),),
+                exit_code=result.returncode,
+            )
+        elif result.returncode != 0:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        f"Semgrep returned an error (exit {result.returncode})",
+                        f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            payload, parse_error = _parse_json_stdout(result.stdout, "Semgrep")
+            if parse_error:
+                response = AdapterResult(
+                    findings=(incomplete_finding(check, "Semgrep output could not be parsed", parse_error),),
+                    exit_code=result.returncode,
+                )
+            elif not isinstance(payload, dict):
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Semgrep output could not be parsed",
+                            "Semgrep JSON output was not an object.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                results_raw = payload.get("results")
+                errors_raw = payload.get("errors")
+                if not isinstance(results_raw, list) or not isinstance(errors_raw, list):
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Semgrep output could not be parsed",
+                                "Semgrep JSON output was missing 'results' or 'errors' lists.",
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif errors_raw:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Semgrep reported scan errors",
+                                (
+                                    f"{len(errors_raw)} error(s): "
+                                    f"{preview(json.dumps(errors_raw[:3], ensure_ascii=False))}"
+                                ),
+                                details={"error_count": len(errors_raw)},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif not results_raw:
+                    response = AdapterResult(
+                        findings=(
+                            clean_finding(
+                                check,
+                                "Semgrep reported no rule matches",
+                                (
+                                    f"Semgrep scanned the source tree with {len(copied)} pinned "
+                                    "rule file(s) and reported no matches."
+                                ),
+                                details={"rule_file_count": len(copied), "result_count": 0},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    findings = []
+                    malformed = ""
+                    for item in results_raw[:MAX_REPORT_FINDINGS]:
+                        if not isinstance(item, dict):
+                            malformed = "Semgrep result entry was not a JSON object."
+                            break
+                        check_id = str(item.get("check_id") or item.get("id") or "").strip()
+                        if not check_id:
+                            malformed = "Semgrep result entry had no rule id."
+                            break
+                        extra = item.get("extra")
+                        if extra is None:
+                            extra = {}
+                        if not isinstance(extra, dict):
+                            malformed = "Semgrep result extra metadata was not an object."
+                            break
+                        metadata = extra.get("metadata")
+                        if metadata is None:
+                            metadata = {}
+                        if not isinstance(metadata, dict):
+                            malformed = "Semgrep result extra.metadata was not an object."
+                            break
+                        start_info = item.get("start")
+                        line = start_info.get("line") if isinstance(start_info, dict) else None
+                        raw_severity = str(
+                            metadata.get("severity") or extra.get("severity") or ""
+                        ).strip()
+                        severity = _severity_label(raw_severity)
+                        weak = severity is None or raw_severity.lower() in {"info", "unknown"}
+                        if severity is None:
+                            severity = Severity.MEDIUM
+                        file_path = str(item.get("path") or "")
+                        message = str(
+                            extra.get("message") or item.get("message") or "Semgrep match"
+                        )
+                        findings.append(
+                            detection_finding(
+                                check,
+                                f"Semgrep: {check_id}",
+                                (
+                                    f"{_snippet(message, 200)}"
+                                    + (f" ({file_path}:{line})" if file_path else "")
+                                    + ". Static source analysis only; source code was not executed."
+                                ),
+                                severity=severity,
+                                details={
+                                    "rule_id": str(metadata.get("id") or check_id),
+                                    "check_id": check_id,
+                                    "path": file_path,
+                                    "line": line,
+                                    "severity_raw": raw_severity or None,
+                                    "category": metadata.get("category"),
+                                    "weak_signal": weak,
+                                },
+                            )
+                        )
+                    if malformed:
+                        response = AdapterResult(
+                            findings=(
+                                incomplete_finding(
+                                    check, "Semgrep output could not be parsed", malformed
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        _add_limit_finding(findings, len(results_raw), check, "Semgrep")
+                        response = AdapterResult(
+                            findings=tuple(findings), exit_code=result.returncode
+                        )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+        if rules_dir is not None:
+            remove_tree(rules_dir)
+
+
+# ------------------------------------------------------------------------ Bandit
+def _bandit(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "bandit"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_source_subject(raw):
+        return _not_applicable(
+            check,
+            "Bandit is not applicable to this artifact",
+            (
+                "Bandit Python source scanning only runs on package or repository source "
+                "trees, never on arbitrary files or binaries."
+            ),
+        )
+    options = _options(request)
+    temp_root: Path | None = None
+    try:
+        tree, temp_root, extraction_problem = _extract_source_tree(
+            artifact_path, options, check, "Bandit"
+        )
+        if extraction_problem is not None or tree is None:
+            return _adapter_response(
+                AdapterResult(findings=(extraction_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        overall_timeout = _timeout(request, 180.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["--version"], timeout=version_timeout, label="Bandit"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        result = run_command(
+            [str(tool), "-q", "-r", str(tree), "-f", "json"],
+            timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+        )
+        if result.timed_out:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "Bandit scan timed out",
+                        result.error or "Bandit exceeded its time limit; result is incomplete.",
+                        details={"timed_out": True},
+                    ),
+                )
+            )
+        elif result.error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "Bandit scan could not run", result.error),),
+                exit_code=result.returncode,
+            )
+        elif result.returncode not in (0, 1):
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        f"Bandit returned an error (exit {result.returncode})",
+                        f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            payload, parse_error = _parse_json_stdout(result.stdout, "Bandit")
+            if parse_error:
+                response = AdapterResult(
+                    findings=(incomplete_finding(check, "Bandit output could not be parsed", parse_error),),
+                    exit_code=result.returncode,
+                )
+            elif not isinstance(payload, dict):
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Bandit output could not be parsed",
+                            "Bandit JSON output was not an object.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                results_raw = payload.get("results")
+                errors_raw = payload.get("errors", [])
+                if not isinstance(results_raw, list) or not isinstance(errors_raw, list):
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Bandit output could not be parsed",
+                                "Bandit JSON output was missing 'results' or 'errors' lists.",
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif errors_raw:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Bandit reported scan errors",
+                                (
+                                    f"{len(errors_raw)} error(s): "
+                                    f"{preview(json.dumps(errors_raw[:3], ensure_ascii=False))}"
+                                ),
+                                details={"error_count": len(errors_raw)},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif result.returncode != 0 and not results_raw:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Bandit exited with a failure code without findings",
+                                f"Bandit exited with code {result.returncode} and no results.",
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif not results_raw:
+                    response = AdapterResult(
+                        findings=(
+                            clean_finding(
+                                check,
+                                "Bandit reported no Python source issues",
+                                "Bandit completed and reported no findings.",
+                                details={"result_count": 0},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    findings = []
+                    malformed = ""
+                    for item in results_raw[:MAX_REPORT_FINDINGS]:
+                        if not isinstance(item, dict):
+                            malformed = "Bandit result entry was not a JSON object."
+                            break
+                        test_id = str(item.get("test_id") or item.get("test_name") or "").strip()
+                        if not test_id:
+                            malformed = "Bandit result entry had no test id."
+                            break
+                        raw_severity = str(item.get("issue_severity") or "").strip()
+                        severity = _severity_label(raw_severity)
+                        weak = severity is None
+                        if severity is None:
+                            severity = Severity.MEDIUM
+                        test_name = str(item.get("test_name") or "")
+                        message = str(item.get("issue_text") or item.get("message") or "")
+                        filename = str(item.get("filename") or "")
+                        line = item.get("line_number")
+                        findings.append(
+                            detection_finding(
+                                check,
+                                f"Bandit {test_id}: {test_name or 'issue'}",
+                                (
+                                    f"{_snippet(message, 200)}"
+                                    + (f" ({filename}:{line})" if filename else "")
+                                    + ". Static Python source analysis only; code was not executed."
+                                ),
+                                severity=severity,
+                                details={
+                                    "test_id": test_id,
+                                    "test_name": test_name,
+                                    "file": filename,
+                                    "line": line,
+                                    "severity_raw": raw_severity or None,
+                                    "confidence": item.get("issue_confidence"),
+                                    "weak_signal": weak,
+                                },
+                            )
+                        )
+                    if malformed:
+                        response = AdapterResult(
+                            findings=(
+                                incomplete_finding(
+                                    check, "Bandit output could not be parsed", malformed
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        _add_limit_finding(findings, len(results_raw), check, "Bandit")
+                        response = AdapterResult(
+                            findings=tuple(findings), exit_code=result.returncode
+                        )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+
+
+# ---------------------------------------------------------------------- Gitleaks
+def _gitleaks(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "gitleaks"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_source_subject(raw):
+        return _not_applicable(
+            check,
+            "gitleaks is not applicable to this artifact",
+            (
+                "gitleaks secret scanning only runs on package or repository source trees, "
+                "never on arbitrary files or binaries."
+            ),
+        )
+    options = _options(request)
+    temp_root: Path | None = None
+    try:
+        tree, temp_root, extraction_problem = _extract_source_tree(
+            artifact_path, options, check, "gitleaks"
+        )
+        if extraction_problem is not None or tree is None:
+            return _adapter_response(
+                AdapterResult(findings=(extraction_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        overall_timeout = _timeout(request, 120.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["version"], timeout=version_timeout, label="gitleaks"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        report_path = temp_root / "gitleaks-report.json"
+        result = run_command(
+            [
+                str(tool),
+                "detect",
+                "--no-git",
+                "--source",
+                str(tree),
+                "--report-format",
+                "json",
+                "--report-path",
+                str(report_path),
+                "--redact",
+                "--exit-code",
+                "0",
+            ],
+            timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+        )
+        if result.timed_out:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "gitleaks scan timed out",
+                        result.error or "gitleaks exceeded its time limit; result is incomplete.",
+                        details={"timed_out": True},
+                    ),
+                )
+            )
+        elif result.error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "gitleaks scan could not run", result.error),),
+                exit_code=result.returncode,
+            )
+        elif result.returncode != 0:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        f"gitleaks returned an error (exit {result.returncode})",
+                        f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        elif not report_path.is_file():
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "gitleaks report was not produced",
+                        "gitleaks exited successfully but no JSON report file was written.",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            report_bytes = report_path.read_bytes()
+            if len(report_bytes) > 4 * 1024 * 1024:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "gitleaks report exceeded the safe size limit",
+                            "The JSON report was larger than 4 MiB and was not parsed.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                try:
+                    payload = json.loads(report_bytes.decode("utf-8", errors="strict"))
+                except (UnicodeError, ValueError) as exc:
+                    payload = None
+                    parse_error = f"gitleaks returned malformed JSON: {exc}"
+                else:
+                    parse_error = ""
+                if parse_error or not isinstance(payload, list):
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "gitleaks output could not be parsed",
+                                parse_error or "gitleaks JSON report was not a list.",
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif not payload:
+                    response = AdapterResult(
+                        findings=(
+                            clean_finding(
+                                check,
+                                "gitleaks reported no secrets",
+                                "gitleaks completed and reported no secret findings.",
+                                details={"finding_count": 0},
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                else:
+                    findings = []
+                    malformed = ""
+                    for item in payload[:MAX_REPORT_FINDINGS]:
+                        if not isinstance(item, dict):
+                            malformed = "gitleaks report entry was not a JSON object."
+                            break
+                        rule_id = str(item.get("RuleID") or item.get("rule_id") or "").strip()
+                        if not rule_id:
+                            malformed = "gitleaks report entry had no rule id."
+                            break
+                        file_value = str(
+                            item.get("File") or item.get("file") or item.get("path") or ""
+                        )
+                        line = item.get("StartLine")
+                        if line is None:
+                            line = item.get("line")
+                        tags = item.get("Tags") or item.get("tags") or []
+                        if not isinstance(tags, list):
+                            tags = [str(tags)]
+                        # Never copy Secret, Match, Line or other potentially sensitive fields.
+                        findings.append(
+                            detection_finding(
+                                check,
+                                f"gitleaks: {rule_id}",
+                                (
+                                    f"Potential secret detected in {file_value}"
+                                    + (f":{line}" if line is not None else "")
+                                    + f" by rule {rule_id}. Matched value was redacted and is not "
+                                    "stored in this report."
+                                ),
+                                severity=Severity.MEDIUM,
+                                details={
+                                    "rule_id": rule_id,
+                                    "file": file_value,
+                                    "line": line,
+                                    "tags": [str(tag) for tag in tags[:20]],
+                                    "redacted": True,
+                                    "weak_signal": True,
+                                },
+                            )
+                        )
+                    if malformed:
+                        response = AdapterResult(
+                            findings=(
+                                incomplete_finding(
+                                    check, "gitleaks output could not be parsed", malformed
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        _add_limit_finding(findings, len(payload), check, "gitleaks")
+                        response = AdapterResult(
+                            findings=tuple(findings), exit_code=result.returncode
+                        )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+
+
+# ------------------------------------------------------------------ dependency IO
+def _sbom_kind(artifact_path: Path, raw: dict[str, Any]) -> str | None:
+    name = str(raw.get("name") or artifact_path.name or "").strip().lower()
+    if name.endswith(".spdx.json") or name.endswith(".spdx"):
+        return "spdx"
+    if name.endswith(".cdx.json") or name.endswith(".cdx"):
+        return "cyclonedx"
+    try:
+        with artifact_path.open("rb") as handle:
+            prefix = handle.read(65536)
+    except OSError:
+        return None
+    text = prefix.decode("utf-8", errors="ignore")
+    if re.search(r'"spdxVersion"\s*:', text):
+        return "spdx"
+    if re.search(r'"bomFormat"\s*:\s*"CycloneDX"', text):
+        return "cyclonedx"
+    return None
+
+
+def _validate_sbom_payload(payload: Any) -> tuple[str, int] | None:
+    if not isinstance(payload, dict):
+        return None
+    spdx_version = payload.get("spdxVersion")
+    if isinstance(spdx_version, str) and spdx_version.startswith("SPDX-"):
+        packages = payload.get("packages")
+        if not isinstance(packages, list) or any(
+            not isinstance(item, dict) for item in packages
+        ):
+            return None
+        return spdx_version, len(packages)
+    bom_format = payload.get("bomFormat")
+    if isinstance(bom_format, str) and bom_format == "CycloneDX":
+        components = payload.get("components", [])
+        if not isinstance(components, list) or any(
+            not isinstance(item, dict) for item in components
+        ):
+            return None
+        return f"CycloneDX-{payload.get('specVersion') or 'unknown'}", len(components)
+    return None
+
+
+def _read_sbom_summary(path: Path) -> tuple[str | None, int, str]:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, 0, f"SBOM file could not be read: {exc}"
+    if len(data) > 16 * 1024 * 1024:
+        return None, 0, "SBOM file exceeds the 16 MiB validation limit."
+    try:
+        payload = json.loads(data.decode("utf-8", errors="strict"))
+    except (UnicodeError, ValueError) as exc:
+        return None, 0, f"SBOM JSON could not be parsed: {exc}"
+    validated = _validate_sbom_payload(payload)
+    if validated is None:
+        return None, 0, "SBOM JSON did not match SPDX or CycloneDX schema expectations."
+    return validated[0], validated[1], ""
+
+
+def _runs_on_source_or_dependency(raw: dict[str, Any], artifact_path: Path) -> tuple[str | None, str]:
+    """Return ('recursive'|'lockfile'|'sbom', detail) or (None, reason)."""
+    if _is_source_subject(raw):
+        return "recursive", ""
+    sbom_kind = _sbom_kind(artifact_path, raw)
+    if sbom_kind is not None:
+        return "sbom", sbom_kind
+    name = str(raw.get("name") or artifact_path.name or "")
+    if lockfile_kind(name) is not None:
+        return "lockfile", name
+    return None, ""
+
+
+# -------------------------------------------------------------------- OSV-Scanner
+def _osv_severity(vulnerability: dict[str, Any]) -> tuple[Severity, bool]:
+    explicit: Severity | None = None
+    for key in ("database_specific", "ecosystem_specific"):
+        section = vulnerability.get(key)
+        if isinstance(section, dict):
+            explicit = _max_severity(explicit, _severity_label(section.get("severity")))
+    top_severity = vulnerability.get("severity")
+    if isinstance(top_severity, str):
+        explicit = _max_severity(explicit, _severity_label(top_severity))
+    severity_entries = top_severity if isinstance(top_severity, list) else []
+    scored: Severity | None = None
+    for entry in severity_entries:
+        if isinstance(entry, str):
+            explicit = _max_severity(explicit, _severity_label(entry))
+            continue
+        if not isinstance(entry, dict):
+            continue
+        explicit = _max_severity(explicit, _severity_label(entry.get("severity")))
+        score = entry.get("score")
+        if isinstance(score, str):
+            explicit = _max_severity(explicit, _severity_label(score))
+        scored = _max_severity(scored, _severity_from_cvss(score))
+    cvss_section = vulnerability.get("cvss")
+    if isinstance(cvss_section, dict):
+        explicit = _max_severity(explicit, _severity_label(cvss_section.get("severity")))
+        scored = _max_severity(scored, _severity_from_cvss(cvss_section.get("score")))
+    result = _max_severity(explicit, scored)
+    if result is None:
+        return Severity.MEDIUM, True
+    return result, False
+
+
+def _osv_scanner(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "osv_scanner"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    mode, detail = _runs_on_source_or_dependency(raw, artifact_path)
+    if mode is None:
+        return _not_applicable(
+            check,
+            "osv-scanner is not applicable to this artifact",
+            (
+                "osv-scanner analyzes package/repository source trees, recognized lockfiles "
+                "and SPDX/CycloneDX SBOMs; this artifact is none of those."
+            ),
+        )
+    options = _options(request)
+    temp_root: Path | None = None
+    try:
+        target_path: Path
+        scan_args: list[str]
+        if mode == "recursive":
+            tree, temp_root, extraction_problem = _extract_source_tree(
+                artifact_path, options, check, "osv-scanner"
+            )
+            if extraction_problem is not None or tree is None:
+                return _adapter_response(
+                    AdapterResult(findings=(extraction_problem,)),
+                    protocol=protocol,
+                    worker_version=worker_version,
+                    started=started,
+                )
+            scan_args = [
+                "scan",
+                "source",
+                "--recursive",
+                "--format=json",
+                "--verbosity=error",
+                str(tree),
+            ]
+        elif mode == "lockfile":
+            target_path = artifact_path
+            scan_args = [
+                "scan",
+                "source",
+                "-L",
+                str(target_path),
+                "--format=json",
+                "--verbosity=error",
+            ]
+        else:
+            temp_root = Path(tempfile.mkdtemp(prefix="vet-osv-sbom-"))
+            suffix = "sbom.spdx.json" if detail == "spdx" else "sbom.cdx.json"
+            target_path = temp_root / suffix
+            shutil.copyfile(artifact_path, target_path)
+            scan_args = [
+                "scan",
+                "source",
+                "-L",
+                str(target_path),
+                "--format=json",
+                "--verbosity=error",
+            ]
+        overall_timeout = _timeout(request, 180.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["--version"], timeout=version_timeout, label="osv-scanner"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        result = run_command(
+            [str(tool), *scan_args],
+            timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+        )
+        if result.timed_out:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "osv-scanner scan timed out",
+                        (
+                            result.error
+                            or "osv-scanner exceeded its time limit; result is incomplete."
+                        ),
+                        details={"timed_out": True},
+                    ),
+                )
+            )
+        elif result.error:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(check, "osv-scanner scan could not run", result.error),
+                ),
+                exit_code=result.returncode,
+            )
+        elif result.returncode not in (0, 1):
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        f"osv-scanner returned an error (exit {result.returncode})",
+                        f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            payload, parse_error = _parse_json_stdout(result.stdout, "osv-scanner")
+            if parse_error:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check, "osv-scanner output could not be parsed", parse_error
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            elif not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "osv-scanner output could not be parsed",
+                            "osv-scanner JSON output did not contain a results list.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                findings = []
+                malformed = ""
+                total = 0
+                for result_item in payload["results"]:
+                    if not isinstance(result_item, dict):
+                        malformed = "osv-scanner result entry was not a JSON object."
+                        break
+                    packages = result_item.get("packages", [])
+                    if not isinstance(packages, list):
+                        malformed = "osv-scanner result packages field was not a list."
+                        break
+                    for package_entry in packages:
+                        if not isinstance(package_entry, dict):
+                            malformed = "osv-scanner package entry was not a JSON object."
+                            break
+                        package = package_entry.get("package")
+                        if package is None:
+                            package = {}
+                        if not isinstance(package, dict):
+                            malformed = "osv-scanner package identity was not an object."
+                            break
+                        vulnerabilities = package_entry.get("vulnerabilities", [])
+                        if not isinstance(vulnerabilities, list):
+                            malformed = "osv-scanner vulnerabilities field was not a list."
+                            break
+                        pkg_name = str(package.get("name") or "unknown")
+                        pkg_version = str(package.get("version") or "unknown")
+                        ecosystem = str(package.get("ecosystem") or "")
+                        for vuln in vulnerabilities:
+                            if not isinstance(vuln, dict):
+                                malformed = "osv-scanner vulnerability entry was not an object."
+                                break
+                            vuln_id = str(vuln.get("id") or "").strip()
+                            if not vuln_id:
+                                malformed = "osv-scanner vulnerability entry had no id."
+                                break
+                            total += 1
+                            if len(findings) >= MAX_REPORT_FINDINGS:
+                                continue
+                            severity, weak = _osv_severity(vuln)
+                            aliases = vuln.get("aliases") or []
+                            if not isinstance(aliases, list):
+                                aliases = [str(aliases)]
+                            summary = str(vuln.get("summary") or vuln.get("details") or "")
+                            findings.append(
+                                detection_finding(
+                                    check,
+                                    f"osv-scanner vulnerability: {vuln_id}",
+                                    (
+                                        f"{pkg_name} {pkg_version}"
+                                        + (f" ({ecosystem})" if ecosystem else "")
+                                        + f" is affected by {vuln_id}"
+                                        + (f": {_snippet(summary, 200)}" if summary else ".")
+                                    ),
+                                    severity=severity,
+                                    details={
+                                        "id": vuln_id,
+                                        "aliases": [str(alias) for alias in aliases[:20]],
+                                        "package": pkg_name,
+                                        "version": pkg_version,
+                                        "ecosystem": ecosystem,
+                                        "weak_signal": weak,
+                                    },
+                                )
+                            )
+                        if malformed:
+                            break
+                    if malformed:
+                        break
+                if malformed:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check, "osv-scanner output could not be parsed", malformed
+                            ),
+                        ),
+                        exit_code=result.returncode,
+                    )
+                elif total == 0:
+                    if result.returncode == 1:
+                        response = AdapterResult(
+                            findings=(
+                                incomplete_finding(
+                                    check,
+                                    "osv-scanner exited with code 1 without vulnerabilities",
+                                    "A non-zero success-style exit without findings is treated as incomplete.",
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                    else:
+                        response = AdapterResult(
+                            findings=(
+                                clean_finding(
+                                    check,
+                                    "osv-scanner found no known vulnerabilities",
+                                    "osv-scanner completed and reported no vulnerabilities.",
+                                    details={"mode": mode, "vulnerability_count": 0},
+                                ),
+                            ),
+                            exit_code=result.returncode,
+                        )
+                else:
+                    _add_limit_finding(findings, total, check, "osv-scanner")
+                    response = AdapterResult(
+                        findings=tuple(findings), exit_code=result.returncode
+                    )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+
+
+# ------------------------------------------------------------------------- Syft
+def _syft(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "syft"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    if not _is_source_subject(raw):
+        return _not_applicable(
+            check,
+            "Syft is not applicable to this artifact",
+            (
+                "Syft generates an SBOM for package or repository source trees; this artifact "
+                "is not a package or repository subject."
+            ),
+        )
+    options = _options(request)
+    temp_root: Path | None = None
+    try:
+        tree, temp_root, extraction_problem = _extract_source_tree(
+            artifact_path, options, check, "Syft"
+        )
+        if extraction_problem is not None or tree is None:
+            return _adapter_response(
+                AdapterResult(findings=(extraction_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        overall_timeout = _timeout(request, 180.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 4.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["version"], timeout=version_timeout, label="Syft"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        result = run_command(
+            [str(tool), str(tree), "-o", "spdx-json"],
+            timeout=max(1.0, overall_timeout - version_timeout - 1.0),
+        )
+        if result.timed_out:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        "Syft SBOM generation timed out",
+                        result.error or "Syft exceeded its time limit; result is incomplete.",
+                        details={"timed_out": True},
+                    ),
+                )
+            )
+        elif result.error:
+            response = AdapterResult(
+                findings=(incomplete_finding(check, "Syft SBOM generation could not run", result.error),),
+                exit_code=result.returncode,
+            )
+        elif result.returncode != 0:
+            response = AdapterResult(
+                findings=(
+                    incomplete_finding(
+                        check,
+                        f"Syft returned an error (exit {result.returncode})",
+                        f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                    ),
+                ),
+                exit_code=result.returncode,
+            )
+        else:
+            payload, parse_error = _parse_json_stdout(result.stdout, "Syft")
+            validated = _validate_sbom_payload(payload)
+            if parse_error or validated is None:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Syft output could not be parsed",
+                            parse_error
+                            or "Syft output was not a valid SPDX JSON document.",
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+            else:
+                spdx_version, package_count = validated
+                response = AdapterResult(
+                    findings=(
+                        clean_finding(
+                            check,
+                            f"Syft generated SPDX SBOM ({package_count} package(s))",
+                            (
+                                f"Syft produced {spdx_version} SBOM evidence with "
+                                f"{package_count} package(s). SBOM generation is evidence only, "
+                                "not a verdict."
+                            ),
+                            details={
+                                "spdx_version": spdx_version,
+                                "package_count": package_count,
+                                "evidence_only": True,
+                            },
+                        ),
+                    ),
+                    exit_code=result.returncode,
+                )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+
+
+# ------------------------------------------------------------------------ Grype
+def _grype_severity(vulnerability: dict[str, Any]) -> tuple[Severity, bool]:
+    raw = vulnerability.get("severity")
+    explicit = _severity_label(raw)
+    scored: Severity | None = None
+    cvss = vulnerability.get("cvss")
+    if isinstance(cvss, list):
+        for entry in cvss:
+            if not isinstance(entry, dict):
+                continue
+            metrics = entry.get("metrics")
+            if isinstance(metrics, dict):
+                scored = _max_severity(
+                    scored,
+                    _severity_from_cvss(metrics.get("baseScore") or metrics.get("base_score")),
+                )
+            scored = _max_severity(
+                scored,
+                _severity_from_cvss(entry.get("baseScore") or entry.get("base_score")),
+            )
+    elif isinstance(cvss, dict):
+        metrics = cvss.get("metrics")
+        if isinstance(metrics, dict):
+            scored = _max_severity(
+                scored, _severity_from_cvss(metrics.get("baseScore") or metrics.get("base_score"))
+            )
+        scored = _max_severity(scored, _severity_from_cvss(cvss.get("score")))
+    if explicit is not None:
+        return _max_severity(explicit, scored) or explicit, False
+    if scored is not None:
+        return scored, False
+    return Severity.MEDIUM, True
+
+
+def _grype(request: dict[str, Any]) -> dict[str, Any]:
+    started = time.monotonic()
+    protocol = int(request.get("protocol", 1))
+    worker_version = "1.0.0"
+    check = "grype"
+    try:
+        raw, artifact_path = _artifact(request)
+        tool = _verified_tool(request)
+        syft_tool = _extra_tool(request, "syft")
+    except ValueError as exc:
+        return failure_response(str(exc), error_type="ValueError")
+    mode, detail = _runs_on_source_or_dependency(raw, artifact_path)
+    if mode is None:
+        return _not_applicable(
+            check,
+            "Grype is not applicable to this artifact",
+            (
+                "Grype analyzes package/repository source trees or SPDX/CycloneDX SBOMs; "
+                "this artifact is neither."
+            ),
+        )
+    options = _options(request)
+    temp_root: Path | None = None
+    try:
+        sbom_path: Path
+        sbom_source: str
+        if mode == "recursive":
+            tree, temp_root, extraction_problem = _extract_source_tree(
+                artifact_path, options, check, "Grype"
+            )
+            if extraction_problem is not None or tree is None:
+                return _adapter_response(
+                    AdapterResult(findings=(extraction_problem,)),
+                    protocol=protocol,
+                    worker_version=worker_version,
+                    started=started,
+                )
+            sbom_source = "syft"
+        elif mode == "sbom":
+            sbom_path = artifact_path
+            sbom_source = "artifact_sbom"
+        else:
+            return _not_applicable(
+                check,
+                "Grype is not applicable to this lockfile alone",
+                (
+                    "Grype scans package/repository SBOMs. Supply a package/repository "
+                    "artifact or an SPDX/CycloneDX SBOM."
+                ),
+            )
+        overall_timeout = _timeout(request, 240.0)
+        version_timeout = min(15.0, max(1.0, overall_timeout / 6.0))
+        tool_version, version_problem = _probe_version(
+            check, tool, ["version"], timeout=version_timeout, label="Grype"
+        )
+        if version_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(version_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+            )
+        _, syft_problem = _probe_version(
+            check, syft_tool, ["version"], timeout=version_timeout, label="Syft"
+        )
+        if syft_problem is not None:
+            return _adapter_response(
+                AdapterResult(findings=(syft_problem,)),
+                protocol=protocol,
+                worker_version=worker_version,
+                started=started,
+                tool_version=tool_version,
+            )
+        if sbom_source == "syft":
+            assert temp_root is not None
+            syft_result = run_command(
+                [str(syft_tool), str(tree), "-o", "spdx-json"],
+                timeout=max(1.0, overall_timeout * 0.4),
+            )
+            if syft_result.timed_out:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Syft SBOM generation timed out",
+                            syft_result.error
+                            or "Syft exceeded its time limit; result is incomplete.",
+                            details={"timed_out": True, "stage": "syft"},
+                        ),
+                    )
+                )
+            elif syft_result.error:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Syft SBOM generation could not run",
+                            syft_result.error,
+                            details={"stage": "syft"},
+                        ),
+                    ),
+                    exit_code=syft_result.returncode,
+                )
+            elif syft_result.returncode != 0:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            f"Syft returned an error (exit {syft_result.returncode})",
+                            f"Output: {preview(syft_result.stdout)} Error: {preview(syft_result.stderr)}",
+                            details={"stage": "syft"},
+                        ),
+                    ),
+                    exit_code=syft_result.returncode,
+                )
+            else:
+                syft_payload, parse_error = _parse_json_stdout(syft_result.stdout, "Syft")
+                if parse_error or _validate_sbom_payload(syft_payload) is None:
+                    response = AdapterResult(
+                        findings=(
+                            incomplete_finding(
+                                check,
+                                "Syft output could not be parsed",
+                                parse_error
+                                or "Syft output was not a valid SPDX JSON document.",
+                                details={"stage": "syft"},
+                            ),
+                        ),
+                        exit_code=syft_result.returncode,
+                    )
+                else:
+                    sbom_path = temp_root / "sbom.spdx.json"
+                    sbom_path.write_text(syft_result.stdout, encoding="utf-8")
+                    response = _grype_scan(
+                        check,
+                        tool,
+                        sbom_path,
+                        remaining_timeout=max(1.0, overall_timeout - version_timeout * 2 - 1.0),
+                        sbom_source=sbom_source,
+                    )
+        else:
+            _, _, validation_error = _read_sbom_summary(sbom_path)
+            if validation_error:
+                response = AdapterResult(
+                    findings=(
+                        incomplete_finding(
+                            check,
+                            "Grype input SBOM could not be validated",
+                            validation_error,
+                            details={"stage": "sbom_validation"},
+                        ),
+                    )
+                )
+            else:
+                response = _grype_scan(
+                    check,
+                    tool,
+                    sbom_path,
+                    remaining_timeout=max(1.0, overall_timeout - version_timeout * 2 - 1.0),
+                    sbom_source=sbom_source,
+                )
+        return _adapter_response(
+            response,
+            protocol=protocol,
+            worker_version=worker_version,
+            started=started,
+            tool_version=tool_version,
+        )
+    finally:
+        if temp_root is not None:
+            remove_tree(temp_root)
+
+
+def _grype_scan(
+    check: str,
+    tool: Path,
+    sbom_path: Path,
+    *,
+    remaining_timeout: float,
+    sbom_source: str,
+) -> AdapterResult:
+    result = run_command(
+        [str(tool), f"sbom:{sbom_path}", "-o", "json"],
+        timeout=remaining_timeout,
+    )
+    if result.timed_out:
+        return AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    "Grype scan timed out",
+                    result.error or "Grype exceeded its time limit; result is incomplete.",
+                    details={"timed_out": True, "stage": "grype"},
+                ),
+            ),
+            exit_code=None,
+        )
+    if result.error:
+        return AdapterResult(
+            findings=(incomplete_finding(check, "Grype scan could not run", result.error),),
+            exit_code=result.returncode,
+        )
+    if result.returncode != 0:
+        return AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    f"Grype returned an error (exit {result.returncode})",
+                    f"Output: {preview(result.stdout)} Error: {preview(result.stderr)}",
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    payload, parse_error = _parse_json_stdout(result.stdout, "Grype")
+    if parse_error or not isinstance(payload, dict) or not isinstance(payload.get("matches"), list):
+        return AdapterResult(
+            findings=(
+                incomplete_finding(
+                    check,
+                    "Grype output could not be parsed",
+                    parse_error or "Grype JSON output did not contain a matches list.",
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    matches = payload["matches"]
+    if not matches:
+        return AdapterResult(
+            findings=(
+                clean_finding(
+                    check,
+                    "Grype found no known vulnerabilities",
+                    f"Grype scanned the {sbom_source} SBOM and reported no vulnerabilities.",
+                    details={"match_count": 0, "sbom_source": sbom_source},
+                ),
+            ),
+            exit_code=result.returncode,
+        )
+    findings: list[Finding] = []
+    malformed = ""
+    for item in matches[:MAX_REPORT_FINDINGS]:
+        if not isinstance(item, dict):
+            malformed = "Grype match entry was not a JSON object."
+            break
+        vulnerability = item.get("vulnerability")
+        if not isinstance(vulnerability, dict):
+            malformed = "Grype match entry had no vulnerability object."
+            break
+        vuln_id = str(vulnerability.get("id") or "").strip()
+        if not vuln_id:
+            malformed = "Grype vulnerability entry had no id."
+            break
+        artifact = item.get("artifact")
+        if not isinstance(artifact, dict):
+            artifact = {}
+        pkg_name = str(artifact.get("name") or "unknown")
+        pkg_version = str(artifact.get("version") or "unknown")
+        pkg_type = str(artifact.get("type") or "")
+        severity, weak = _grype_severity(vulnerability)
+        description = str(vulnerability.get("description") or "")
+        findings.append(
+            detection_finding(
+                check,
+                f"Grype vulnerability: {vuln_id}",
+                (
+                    f"{pkg_name} {pkg_version}"
+                    + (f" ({pkg_type})" if pkg_type else "")
+                    + f" is affected by {vuln_id}"
+                    + (f": {_snippet(description, 200)}" if description else ".")
+                ),
+                severity=severity,
+                details={
+                    "id": vuln_id,
+                    "package": pkg_name,
+                    "version": pkg_version,
+                    "type": pkg_type,
+                    "severity_raw": vulnerability.get("severity"),
+                    "weak_signal": weak,
+                    "sbom_source": sbom_source,
+                },
+            )
+        )
+    if malformed:
+        return AdapterResult(
+            findings=(incomplete_finding(check, "Grype output could not be parsed", malformed),),
+            exit_code=result.returncode,
+        )
+    _add_limit_finding(findings, len(matches), check, "Grype")
+    return AdapterResult(findings=tuple(findings), exit_code=result.returncode)
+
+
 ADAPTERS = {
     "defender": _defender,
     "clamav": _clamav,
     "yara": _yara,
     "guarddog": _guarddog,
+    "capa": _capa,
+    "floss": _floss,
+    "die": _die,
+    "semgrep": _semgrep,
+    "bandit": _bandit,
+    "gitleaks": _gitleaks,
+    "osv_scanner": _osv_scanner,
+    "syft": _syft,
+    "grype": _grype,
 }

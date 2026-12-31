@@ -1,0 +1,15 @@
+rules:
+  - id: vet-persistence-mechanism
+    languages:
+      - generic
+    severity: WARNING
+    message: Persistence mechanism detected (Run key, scheduled task, cron, systemd or Startup)
+    metadata:
+      id: VET-SEMGREP-003
+      severity: medium
+      description: Persistence configuration such as Run keys, scheduled tasks, cron or startup entries
+      category: persistence
+    pattern-regex: '(?i)(currentversion\\run(once)?\b|schtasks(\.exe)?\s+/create\b|register-scheduledtask\b|crontab\s+-|\\start menu\\programs\\startup\b|systemctl\s+enable\b)'
+    paths:
+      include:
+        - "*"

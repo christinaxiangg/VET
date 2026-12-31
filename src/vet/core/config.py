@@ -160,6 +160,53 @@ class YaraConfig:
 
 
 @dataclass(frozen=True)
+class CapaConfig:
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class FlossConfig:
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class DieConfig:
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class SemgrepConfig:
+    timeout_seconds: float = 300.0
+    rules_manifest: Path = Path("rules/semgrep/manifest.yaml")
+    max_rule_age_days: int = 365
+
+
+@dataclass(frozen=True)
+class BanditConfig:
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class GitleaksConfig:
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class OsvScannerConfig:
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class SyftConfig:
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class GrypeConfig:
+    timeout_seconds: float = 240.0
+
+
+@dataclass(frozen=True)
 class PackageConfig:
     pypi_base_url: str = "https://pypi.org/pypi"
     npm_base_url: str = "https://registry.npmjs.org"
@@ -208,6 +255,15 @@ class Config:
     defender: DefenderConfig = field(default_factory=DefenderConfig)
     clamav: ClamAVConfig = field(default_factory=ClamAVConfig)
     yara: YaraConfig = field(default_factory=YaraConfig)
+    capa: CapaConfig = field(default_factory=CapaConfig)
+    floss: FlossConfig = field(default_factory=FlossConfig)
+    die: DieConfig = field(default_factory=DieConfig)
+    semgrep: SemgrepConfig = field(default_factory=SemgrepConfig)
+    bandit: BanditConfig = field(default_factory=BanditConfig)
+    gitleaks: GitleaksConfig = field(default_factory=GitleaksConfig)
+    osv_scanner: OsvScannerConfig = field(default_factory=OsvScannerConfig)
+    syft: SyftConfig = field(default_factory=SyftConfig)
+    grype: GrypeConfig = field(default_factory=GrypeConfig)
     package: PackageConfig = field(default_factory=PackageConfig)
     repo: RepoConfig = field(default_factory=RepoConfig)
     guarddog: GuarddogConfig = field(default_factory=GuarddogConfig)
@@ -290,6 +346,19 @@ class Config:
                 "rules_manifest": str(self.yara.rules_manifest),
                 "max_rule_age_days": self.yara.max_rule_age_days,
             },
+            "capa": {"timeout_seconds": self.capa.timeout_seconds},
+            "floss": {"timeout_seconds": self.floss.timeout_seconds},
+            "die": {"timeout_seconds": self.die.timeout_seconds},
+            "semgrep": {
+                "timeout_seconds": self.semgrep.timeout_seconds,
+                "rules_manifest": str(self.semgrep.rules_manifest),
+                "max_rule_age_days": self.semgrep.max_rule_age_days,
+            },
+            "bandit": {"timeout_seconds": self.bandit.timeout_seconds},
+            "gitleaks": {"timeout_seconds": self.gitleaks.timeout_seconds},
+            "osv_scanner": {"timeout_seconds": self.osv_scanner.timeout_seconds},
+            "syft": {"timeout_seconds": self.syft.timeout_seconds},
+            "grype": {"timeout_seconds": self.grype.timeout_seconds},
             "package": {
                 "pypi_base_url": self.package.pypi_base_url,
                 "npm_base_url": self.package.npm_base_url,
@@ -446,6 +515,15 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         "defender",
         "clamav",
         "yara",
+        "capa",
+        "floss",
+        "die",
+        "semgrep",
+        "bandit",
+        "gitleaks",
+        "osv_scanner",
+        "syft",
+        "grype",
         "package",
         "repo",
         "guarddog",
@@ -805,6 +883,56 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         ),
     )
 
+    def _timeout_section(name: str, default_seconds: float) -> float:
+        section = _section(raw, name, {"timeout_seconds"})
+        return _as_float(
+            section.get("timeout_seconds", default_seconds),
+            f"{name}.timeout_seconds",
+            0.1,
+        )
+
+    capa_cfg = CapaConfig(timeout_seconds=_timeout_section("capa", defaults.capa.timeout_seconds))
+    floss_cfg = FlossConfig(
+        timeout_seconds=_timeout_section("floss", defaults.floss.timeout_seconds)
+    )
+    die_cfg = DieConfig(timeout_seconds=_timeout_section("die", defaults.die.timeout_seconds))
+    semgrep = _section(
+        raw, "semgrep", {"timeout_seconds", "rules_manifest", "max_rule_age_days"}
+    )
+    semgrep_defaults = defaults.semgrep
+    semgrep_cfg = SemgrepConfig(
+        timeout_seconds=_as_float(
+            semgrep.get("timeout_seconds", semgrep_defaults.timeout_seconds),
+            "semgrep.timeout_seconds",
+            0.1,
+        ),
+        rules_manifest=_resolve_setting(
+            semgrep,
+            "rules_manifest",
+            semgrep_defaults.rules_manifest,
+            "semgrep.rules_manifest",
+            base_dir,
+        ),
+        max_rule_age_days=_as_int(
+            semgrep.get("max_rule_age_days", semgrep_defaults.max_rule_age_days),
+            "semgrep.max_rule_age_days",
+            0,
+        ),
+    )
+    bandit_cfg = BanditConfig(
+        timeout_seconds=_timeout_section("bandit", defaults.bandit.timeout_seconds)
+    )
+    gitleaks_cfg = GitleaksConfig(
+        timeout_seconds=_timeout_section("gitleaks", defaults.gitleaks.timeout_seconds)
+    )
+    osv_scanner_cfg = OsvScannerConfig(
+        timeout_seconds=_timeout_section("osv_scanner", defaults.osv_scanner.timeout_seconds)
+    )
+    syft_cfg = SyftConfig(timeout_seconds=_timeout_section("syft", defaults.syft.timeout_seconds))
+    grype_cfg = GrypeConfig(
+        timeout_seconds=_timeout_section("grype", defaults.grype.timeout_seconds)
+    )
+
     package = _section(
         raw,
         "package",
@@ -923,6 +1051,15 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         defender=defender_cfg,
         clamav=clamav_cfg,
         yara=yara_cfg,
+        capa=capa_cfg,
+        floss=floss_cfg,
+        die=die_cfg,
+        semgrep=semgrep_cfg,
+        bandit=bandit_cfg,
+        gitleaks=gitleaks_cfg,
+        osv_scanner=osv_scanner_cfg,
+        syft=syft_cfg,
+        grype=grype_cfg,
         package=package_cfg,
         repo=repo_cfg,
         guarddog=guarddog_cfg,

@@ -191,3 +191,98 @@ def test_invalid_utf8_config_is_rejected(tmp_path):
     path.write_bytes(b"storage:\n  db_path: \xff\xfe\n")
     with pytest.raises(ConfigError, match="UTF-8"):
         load_config(path)
+
+
+# ------------------------------------------------------- Phase 4 scanner config
+def test_phase4_scanner_config_defaults_in_repo_config(repo_root):
+    cfg = load_config(repo_root / "config" / "default.yaml")
+    assert cfg.capa.timeout_seconds == 180.0
+    assert cfg.floss.timeout_seconds == 180.0
+    assert cfg.die.timeout_seconds == 120.0
+    assert cfg.semgrep.timeout_seconds == 300.0
+    assert cfg.semgrep.rules_manifest == (repo_root / "rules" / "semgrep" / "manifest.yaml").resolve()
+    assert cfg.semgrep.max_rule_age_days == 365
+    assert cfg.bandit.timeout_seconds == 180.0
+    assert cfg.gitleaks.timeout_seconds == 120.0
+    assert cfg.osv_scanner.timeout_seconds == 180.0
+    assert cfg.syft.timeout_seconds == 180.0
+    assert cfg.grype.timeout_seconds == 240.0
+
+    redacted = cfg.redacted()
+    for section in (
+        "capa",
+        "floss",
+        "die",
+        "semgrep",
+        "bandit",
+        "gitleaks",
+        "osv_scanner",
+        "syft",
+        "grype",
+    ):
+        assert section in redacted
+    assert redacted["semgrep"]["rules_manifest"] == str(cfg.semgrep.rules_manifest)
+    assert redacted["semgrep"]["max_rule_age_days"] == 365
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "capa",
+        "floss",
+        "die",
+        "semgrep",
+        "bandit",
+        "gitleaks",
+        "osv_scanner",
+        "syft",
+        "grype",
+    ],
+)
+def test_phase4_timeout_overrides(tmp_path, section):
+    cfg_path = write_config(tmp_path, {section: {"timeout_seconds": 7.5}})
+    cfg = load_config(cfg_path)
+    assert getattr(cfg, section).timeout_seconds == 7.5
+
+
+def test_semgrep_manifest_and_rule_age_overrides(tmp_path):
+    cfg_path = write_config(
+        tmp_path,
+        {
+            "semgrep": {
+                "rules_manifest": "custom/semgrep.yaml",
+                "max_rule_age_days": 7,
+                "timeout_seconds": 12.5,
+            }
+        },
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.semgrep.rules_manifest == (tmp_path / "custom" / "semgrep.yaml").resolve()
+    assert cfg.semgrep.max_rule_age_days == 7
+    assert cfg.semgrep.timeout_seconds == 12.5
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "capa:\n  timeout_seconds: 0\n",
+        "capa:\n  timeout_seconds: not-a-number\n",
+        "floss:\n  extra: 1\n",
+        "die:\n  timeout_seconds: -1\n",
+        "semgrep:\n  timeout_seconds: 0\n",
+        "semgrep:\n  max_rule_age_days: -1\n",
+        "semgrep:\n  max_rule_age_days: 1.5\n",
+        "semgrep:\n  unknown: true\n",
+        "bandit:\n  enabled: true\n",
+        "gitleaks:\n  timeout_seconds: 0\n",
+        "osv_scanner:\n  timeout_seconds: -5\n",
+        "syft:\n  timeout_seconds: 0\n",
+        "grype:\n  timeout_seconds: 0\n",
+        "grype:\n  extra: 1\n",
+    ],
+)
+def test_invalid_phase4_scanner_configs_are_rejected(tmp_path, content):
+    path = tmp_path / "bad.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(path)

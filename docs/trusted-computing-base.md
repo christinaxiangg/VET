@@ -17,11 +17,12 @@ problems were found by these checks"; it never means the software is safe.
 | ZIP/tar archive parsing | Unpacks archives so each member can be scanned as its own artifact | Python stdlib `zipfile`/`tarfile` plus `vet`'s streaming safe extractor: path validation, traversal/absolute/drive/backslash/NUL rejection, symlink/hardlink/special-member rejection, encrypted-archive rejection, duplicate-name rejection, declared and streamed size/compression-ratio limits, depth limit, exclusive file creation | Unsafe or oversized archive: HIGH complete REJECT; unsupported/encrypted/corrupt: LOW INCOMPLETE (REVIEW); partial extraction is removed |
 | SQLite state | Stores scans, findings, approvals, caches, tool verification history | Python stdlib `sqlite3`; local files under `.vet/`; schema v2 with idempotent v1 migration; `Database.initialize()` re-hardens a dedicated state directory (owner-only ACL on Windows / `0700` on POSIX) and every existing database file plus `-wal`/`-shm`/`-journal` sidecars (`icacls` user-only / `0600`) on every open. A custom `db_path` in a shared directory hardens only the database files and leaves the parent directory and unrelated files untouched. | Storage errors, including permission-hardening failures (`Cannot secure database storage ...`), are reported as operational errors |
 | `vet` core logic | Decides verdicts, enforces trust gating and writes reports | Code review and automated tests (`pytest`, `ruff`) | A plugin error or empty result is INCOMPLETE, never PASS |
-| Pinned external tools | Real local scanners and the guarddog adapter run only through pins: Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe` (guarddog is registered but not pinned yet) | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval. Defender is trusted (9 Authenticode checks). ClamAV 1.5.5 and YARA 4.6.0 are unsigned Windows binaries pinned as explicit weak `sha256-pin` entries and are **pending human approval**. See the [Defender](tool-verification/microsoft-defender.md), [ClamAV](tool-verification/clamav.md) and [YARA](tool-verification/yara.md) records and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, pending/unapproved or unverifiable tools cannot contribute to a PASS; the scan gets `REVIEW (incomplete)` and no worker starts |
-| YARA ruleset manifest | Pinned rules determine YARA matches; a missing/stale ruleset would silently turn YARA clean | `rules/yara/manifest.yaml` pins source (`Neo23x0/signature-base`), commit `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`, retrieved date, DRL 1.1 license and SHA-256 of each of the six `.yar` files. Core preflight and the worker re-verify the manifest, file hashes, non-empty rule set and `max_rule_age_days` | Missing, changed, empty or stale rules are INCOMPLETE before/without a clean result |
-| External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination. Adapters: `defender`, `clamav`, `yara`, `guarddog` (plus `selftest` in tests); cancellation terminates the process tree | Timeout, crash, malformed/empty output, untrusted tool, preflight failure or cancellation becomes an INCOMPLETE finding |
+| Pinned external tools | Real local scanners and external adapters run only through pins: Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe`; `guarddog` and the nine Phase 4 adapters (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) are registered but not pinned yet | `tools.lock`: path, version, SHA-256, verification method (`authenticode`, `gpg`, `minisign`, `cosign` or explicit weak `sha256-pin`), expected signer/publisher or signing identity, 7-item checklist, evidence and human approval. Defender is trusted (9 Authenticode checks). ClamAV 1.5.5 and YARA 4.6.0 are unsigned Windows binaries pinned as explicit weak `sha256-pin` entries and are **pending human approval**. The nine Phase 4 tools and guarddog have no pins. See the [Defender](tool-verification/microsoft-defender.md), [ClamAV](tool-verification/clamav.md) and [YARA](tool-verification/yara.md) records and [the re-pin runbook](tool-repin-runbook.md) | Unpinned, mismatched, pending/unapproved or unverifiable tools cannot contribute to a PASS; the scan gets `REVIEW (incomplete)` and no worker starts, including when a required extra tool (Grype's `syft`) is untrusted |
+| YARA ruleset manifest | Pinned rules determine YARA matches; a missing/stale ruleset would silently turn YARA clean | `rules/yara/manifest.yaml` pins source (`Neo23x0/signature-base`), commit `1e703c529e2cad86c564aed3b973f7b5ffcdcc32`, retrieved date, DRL 1.1 license and SHA-256 of each of the six vendored `signature-base` `.yar` files plus four project-local `vet/` rules (`suspicious_powershell.yar`, `install_scripts.yar`, `persistence.yar`, `installer_behaviour.yar`) with project-local source/license (10 files total). Core preflight and the worker re-verify the manifest, file hashes, non-empty rule set, path containment and `max_rule_age_days` | Missing, changed, empty or stale rules are INCOMPLETE before/without a clean result |
+| Semgrep ruleset manifest | Pinned rules determine Semgrep matches; a missing/stale ruleset would silently turn Semgrep clean | `rules/semgrep/manifest.yaml` pins four project-local VET rule files (`suspicious_powershell.yaml`, `install_scripts.yaml`, `persistence.yaml`, `installer.yaml`) with top-level `source` (HTTPS VET rules URL), `license`, `retrieved_at` and per-file `path`/`sha256`/`source`/`license`. Core preflight validates schema/path containment/hashes/non-empty age limit; the worker copies rules to a temp directory, re-hashes the copies before running Semgrep and cleans temp files | Missing, malformed, changed, empty or stale rules are INCOMPLETE without starting the worker |
+| External scanner worker | Isolates external scanner execution from the pipeline process | Child process with JSON protocol, allowlisted environment (no `VET_*`, API keys or database path), temporary working directory, timeout, bounded output, Windows Job Object / POSIX process-group tree termination. Adapters: `defender`, `clamav`, `yara`, `guarddog`, `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype` (plus `selftest` in tests). Required and `extra_tools` (e.g. Grype -> Syft) are verified before preflight; verified extra-tool paths are sent as `request["tools"]` only when extras exist. Phase 4 source adapters extract package/repository archives with the safe extractor into temporary trees and validate SBOM JSON; gitleaks output is redacted. Cancellation terminates the process tree | Timeout, crash, malformed/empty output, untrusted tool/extra tool, preflight failure, unsafe/unreadable/empty source tree or cancellation becomes an INCOMPLETE finding |
 | Reputation and metadata services | VirusTotal, MalwareBazaar, OSV.dev, GitHub API/codeload, PyPI/npm registries and OpenSSF Scorecard API supply evidence; package/repository intake fetches bytes over HTTPS | Only SHA-256 hashes go to VT/MalwareBazaar by default (MalwareBazaar and all other lookups are hash/metadata-only, never upload/download samples). VirusTotal upload is an explicit per-scan opt-in only (`--upload-to-virustotal` / GUI **Upload missing files to VirusTotal**, default off, no config key): only after a confirmed hash-matched `NotFoundError` 404 of a non-confidential file, `vet` re-hashes the exact file handle and uploads the bytes (`POST /files`, or a verified HTTPS VirusTotal-host `/files/upload_url` for >32 MB), polls `/analyses/{id}`, validates and caches the final report with upload provenance; upload/poll/timeout/cancel/network/429/5xx/malformed failures are LOW INCOMPLETE and not cached (an accepted upload before a later failure is recorded in finding details). OSV receives parsed package name/version; GitHub/PyPI/npm/Scorecard receive public metadata; tokens/keys and upload-URL capability tokens are optional/one-time values, never logged or cached; strict response validation, TTL/throttle/`Retry-After`, fail-closed incomplete on any error, and no caching of malformed/incomplete results; explicit `--refresh-lookups` / GUI refresh clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata and is skipped for confidential scans; opt-in upload bypasses a cached no-record answer but reuses cached found reports. `--confidential` / manifest / config marker skips every `external_lookup` plugin with an explicit INCOMPLETE finding and is cleared/refused for uploads | Missing key/disabled/confidential/rate-limit/404/network/malformed/upload failure is INCOMPLETE (REVIEW), never clean; registry checksum/SRI mismatch is REJECT, missing digest is INCOMPLETE; uploaded files join VirusTotal's dataset |
-| Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10; runtime, dev, GUI and editable-build dependencies are hash-pinned in `requirements.lock` (Typer 0.29.5, Rich 15.0.0, PyYAML 6.0.5, httpx 0.29.0; optional GUI `tkinterdnd2` 0.7.0; development-only pytest 9.2.0 and Ruff 0.17.8; Hatchling 1.33.0 build backend) and installed with `pip install --require-hashes -r requirements.lock` plus `pip install --no-deps --no-build-isolation -e .`. `pyproject.toml` remains version-ranged; the lock was generated for CPython 3.12 on Windows constrained to the versions tested on 2026-12-28. | Unhashed or mismatched artifacts are refused by pip; install/build failure stops setup. The lock pins versions and hashes but does not attest the CPython build, wheel contents/publisher identity or the mutable `.venv` (see gaps). |
+| Python runtime and libraries | Runs all of the above | Project `.venv`: CPython 3.12.10; runtime, dev, GUI and editable-build dependencies are hash-pinned in `requirements.lock` (Typer 0.29.5, Rich 15.0.0, PyYAML 6.0.5, httpx 0.29.0; optional GUI `tkinterdnd2` 0.7.0; development-only pytest 9.2.0 and Ruff 0.17.8; Hatchling 1.33.0 build backend) and installed with `pip install --require-hashes -r requirements.lock` plus `pip install --no-deps --no-build-isolation -e .`. `pyproject.toml` remains version-ranged; the lock was generated for CPython 3.12 on Windows constrained to the versions tested on 2026-12-29. | Unhashed or mismatched artifacts are refused by pip; install/build failure stops setup. The lock pins versions and hashes but does not attest the CPython build, wheel contents/publisher identity or the mutable `.venv` (see gaps). |
 
 ## Trust boundaries
 
@@ -32,8 +33,15 @@ problems were found by these checks"; it never means the software is safe.
   are expanded only by the safe extractor
   into a fresh read-only subtree of `quarantine/.extracted/`; each extracted
   member is scanned recursively as an `archive_member` child artifact with a
-  depth limit. Downloads are stored under `quarantine/` with the read-only
-  attribute set and a user-only ACL.
+  depth limit. Phase 4 source scanners extract package/repository archives as
+  data into temporary source trees using the same guarded extractor and archive
+  limits; they never run package managers, build scripts, install hooks or
+  project tests. Phase 4 binary/source/dependency/SBOM findings are heuristic
+  evidence, not a safety verdict; `capa` severity is capped at MEDIUM,
+  FLOSS/DIE/gitleaks/Semgrep/Bandit/OSV/Grype weak signals are marked, gitleaks
+  never stores matched secret values, and Syft output is evidence only.
+  Downloads are stored under `quarantine/` with the read-only attribute set and
+  a user-only ACL.
 - **Provenance expectations are human input, not proof.** Expected checksum,
   publisher, release page, detached signature file and signing identity come
   from CLI flags or a YAML manifest and are recorded with their source in the
@@ -107,21 +115,31 @@ problems were found by these checks"; it never means the software is safe.
   (`preinstall`/`install`/`postinstall`, `setup.py`/`pyproject.toml`/
   `setup.cfg`) as **static evidence only**. `vet repo` accepts only GitHub
   HTTPS URLs, queries the HTTPS API and downloads a codeload tarball; it never
-  runs `git clone`, hooks, submodules, builds, installs or tests. Typosquat
-  detection is a weak heuristic (REVIEW at most); popularity is never trust.
-- **Plugins are split into trust classes.** Built-in plugins (`dummy`,
-  `virustotal`, `malwarebazaar`, `osv`, `artifact`, `archive`,
-  `package_provenance`, `repo_provenance`, `typosquat`, `scorecard`) are
-  first-party code and part of vet's trusted computing base; they run
-  in-process with `execution="builtin"` and return `list[Finding]` without a
-  database handle or verdict control. External scanner adapters (`defender`,
-  `clamav`, `yara`, `guarddog`) subclass `ExternalScannerPlugin` with
+  runs `git clone`, hooks, submodules, builds, installs or tests. Phase 4
+  opt-in source scanners (`semgrep`, `bandit`, `gitleaks`, `osv_scanner`,
+  `syft`, `grype`) likewise only read safely extracted package/repository
+  source trees as data; they never invoke package managers, build scripts,
+  install hooks or tests. `osv_scanner`/`grype` also accept recognized
+  lockfiles/SPDX or CycloneDX SBOMs only where specified (Grype is neutral
+  not-applicable to a lockfile alone). Typosquat detection is a weak heuristic
+  (REVIEW at most); popularity is never trust.
+- **Plugins are split into trust classes.** The 23 registered plugins are
+  split by `metadata.execution`. Built-in plugins (`dummy`, `virustotal`,
+  `malwarebazaar`, `osv`, `artifact`, `archive`, `package_provenance`,
+  `repo_provenance`, `typosquat`, `scorecard`) are first-party code and part
+  of vet's trusted computing base; they run in-process with
+  `execution="builtin"` and return `list[Finding]` without a database handle
+  or verdict control. External scanner adapters (`defender`, `clamav`, `yara`,
+  `guarddog`, `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`,
+  `osv_scanner`, `syft`, `grype`) subclass `ExternalScannerPlugin` with
   `execution="external"`; their `run` method is never called in-process and
   the pipeline runs them through the worker only after checking any declared
-  tool against `tools.lock` and running the plugin's preflight hook.
-  Third-party in-process plugin loading is disabled in code
-  (`load_third_party_plugin` always raises). An adapter exception, empty
-  result, preflight failure or failed worker response becomes INCOMPLETE.
+  primary and `extra_tools` tools against `tools.lock` and running the
+  plugin's preflight hook (YARA/Semgrep rule manifests). An untrusted extra
+  tool (Grype's `syft`) blocks the worker with an explicit INCOMPLETE finding
+  even in direct-SBOM mode. Third-party in-process plugin loading is disabled
+  in code (`load_third_party_plugin` always raises). An adapter exception,
+  empty result, preflight failure or failed worker response becomes INCOMPLETE.
   Cancellation stops remaining plugins/archive children and terminates a
   running worker process tree.
 - **`tools.lock` is trusted configuration.** It is part of the repository and
@@ -153,9 +171,15 @@ problems were found by these checks"; it never means the software is safe.
   upload) is still reused and its evidence states its upload provenance.
   Upload failures and unconfirmed 404s are never cached; only 429 `Retry-After`
   metadata is kept. Default cache reuse within TTL remains by design.
-- **Unpinned helper binaries.** `guarddog` is registered as an external
-  adapter but is not pinned in `tools.lock`; any scan requesting it fails
-  closed as pending and it is not in the recommended package profile.
+- **Unpinned helper binaries and Phase 4 tools.** `guarddog` and the nine
+  Phase 4 adapters (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`,
+  `osv-scanner`, `syft`, `grype`) are registered as external adapters but are
+  not pinned in `tools.lock`; any scan requesting them fails closed as pending
+  and none is in the recommended package/repo profiles. Phase 4 rule manifests
+  and fixtures are reviewed repository configuration, not upstream-attested
+  vulnerability intelligence, and Phase 4 findings are heuristic evidence that
+  can miss issues or produce false positives; they do not establish that an
+  artifact is safe or malicious by themselves.
 - **File names, extensions, icons or version strings inside the scanned
   file.** Extensions are compared against magic bytes; a mismatch is flagged.
 - **Artifact signatures and supplied expectations as proof of safety.**
@@ -201,9 +225,11 @@ problems were found by these checks"; it never means the software is safe.
   combinations require a deliberate lock regeneration and review. This is a
   reduced but still open supply-chain gap.
 - An attacker with the same user's rights can modify `.venv`, `.vet/vet.db`,
-  `tools.lock` or `config/default.yaml`, or replace `gpg`/`minisign`/`cosign`
-  on `PATH`. Owner-only ACLs/POSIX modes on quarantine and state paths protect
-  against other local accounts, not against that same-user attacker.
+  `tools.lock`, `config/default.yaml`, `rules/yara/manifest.yaml`,
+  `rules/semgrep/manifest.yaml` or the pinned rule files, or replace
+  `gpg`/`minisign`/`cosign` on `PATH`. Owner-only ACLs/POSIX modes on
+  quarantine and state paths protect against other local accounts, not against
+  that same-user attacker.
   Protecting against a local same-user attacker is outside the current threat
   model; use a separate account, disk encryption and OS hardening for that.
 - `vet` is a user-mode tool: it never requests administrator rights and does
@@ -224,7 +250,10 @@ problems were found by these checks"; it never means the software is safe.
   compromised scanner could still read/write files accessible to that user.
   AppContainer, a restricted token or a dedicated low-privilege account is
   future work and remains an explicit residual risk. This applies to the real
-  Defender, ClamAV, YARA and guarddog adapters as well as `selftest`.
+  Defender, ClamAV, YARA and guarddog adapters, all nine Phase 4 adapters
+  (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`,
+  `syft`, `grype`) and `selftest`. External tools (including source/SBOM
+  scanners) can still read files and reach the network as the current user.
 - **ClamAV and YARA are weak `sha256-pin` entries awaiting human approval.**
   Their Windows binaries are unsigned, so the lockfile records only a content
   hash (explicitly labelled WEAK) with checklist/evidence but no fabricated
@@ -233,13 +262,26 @@ problems were found by these checks"; it never means the software is safe.
   EICAR rule; the Phase 3 two-engine EICAR gate is therefore blocked until a
   human approves ClamAV (Defender + ClamAV), after which the gate test runs.
   YARA rule freshness depends on `max_rule_age_days` and on the repository
-  manifest being reviewed when rules are refreshed.
+  manifest being reviewed when rules are refreshed (6 signature-base + 4
+  project-local `vet/` files).
 - **`guarddog` is not pinned or installed.** The worker adapter and plugin are
   covered by fake-worker tests (clean, findings, timeout, crash, malformed,
   missing tool), but the real binary has no `tools.lock` entry and the plugin
   fails closed as pending. OpenSSF Scorecard is queried through its public
   HTTPS API rather than a pinned CLI; 404/rate-limit/API failures are
   INCOMPLETE. Both are design exceptions recorded here and in the plan.
+- **Phase 4 adapters, rules and manifests are implemented, but all nine tools
+  are unpinned and unvalidated against real binaries.** `capa`, `floss`, `die`,
+  `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft` and `grype` have
+  opt-in plugins/adapters, config sections, source extraction/SBOM validation,
+  YARA/Semgrep manifests and positive/negative fixtures, covered by offline
+  fake-worker/rule tests only. They have no `tools.lock` entries, no
+  verification records and no human approvals; every Phase 4 plugin fails
+  closed as pending (`REVIEW (incomplete)`) before a worker starts, and no
+  real Phase 4 integration tests exist yet. Pin and human-approve each binary
+  through the re-pin runbook with reviewed evidence before relying on them,
+  and refresh rule manifests through reviewed hash/age updates (`semgrep`
+  manifest also has a `max_rule_age_days` staleness check).
 - **External lookups share metadata, and opted-in uploads share file bytes.**
   VirusTotal and MalwareBazaar receive SHA-256 hashes by default; OSV receives
   parsed package names/versions; GitHub/PyPI/npm/Scorecard receive public
@@ -298,18 +340,22 @@ problems were found by these checks"; it never means the software is safe.
 ## Reviewing changes to the trusted computing base
 
 Changes to the trust verifier, `tools.lock` handling, risk engine, scan
-pipeline, external adapters/worker, the VirusTotal upload/poll path, YARA
-rules/manifest, package/repository intake or provenance plugins, archive
-extraction, provenance expectations, download policy, quarantine, database
-permission hardening (`core/permissions.py`, `storage/db.py`), dependency lock
-or reporting should be reviewed with extra care:
+pipeline, external adapters/worker (including `extra_tools` verification and
+Phase 4 source extraction/SBOM validation), the VirusTotal upload/poll path,
+YARA/Semgrep rules and manifests, gitleaks redaction, package/repository intake
+or provenance plugins, archive extraction, provenance expectations, download
+policy, quarantine, database permission hardening (`core/permissions.py`,
+`storage/db.py`), dependency lock or reporting should be reviewed with extra
+care:
 
-1. Run `pytest` and `ruff check .`.
+1. Run `pytest` and `ruff check src tests`.
 2. Run `vet tools verify` and confirm every pinned tool that is expected to be
-   trusted still is (ClamAV/YARA remain `pending` until a human approves them).
-3. Update the relevant verification record, YARA rule manifest and `tools.lock`
-   evidence when a tool or ruleset changes, following
-   [the re-pin runbook](tool-repin-runbook.md).
+   trusted still is (ClamAV/YARA and all nine Phase 4 tools remain `pending`
+   until a human pins/approves them).
+3. Update the relevant verification record, YARA/Semgrep rule manifest and
+   `tools.lock` evidence when a tool or ruleset changes, following
+   [the re-pin runbook](tool-repin-runbook.md); keep Phase 4 rule fixtures and
+   manifest tests in sync.
 4. Regenerate `requirements.lock` only after reviewing the dependency changes,
    and verify a fresh venv with `pip install --require-hashes -r
    requirements.lock` followed by `pip install --no-deps --no-build-isolation

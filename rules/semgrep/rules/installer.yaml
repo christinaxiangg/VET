@@ -1,0 +1,15 @@
+rules:
+  - id: vet-installer-behaviour
+    languages:
+      - generic
+    severity: WARNING
+    message: Installer or script creates a service, silently installs or requests elevation
+    metadata:
+      id: VET-SEMGREP-004
+      severity: medium
+      description: Installer behaviour such as service creation, silent MSI install or elevation
+      category: installer_behaviour
+    pattern-regex: '(?i)(\b(sc|sc\.exe)\s+create\b|\bnew-service\b|\bmsiexec(\.exe)?\b[^\n]{0,120}(\/(qn|quiet|silent)\b|\s--silent\b)|\bstart-process\b[^\n]{0,120}-verb\s+runas\b|\breg(\.exe)?\s+add\b[^\n]{0,120}\/v\s+\w+[^\n]{0,120}\/d\s+)'
+    paths:
+      include:
+        - "*"

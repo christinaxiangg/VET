@@ -5,10 +5,14 @@
 > put together, how the parts depend on each other, and how each function is
 > implemented at the current baseline.
 >
-> **Baseline.** `vet 0.1.0`, 2026-12-28. Phases 0-3 of the revised plan are
+> **Baseline.** `vet 0.1.0`, 2026-12-29. Phases 0-3 of the revised plan are
 > implemented; Phase 3's two-engine EICAR gate is blocked on human approval of
 > the ClamAV/YARA weak `sha256-pin` entries, and the optional `guarddog` binary
-> is not yet pinned. Runtime/dev/GUI/build dependencies are hash-pinned in
+> is not yet pinned. Phase 4's nine advanced static-analysis plugins, worker
+> adapters, YARA/Semgrep rulesets and fixtures are implemented and covered by
+> offline tests, but none of those nine external tools is pinned in
+> `tools.lock` yet, so each fails closed as pending until a human pins and
+> approves it. Runtime/dev/GUI/build dependencies are hash-pinned in
 > `requirements.lock`, and quarantine plus SQLite state/database files are
 > owner-only permission-hardened on every open. Later phases and unbuilt parts
 > are marked **Partial** or **Planned**.
@@ -54,14 +58,17 @@ records the difference instead of hiding it.
 
 The Chinese guide
 [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md)
-is synchronized with the **2026-12-28** baseline. It now covers Phases 0-3
-plus the later cross-cutting work: all 14 registered plugins and execution
-classes, the external worker boundary, provenance expectations and artifact
-verification, safe archive recursion, TOCTOU re-hashing/snapshots, package and
-repository intake, generalized `tools.lock` methods and the trusted
-Defender/pending ClamAV/YARA entries, opt-in VirusTotal upload and confidential
-mode, lookup refresh, report schema v2, CLI/GUI command and option changes,
-`requirements.lock` installation, and SQLite/quarantine permission hardening.
+is synchronized with the **2026-12-29** baseline. It covers Phases 0-4 at the
+implemented adapter/rule level plus the later cross-cutting work: all 23
+registered plugins and execution classes, the external worker boundary and
+`extra_tools` verification, provenance expectations and artifact verification,
+safe archive recursion, TOCTOU re-hashing/snapshots, package and repository
+intake, generalized `tools.lock` methods and the trusted Defender/pending
+ClamAV/YARA entries, opt-in VirusTotal upload and confidential mode, lookup
+refresh, report schema v2, CLI/GUI command and option changes,
+`requirements.lock` installation, SQLite/quarantine permission hardening, and
+the Phase 4 binary/source/dependency/SBOM adapters, YARA/Semgrep rule manifests
+and fixtures (with all nine Phase 4 tools still unpinned/pending).
 
 The guide is the detailed Chinese usage and operations companion; this
 document, the README, the TCB, the requirement plan and the code/tests remain
@@ -106,9 +113,10 @@ evidence layers that answer different questions:
 | Provenance | Do the bytes match what the user expected, and who signed them? | `artifact` plugin: supplied SHA-256, Windows Authenticode, detached GPG/minisign/cosign, release-page evidence |
 | Reputation and dependencies | What do public lookups report about this exact SHA-256 or parsed lockfile dependencies? | `virustotal` (hash-only lookup by default; explicit per-scan opt-in upload of a missing file) and `malwarebazaar` hash-only lookups; `osv` over parsed lockfiles; `typosquat`, package/repository provenance and `scorecard` (REST API) |
 | Local scanning | What do detection engines find in the bytes? | `defender` (trusted, real EICAR test), `clamav` and `yara` (pinned as weak `sha256-pin`, pending human approval; fake-worker + throwaway real-path tested), `guarddog` (adapter/fake-worker tested, binary unpinned) |
+| Advanced static, source and dependency analysis | What capabilities, strings, packers, source patterns, secrets, known vulnerabilities or SBOM evidence do the bytes carry? | Opt-in Phase 4 adapters `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype` (implemented and offline-tested; all nine external tools unpinned/pending; source analysis only on package/repository trees, never executed/installed/built) |
 | Package/repository subject | What was downloaded and what static metadata/scripts does it carry? | `vet package` (PyPI/npm digest/SRI, static scripts) and `vet repo` (GitHub metadata/commit/contributors, codeload tarball); never executed or installed |
 | Archival content | What is inside an archive? | `archive` plugin: safe ZIP/tar expansion and recursive child scans |
-| Tool trust | Is the scanner itself trustworthy? | `tools.lock`, `TrustManager`: Defender `MpCmdRun.exe` trusted; ClamAV `clamscan` and YARA `yara64` weak `sha256-pin` entries pending human approval; `guarddog` unpinned |
+| Tool trust | Is the scanner itself trustworthy? | `tools.lock`, `TrustManager`: Defender `MpCmdRun.exe` trusted; ClamAV `clamscan` and YARA `yara64` weak `sha256-pin` entries pending human approval; `guarddog` and the nine Phase 4 tools (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) unpinned/pending |
 | Integrity | Are the bytes the same bytes that were hashed? | Pre/post re-hashing for in-place local scans; immutable quarantine snapshots |
 
 **PASS means “no known problems were found by the checks that ran.”** It
@@ -119,8 +127,8 @@ proof of benign behavior.
 
 | Invariant | How the implementation enforces it | Primary locations | Caveat |
 | --- | --- | --- | --- |
-| **Fail closed** | Plugin exceptions, empty results, untrusted tools, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | Some missing checks are not yet *required*; see the coverage gap in §2.4. |
-| **Never execute or install artifacts; upload only on explicit opt-in** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. VirusTotal is a hash-only `GET /files/{sha256}` unless the current scan explicitly opts in with `--upload-to-virustotal` or the GUI **Upload missing files to VirusTotal** checkbox (default off; no config key enables it). Even then only a confirmed 404 (`NotFoundError` for the exact SHA-256) of a non-confidential local file triggers an upload, after the exact file handle being sent is re-hashed and re-checked; MalwareBazaar and every other lookup remain hash/metadata-only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `core/pipeline.py`, `core/workflow.py`, `trust/signatures.py` | The opt-in is a deliberate, documented exception to the earlier absolute no-upload rule. Uploaded bytes join VirusTotal's dataset; confidential scans never upload; upload failures are INCOMPLETE and never cached (see §6.6, §9.2, TCB). External tools inspect files via the worker; detached verifiers are subprocesses that read the artifact as data. |
+| **Fail closed** | Plugin exceptions, empty results, untrusted tools, missing/invalid rule manifests, extra-tool failures, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. Unsupported inputs are either an explicit neutral complete not-applicable result (`applicable=False`) or `INCOMPLETE`, never a clean detection result. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | Some missing checks are not yet *required*; see the coverage gap in §2.4. |
+| **Never execute or install artifacts; upload only on explicit opt-in** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. Phase 4 source scanners (`semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`) run only on package/repository artifacts extracted as data into temporary source trees; vet never invokes package managers, build scripts, install hooks or project tests. VirusTotal is a hash-only `GET /files/{sha256}` unless the current scan explicitly opts in with `--upload-to-virustotal` or the GUI **Upload missing files to VirusTotal** checkbox (default off; no config key enables it). Even then only a confirmed 404 (`NotFoundError` for the exact SHA-256) of a non-confidential local file triggers an upload, after the exact file handle being sent is re-hashed and re-checked; MalwareBazaar and every other lookup remain hash/metadata-only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `scanners/external.py`, `core/pipeline.py`, `core/workflow.py`, `trust/signatures.py` | The opt-in is a deliberate, documented exception to the earlier absolute no-upload rule. Uploaded bytes join VirusTotal's dataset; confidential scans never upload; upload failures are INCOMPLETE and never cached (see §6.6, §9.2, TCB). External tools inspect files via the worker; detached verifiers are subprocesses that read the artifact as data. Phase 4 capability/string/format/source/SBOM findings are heuristic evidence, gitleaks output is redacted, and all nine Phase 4 tools remain unpinned/pending. |
 | **Core owns the verdict and storage** | Only `ScanEngine` builds `Report` and calls `Database.save_report`; only `evaluate()` decides the verdict. Plugins return `list[Finding]` and at most receive an `Artifact` plus a namespaced `PluginCache`. | `core/pipeline.py`, `core/risk.py`, `storage/db.py`, `scanners/base.py` | Built-in plugins are first-party code and part of the TCB; third-party in-process plugin loading is disabled in code. |
 | **Trust is explicit, never popularity** | Tools are trusted only when every `tools.lock` check passes. Human expectations come from CLI flags or a YAML manifest and are recorded with their source. A release-page URL is evidence only and is never fetched or treated as proof. | `trust/lockfile.py`, `trust/verifier.py`, `intake/expectations.py`, `scanners/artifact.py` | `tools.lock`, config and local state are trusted configuration; a same-user attacker can edit them (see §9). |
 | **Identity is the exact SHA-256** | Artifacts, quarantine files, approval rows, cache keys and tool pins are keyed or compared by SHA-256, using `hmac.compare_digest` for pin/checksum comparisons where applicable. Filenames are display-only. | `intake/hashing.py`, `intake/quarantine.py`, `core/pipeline.py`, `cli/cmd_approve.py`, `trust/verifier.py` | SHA-256 proves byte identity, not safety. |
@@ -238,8 +246,9 @@ weighted policy are tracked in §11.
 | Package/repository services (PyPI, npm, GitHub API/codeload) | Supply package/repository metadata and archives to quarantine. | Untrusted content/metadata sources over HTTPS; intake verifies registry digests where provided, records missing metadata, and never executes/installs downloaded code. Optional tokens are never logged. |
 | Windows OS, ACLs, Job Objects, certificate stores | Enforce file permissions, process-tree termination, Authenticode status and trust roots. | In the TCB; a compromised Windows install or certificate store defeats these checks. |
 | PowerShell and `Get-AuthenticodeSignature` | Inspects Authenticode metadata for artifacts and tools. | Invoked by the core as an OS mechanism; inherits the process environment. |
-| Pinned external tools (local engines and guarddog adapter) | Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe`; `guarddog` registered but unpinned. | Not trusted by default; must verify against `tools.lock` before the worker starts. Defender is trusted; ClamAV/YARA are explicit weak `sha256-pin` entries pending human approval; guarddog is unpinned/pending. |
-| YARA ruleset manifest (`rules/yara/manifest.yaml`) | Pins the vendored `signature-base` rule files and provenance. | Trusted repository configuration reviewed like code; hashes, non-empty set and age limit are verified by core preflight and the worker; failures are INCOMPLETE. |
+| Pinned external tools (local engines, guarddog and Phase 4 adapters) | Defender `MpCmdRun.exe`, ClamAV `clamscan.exe`, YARA `yara64.exe`; `guarddog` and the nine Phase 4 tools (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) are registered adapters with no pins yet. | Not trusted by default; must verify against `tools.lock` before the worker starts. Defender is trusted; ClamAV/YARA are explicit weak `sha256-pin` entries pending human approval; guarddog and all nine Phase 4 tools are unpinned/pending and fail closed without a worker. Grype also requires a separately verified `syft` extra tool. |
+| YARA ruleset manifest (`rules/yara/manifest.yaml`) | Pins 10 rule files (6 vendored `signature-base` files plus 4 project-local `vet/` files) with provenance, hashes and retrieval date. | Trusted repository configuration reviewed like code; hashes, non-empty set, file containment and age limit are verified by core preflight and the worker; failures are INCOMPLETE. |
+| Semgrep ruleset manifest (`rules/semgrep/manifest.yaml`) | Pins 4 project-local VET rule files (`source`, `license`, `retrieved_at`, `files` entries with per-file SHA-256/source/license). | Trusted repository configuration reviewed like code; manifest structure, path containment, hashes, non-empty set and age limit are verified by core preflight; the worker re-hashes verified rule copies before running Semgrep; failures are INCOMPLETE. |
 | Detached-signature verifiers | `gpg`, `minisign` or `cosign` checking artifact signatures. | Currently resolved from `PATH`; trusted local executables, not yet pinned or worker-routed. |
 | Local state (`vet.db`, quarantine, logs, `tools.lock`, config, `.venv`) | Persistence, configuration and trust anchors. | Quarantine and dedicated `.vet` state directories plus database files/sidecars are owner-only permission-hardened via `core/permissions.py` (shared-directory databases harden only DB files); still not tamper-evident against a same-user attacker. |
 | Desktop browser | Opens a locally written HTML report. | The HTML is self-contained, escaped, script-free and makes no external requests. |
@@ -279,7 +288,8 @@ weighted policy are tracked in §11.
 | Network → intake | HTTPS bodies, headers, redirects. | HTTPS-only, host required, no embedded credentials; manual redirect handling with every target re-validated; redirect count and size caps; streaming hashes; URL secrets stripped from logs/errors. | Private, loopback and metadata addresses are allowed by design (user-supplied URL, no SSRF boundary). Host, path and quarantine path are still logged. |
 | Core → external lookups | The artifact's SHA-256 and provider API key (VT/MalwareBazaar); parsed dependency name/version (OSV); repository/commit (Scorecard); package/repository metadata query (GitHub/registries). With the explicit VirusTotal upload opt-in only: the artifact's file bytes via `POST /files` or a verified VirusTotal HTTPS upload URL (files >32 MB), the analysis ID, and the resulting report. | Hash-only VT/MalwareBazaar endpoints by default (never upload/download samples); VirusTotal upload only after a confirmed `NotFoundError` 404 for the exact SHA-256 and only when the per-scan flag/checkbox is set (no config key; never on confidential scans, archive children inherit confidentiality); re-hash the exact file handle (size + SHA-256) before sending; reject upload URLs that are not HTTPS on the configured VirusTotal host/port or contain credentials; upload/poll/timeout/cancel/network/429/5xx/malformed failures are LOW INCOMPLETE and not cached; optional API/token values and upload-URL capability tokens never logged or cached; strict response validation; generic provider cache with TTL/version/config keys, local throttling and `Retry-After`; explicit `--refresh-lookups` / GUI refresh deletes cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata (never on confidential scans); upload opt-in bypasses a cached no-record row but still reuses a cached found report. Per-file confidential marker skips every `external_lookup` plugin with explicit LOW INCOMPLETE findings (children inherit it). | Hash lookups reveal the hash to the provider, OSV/GitHub/registry/Scorecard reveal names/identities; opt-in upload sends full file bytes to VirusTotal and the file joins its dataset (may be shared with partners); cached reputation can be stale within TTL unless refreshed; public API rate limits can make scans incomplete; an upload accepted before a later failure is recorded in the finding (`uploaded_by_vet`, `analysis_id`) even though the result is incomplete. |
 | Core → plugin | Immutable `Artifact`; optional namespaced `PluginCache`; built-in plugin runs in-process. | Plugin contract; output deep-copied; invalid/empty/exception becomes `INCOMPLETE`; plugins never receive `Database`, API keys, approvals or verdict control; third-party in-process loading disabled. | Built-ins are TCB code. A bug in a built-in is a core bug and can only be contained by the wrapper into INCOMPLETE, not sandboxed. |
-| Core → worker → external tool | JSON request with artifact path, SHA-256, file type, adapter and non-secret options; tool output. | Tool verified against `tools.lock` first; plugin preflight (for example YARA manifest/hash/age) before the worker starts; fresh temporary cwd; allowlisted environment; timeout; 256 KiB output cap; process-tree termination; cancellation terminates the tree; validated response with forced `check=adapter`; no database path or `VET_*`/API-key environment. Adapters: `defender`, `clamav`, `yara`, `guarddog` (+ `selftest`). | Worker and tool run as the same user, not in an OS sandbox. ClamAV/YARA pins are pending human approval; guarddog is unpinned. |
+| Core → worker → external tool | JSON request with artifact path, SHA-256, file type, adapter and non-secret options; verified extra-tool paths for adapters declaring `extra_tools`; tool output. | Required tool and every extra tool verified against `tools.lock` first; plugin preflight (for example YARA/Semgrep manifest/hash/age) before the worker starts; fresh temporary cwd; allowlisted environment; timeout; 256 KiB output cap; process-tree termination; cancellation terminates the tree; validated response with forced `check=adapter`; no database path or `VET_*`/API-key environment. Adapters: `defender`, `clamav`, `yara`, `guarddog`, `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype` (+ `selftest`). Source scanners extract package/repository archives with the guarded extractor into temporary trees and never execute source, package managers, build scripts or tests; Syft/Grype output is validated as SPDX/CycloneDX evidence; gitleaks findings store only redacted metadata. | Worker and tool run as the same user, not in an OS sandbox. ClamAV/YARA pins are pending human approval; guarddog and all nine Phase 4 tools are unpinned/pending. Phase 4 external tools can still reach the network and read local files as the user; their reports are heuristic evidence, not a verdict. |
+| Core/worker → rule manifests | Pinned YARA/Semgrep manifest paths, rule file bytes/hashes, retrieval age and provenance. | `rules/yara/manifest.yaml` and `rules/semgrep/manifest.yaml` are validated in core preflight before the worker starts; YARA/Semgrep adapters re-verify supplied rule SHA-256 values in the worker (Semgrep also copies rules to a temp directory and re-hashes the copies); missing/changed/stale/malformed/empty/traversing paths are INCOMPLETE. | Rule manifests are trusted repository configuration; a same-user attacker able to rewrite both manifest and rules can alter results, and rule snapshots can age into INCOMPLETE until refreshed. |
 | Core → `tools.lock` / tool binary | Pin data, binary content, Authenticode metadata, signatures, versions. | Strict TOML loader; unknown keys/methods rejected; every check must pass; failed check reasons recorded; verification history stored in SQLite. | `tools.lock` and the local state are only as safe as the local user account and OS. `sha256-pin` is deliberately weak. |
 | Core → PowerShell Authenticode inspector | Artifact/tool path, PowerShell script, JSON result. | `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand` with UTF-16LE script; timeout; status enum mapping, not localized text. | Inspector inherits the full process environment and relies on the local Windows certificate stores; non-Windows hosts return `Unsupported` (fail closed). |
 | Core → detached verifier | Artifact path, signature path, expected identity/issuer, verifier subprocess. | Explicit argv, timeout, no keyserver lookup; exact identity comparison; `valid`, `invalid`, `identity_mismatch` and `unavailable` mapped separately. | `gpg`/`minisign`/`cosign` come from `PATH`, are not pinned in `tools.lock`, are not worker-routed and inherit the process environment/local keyring. |
@@ -342,10 +352,10 @@ dependency leak.
 | `src/vet/gui/__main__.py`, `app.py` | Tkinter launcher and window state machine; injected service/open-URI hooks for tests; plugin/confidential/archive/refresh/opt-in-upload options, package/repo inputs, progress/cancel, approval dialog, notices and subject/signature/tool/archive rendering. | `run_gui`, `create_root`, `VetApp`, `ScrollableFrame` |
 | `src/vet/gui/service.py`, `presentation.py` | Reuses the shared core workflow on a worker thread; pure display helpers with no Tk imports. | `GuiScanService.scan`, `.scan_package`, `.scan_repo`, `.approve`, `ScanOutcome.write_html`, `choose_drop_target`, `scanner_notices`, `scanner_run_text`, `subject_rows`, `signature_text`, `archive_children`, `verdict_*` helpers |
 | `src/vet/core/models.py` | Immutable data model, JSON round-trips, UTC timestamp helpers, typed package/repository subjects and signature records. | `Artifact`, `Finding`, `PluginRun`, `Report`, `Approval`, `PackageSubject`, `RepoSubject`, `Severity`, `CheckStatus`, `Verdict`, `to_iso`, `from_iso` |
-| `src/vet/core/config.py`, `logging.py`, `errors.py` | Strict YAML/env configuration (external lookups, engines, package/repo, guarddog, privacy, tools); rotating `vet.*` log setup; user-facing error hierarchy. | `load_config`, `Config.redacted`, `setup_logging`, `VetError` |
+| `src/vet/core/config.py`, `logging.py`, `errors.py` | Strict YAML/env configuration (external lookups, engines, Phase 4 static/source/dependency engine sections, package/repo, guarddog, privacy, tools); rotating `vet.*` log setup; user-facing error hierarchy. | `load_config`, `Config.redacted`, `setup_logging`, `VetError` |
 | `src/vet/core/permissions.py` | Shared owner-only permission hardening for state/quarantine directories and files. | `PermissionHardeningError`, `harden_directory`, `harden_file`, `icacls_executable` |
 | `src/vet/core/risk.py` | Deterministic finding-to-verdict rules and reasons. | `evaluate` |
-| `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, preflight, confidential skips, upload-opt-in forwarding (cleared for confidential), cancellation, TOCTOU integrity, archive coordination, report persistence, structured workflow logging. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `_verify_tool`, `new_scan_id` |
+| `src/vet/core/pipeline.py` | Single scan orchestrator, plugin gating/dispatch, required+extra tool verification, preflight, confidential skips, upload-opt-in forwarding (cleared for confidential), cancellation, TOCTOU integrity, archive coordination, report persistence, structured workflow logging. | `ScanEngine.scan_path`, `scan_artifact`, `_scan_with_plugins`, `_run_plugin`, `_handle_archive`, `_verify_tool`, `new_scan_id` |
 | `src/vet/core/workflow.py`, `approval.py` | Shared CLI/GUI workflows: plugin resolution and local/package/repo scan orchestration (including `refresh_lookups` and `upload_to_virustotal` forwarding); shared human-approval validation and persistence. | `scan_local`, `scan_package`, `scan_repo`, `resolve_scan_plugins`, `record_approval`, `ApprovalOutcome` |
 | `src/vet/intake/hashing.py`, `filetype.py`, `local.py` | Chunked hashes; magic-byte classification + extension check; local artifact construction and snapshot-to-quarantine. | `hash_file`, `Hasher`, `classify_bytes`, `detect_file_type`, `build_local_artifact`, `snapshot_to_quarantine` |
 | `src/vet/intake/expectations.py` | Parse CLI expectations and YAML manifests (including `confidential`); validate before any scan/network. | `build_expectation`, `ExpectationError` (defined in `core.errors`) |
@@ -353,11 +363,11 @@ dependency leak.
 | `src/vet/intake/package.py`, `repo.py` | HTTPS package (PyPI/npm) and GitHub repository intake into quarantine; digest/SRI verification, static script/metadata extraction, optional API tokens never logged, missing metadata recorded, nothing executed or installed. | `fetch_package`, `fetch_repo`, `parse_repo_url`, package/repository subject helpers |
 | `src/vet/intake/quarantine.py` | Hardened quarantine layout, atomic commit, sidecars, extraction directories, tree removal; directory hardening delegates to `core.permissions` and wraps failures as `QuarantineError`. | `Quarantine`, `harden_directory`, `remove_tree` |
 | `src/vet/intake/archive.py` | Guarded ZIP/tar extraction and `looks_like_archive`. | `extract_archive`, `looks_like_archive` |
-| `src/vet/scanners/base.py`, `registry.py` | Plugin protocol (including the optional `bind_cancel_event` hook), metadata, trust classes, builder registry, plugin selection, per-scan `upload_to_virustotal` builder option. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
+| `src/vet/scanners/base.py`, `registry.py` | Plugin protocol (including the optional `bind_cancel_event` hook and `extra_tools` declaration), metadata, trust classes, builder registry for 23 plugins, plugin selection, per-scan `upload_to_virustotal` builder option. | `ScannerPlugin`, `ExternalScannerPlugin`, `PluginMetadata`, `available_plugins`, `resolve_plugin_names`, `build_plugins` |
 | `src/vet/scanners/dummy.py`, `virustotal.py`, `artifact.py`, `archive.py` | Baseline built-in plugins (`VirusTotal` includes default hash-only lookup and explicit opt-in upload/poll flow). | `DummyCheck`, `VirusTotalPlugin`, `ArtifactProvenancePlugin`, `ArchivePlugin` |
 | `src/vet/scanners/malwarebazaar.py`, `osv.py`, `lockfiles.py`, `provider_cache.py`, `package_provenance.py`, `repo_provenance.py`, `typosquat.py`, `scorecard.py` | Phase 3B/3C built-in plugins and shared provider cache/lockfile parsers. | `MalwareBazaarPlugin`, `OsvPlugin`, `parse_lockfile`, `ProviderCache`, `PackageProvenancePlugin`, `RepoProvenancePlugin`, `TyposquatPlugin`, `ScorecardPlugin` |
-| `src/vet/scanners/engines.py`, `external.py`, `yara_rules.py` | External engine plugins and worker-side adapters (`defender`, `clamav`, `yara`, `guarddog`), argument construction/output parsing/finding normalization, and YARA rule-manifest verification. | `DefenderPlugin`, `ClamAVPlugin`, `YaraPlugin`, `GuarddogPlugin`, `ADAPTERS`, `parse_defender_output`, `parse_clamav_output`, `parse_yara_output`, `parse_yara_version`, `load_rule_manifest`, `ruleset_for_worker` |
-| `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol (worker module dispatches to `external.ADAPTERS`). | `execute_worker`, `worker_environment`, `_parse_response`, `main` |
+| `src/vet/scanners/engines.py`, `external.py`, `yara_rules.py`, `semgrep_rules.py` | External engine plugins and 13 worker-side adapters (`defender`, `clamav`, `yara`, `guarddog`, `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`), argument construction/output parsing/finding normalization, guarded source-tree extraction and SBOM validation, and YARA/Semgrep rule-manifest verification. | `DefenderPlugin`, `ClamAVPlugin`, `YaraPlugin`, `GuarddogPlugin`, `CapaPlugin`, `FlossPlugin`, `DiePlugin`, `SemgrepPlugin`, `BanditPlugin`, `GitleaksPlugin`, `OsvScannerPlugin`, `SyftPlugin`, `GrypePlugin`, `ADAPTERS`, `load_rule_manifest`, `ruleset_for_worker`, `load_semgrep_rule_manifest` (`load_rule_manifest` in `semgrep_rules.py`), `semgrep_ruleset_for_worker` |
+| `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol (worker module dispatches to `external.ADAPTERS`; requests may carry verified `tool` and `tools` paths). | `execute_worker`, `worker_environment`, `_parse_response`, `main` |
 | `src/vet/trust/lockfile.py`, `models.py`, `verifier.py` | Parse/validate `tools.lock`; pin and verification records; single tool-verification path. | `load_lockfile`, `ToolPin`, `TrustManager.verify`, `verify_all` |
 | `src/vet/trust/authenticode.py`, `signatures.py` | Windows Authenticode inspector; GPG/minisign/cosign detached verification. | `inspect_pe_windows`, `verify_detached_signature` |
 | `src/vet/storage/db.py` | SQLite schema v2, idempotent migration, repositories, cache (including result-only refresh), plugin cache handle, state/DB permission hardening on every initialize. | `Database`, `Database.initialize`, `_secure_permissions`, `Database.cache_clear_results`, `SqlitePluginCache` |
@@ -590,8 +600,10 @@ job yet. Failed extraction trees are removed immediately.
 
 ### 5.5 Tool-gated external plugin path
 
-Real external adapters (`defender`, `clamav`, `yara`, `guarddog`) use the same
-boundary; the worker’s `selftest` adapter is kept for protocol tests:
+All 13 real external adapters (`defender`, `clamav`, `yara`, `guarddog`,
+`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`,
+`grype`) use the same boundary; the worker’s `selftest` adapter is kept for
+protocol tests:
 
 ```text
 plugin.metadata.execution == "external"
@@ -599,12 +611,22 @@ plugin.metadata.execution == "external"
   -> TrustManager.verify(requires_tool) against tools.lock
   -> result stored in tool_verifications (trusted or not)
   -> not trusted/pending: LOW INCOMPLETE "Skipped: required tool ... is not trusted"
-     (evidence lists the pending/approval reason; no worker is started)
+     (evidence lists the pending/approval reason; no worker is started,
+      and extra tools are not checked)
   -> trusted:
-       plugin.preflight(artifact)                 # e.g. YARA manifest preflight
+       for each extra_tools entry (logical_name -> tools.lock name):
+         TrustManager.verify(extra_tool_name) against tools.lock
+         -> result stored in tool_verifications (trusted or not)
+         -> not trusted/missing path:
+              LOW INCOMPLETE "Skipped: required extra tool '<name>' is not trusted"
+              (details={"extra_tool": name}; no worker is started, even if the
+               adapter would only use the extra tool in another mode)
+       plugin.preflight(artifact)                 # e.g. YARA/Semgrep manifest preflight
        -> problem: LOW INCOMPLETE without starting the worker
+       -> preflight exception: LOW INCOMPLETE "External plugin preflight failed"
        plugin.build_worker_request(artifact) + plugin.worker_command()
          (request includes "tool" only when needs_tool_path=True)
+         (request includes "tools" only when extra_tools paths were verified)
        -> execute_worker(request, command, timeout=metadata.timeout_seconds,
                          cancel_event=...)        # cancellation kills process tree
        -> validate protocol, ok, non-empty findings, forced check=adapter
@@ -613,6 +635,17 @@ plugin.metadata.execution == "external"
   -> record PluginRun with tool, tool_version, signature_db_version,
      tool_verified, exit_code, timed_out, worker_version, sandbox_mode="process"
 ```
+
+All nine Phase 4 plugins (`capa`, `floss`, `die`, `semgrep`, `bandit`,
+`gitleaks`, `osv_scanner`, `syft`, `grype`) are optional opt-ins with
+`default_enabled=False` and are not part of `PACKAGE_PLUGIN_NAMES` or
+`REPO_PLUGIN_NAMES`. Their tool names are `capa`, `floss`, `die`, `semgrep`,
+`bandit`, `gitleaks`, `osv-scanner` (adapter `osv_scanner`), `syft` and
+`grype`; `grype` declares `extra_tools={"syft": "syft"}`. None is pinned in
+`tools.lock` in this baseline, so each currently fails closed at the trust
+check as pending and starts no worker. YARA and Semgrep preflight findings are
+titled `Pinned YARA ruleset is missing, changed or stale` and `Pinned Semgrep
+ruleset is missing, changed or stale`.
 
 Confidential handling happens before plugin dispatch: if `artifact.confidential`
 is set, every plugin whose metadata declares `external_lookup=True` (VT,
@@ -766,6 +799,9 @@ then a YAML file, then environment overrides:
 - unknown sections/keys and type or range errors raise `ConfigError`;
 - `Config` is frozen; `Config.redacted()` masks `api_key` as `***`.
 
+There are 26 YAML config sections (the `Config` dataclass also carries the
+internal resolved `source_path`, for 27 dataclass fields total):
+
 | Section | Fields (defaults) |
 | --- | --- |
 | `storage` | `db_path` (`.vet/vet.db`) |
@@ -773,12 +809,35 @@ then a YAML file, then environment overrides:
 | `logging` | `level` (`INFO`), `file` (`.vet/logs/vet.log`; a `None`/disabled target yields a `NullHandler`) |
 | `download` | `max_size_mb` (512), `max_redirects` (10), `timeout_seconds` (30.0), `user_agent` (`vet/0.1.0`) |
 | `archive` | `max_depth` (2), `max_entries` (1000), `max_entry_size_mb` (64), `max_total_size_mb` (256), `max_compression_ratio` (100.0) |
-| `virustotal` | `enabled` (`true`), `api_key` (`""`), `base_url`, `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0), `upload_poll_interval_seconds` (20.0), `upload_poll_timeout_seconds` (300.0), `upload_max_file_size_mb` (650), `cache_version` (1). These tune the opt-in upload flow only; no key enables uploads globally. |
+| `virustotal` | `enabled` (`true`), `api_key` (`""`), `base_url` (`https://www.virustotal.com/api/v3`), `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0), `upload_poll_interval_seconds` (20.0), `upload_poll_timeout_seconds` (300.0), `upload_max_file_size_mb` (650), `cache_version` (1). These tune the opt-in upload flow only; no key enables uploads globally. |
+| `malwarebazaar` | `enabled` (`true`), `api_key` (`""`), `base_url` (`https://mb-api.abuse.ch/api/v1/`), `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `not_found_cache_ttl_seconds` (3600), `min_interval_seconds` (15.0), `cache_version` (1) |
+| `osv` | `enabled` (`true`), `base_url` (`https://api.osv.dev`), `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `min_interval_seconds` (0.0), `cache_version` (1), `max_lockfile_bytes` (2097152) |
+| `scorecard` | `enabled` (`true`), `base_url` (`https://api.securityscorecards.dev`), `timeout_seconds` (20.0), `cache_ttl_seconds` (86400), `min_interval_seconds` (0.0), `cache_version` (1) |
+| `defender` | `timeout_seconds` (180.0) |
+| `clamav` | `timeout_seconds` (180.0), `max_file_size_mb` (64), `max_scan_size_mb` (128), `database_dir` (`None`/empty means the database beside the pinned binary) |
+| `yara` | `timeout_seconds` (120.0), `rules_manifest` (`rules/yara/manifest.yaml`; repo config uses `../rules/yara/manifest.yaml`), `max_rule_age_days` (365) |
+| `capa` | `timeout_seconds` (180.0) |
+| `floss` | `timeout_seconds` (180.0) |
+| `die` | `timeout_seconds` (120.0) |
+| `semgrep` | `timeout_seconds` (300.0), `rules_manifest` (`rules/semgrep/manifest.yaml`; repo config uses `../rules/semgrep/manifest.yaml`), `max_rule_age_days` (365) |
+| `bandit` | `timeout_seconds` (180.0) |
+| `gitleaks` | `timeout_seconds` (120.0) |
+| `osv_scanner` | `timeout_seconds` (180.0) |
+| `syft` | `timeout_seconds` (180.0) |
+| `grype` | `timeout_seconds` (240.0) |
+| `package` | `pypi_base_url` (`https://pypi.org/pypi`), `npm_base_url` (`https://registry.npmjs.org`), `timeout_seconds` (30.0), `cache_ttl_seconds` (300), `max_metadata_bytes` (8388608) |
+| `repo` | `github_api_base_url` (`https://api.github.com`), `codeload_base_url` (`https://codeload.github.com`), `token` (`""`), `timeout_seconds` (30.0), `cache_ttl_seconds` (300) |
+| `guarddog` | `timeout_seconds` (180.0) |
+| `privacy` | `default_confidential` (`false`) |
 | `tools` | `lockfile` (`tools.lock`), `powershell` (`powershell.exe`), `inspect_timeout_seconds` (30.0) |
 
 Environment overrides: `VET_CONFIG`, `VET_DB_PATH`, `VET_QUARANTINE_DIR`,
 `VET_TOOLS_LOCK`, `VET_LOG_LEVEL`, `VET_LOG_FILE`,
-`VET_VIRUSTOTAL_API_KEY`, `VET_VIRUSTOTAL_ENABLED`.
+`VET_VIRUSTOTAL_API_KEY`, `VET_VIRUSTOTAL_ENABLED`,
+`VET_MALWAREBAZAAR_API_KEY`, `VET_MALWAREBAZAAR_ENABLED`,
+`VET_GITHUB_TOKEN`, `VET_CLAMAV_DATABASE_DIR`. `Config.redacted()` masks the
+VirusTotal API key, MalwareBazaar API key and GitHub token as `***` (or `""`
+when empty).
 
 The repository's `config/default.yaml` uses paths relative to `config/`
 (`../.vet/vet.db`, `../quarantine`, `../.vet/logs/vet.log`,
@@ -903,11 +962,14 @@ before deleting extraction trees.
 ### 6.3 Scan engine and plugin orchestration
 
 **Plugin registry and selection (`scanners/registry.py`).**
-`available_plugins()` exposes, in order, `archive`, `artifact`, `clamav`,
-`defender`, `dummy`, `guarddog`, `malwarebazaar`, `osv`,
-`package_provenance`, `repo_provenance`, `scorecard`, `typosquat`,
-`virustotal`, `yara`. Only `virustotal` has `default_enabled=True` (see §2.3
-and §11.2 for the Phase 3 status of the opt-in plugins).
+`available_plugins()` exposes 23 plugins in alphabetical order: `archive`,
+`artifact`, `bandit`, `capa`, `clamav`, `defender`, `die`, `dummy`, `floss`,
+`gitleaks`, `grype`, `guarddog`, `malwarebazaar`, `osv`, `osv_scanner`,
+`package_provenance`, `repo_provenance`, `scorecard`, `semgrep`, `syft`,
+`typosquat`, `virustotal`, `yara`. Only `virustotal` has
+`default_enabled=True`. The nine Phase 4 plugins are all `default_enabled=False`
+and are not in `PACKAGE_PLUGIN_NAMES` or `REPO_PLUGIN_NAMES`; those recommended
+profiles remain the Phase 3 sets (see §2.3 and §11.2 for opt-in status).
 
 - `resolve_plugin_names(names)`: `None` or no usable names -> defaults;
   otherwise splits comma-separated and repeated values, trims/lowercases,
@@ -931,9 +993,13 @@ The CLI helpers `_resolved_plugins(plugin, scan_archives)` call
 `external_lookup`, `execution` (`builtin` or `external`), `applicability`
 (unused by policy so far) and `timeout_seconds` (used for external worker
 execution). `ScannerPlugin.run(artifact) -> list[Finding]` is the only entry
-point. `ExternalScannerPlugin` adds `build_worker_request` and
-`worker_command`; its inherited `run` raises to prevent accidental
-in-process execution.
+point. `ExternalScannerPlugin` adds `build_worker_request`, `worker_command`,
+`preflight`, `needs_tool_path` and `extra_tools` (a mapping from logical
+request name to `tools.lock` tool name, for example
+`{"syft": "syft"}` on Grype); its inherited `run` raises to prevent accidental
+in-process execution. The core verifies every extra tool before preflight and
+injects verified extra-tool paths as `request["tools"]` only when extras
+exist; the adapter never resolves tools itself.
 
 **Dispatch (`ScanEngine._run_plugin`).** Each non-archive plugin goes through
 this order:
@@ -945,12 +1011,28 @@ this order:
      `LOW INCOMPLETE` “External plugin is not configured for worker
      execution”;
    - verify required tool; untrusted -> `LOW INCOMPLETE` “Skipped: required
-     tool '<tool>' is not trusted”;
+     tool '<tool>' is not trusted” (no extra-tool check, preflight or worker);
+   - if the required tool is trusted, verify every `extra_tools` entry against
+     `tools.lock` (storing each verification result); an untrusted/absent
+     extra tool or missing verified path -> `LOW INCOMPLETE` “Skipped:
+     required extra tool '<name>' is not trusted” with
+     `details={"extra_tool": name}` (applies even to Grype direct-SBOM mode,
+     because the adapter always probes Syft's version);
+   - run `plugin.preflight(artifact)`; a problem finding blocks the worker
+     (YARA/Semgrep manifest failures are `LOW INCOMPLETE` findings titled
+     `Pinned YARA/Semgrep ruleset is missing, changed or stale`), and a
+     preflight exception becomes `LOW INCOMPLETE` “External plugin preflight
+     failed”;
    - build worker request/command; exception -> `LOW INCOMPLETE` “External
-     plugin failed to build a worker request”;
+     plugin failed to build a worker request”; inject verified `tool` when
+     `needs_tool_path=True` and `tools` only when extra-tool paths exist;
    - execute worker; outcome not OK or no findings -> `LOW INCOMPLETE`
      “External scanner worker failed” with `timed_out`/`exit_code` details;
-   - success -> deep-copy returned findings.
+     cancellation -> `LOW INCOMPLETE` “Scan cancelled by the user”;
+   - success -> deep-copy returned findings (including adapter-provided
+     `INCOMPLETE` findings such as malformed output or step limits; adapter
+     not-applicable results are neutral complete findings with
+     `details["applicable"]=False`).
 3. `builtin`:
    - if `requires_tool`, verify it; untrusted -> same “Skipped” INCOMPLETE
      finding;
@@ -1262,8 +1344,43 @@ The current `tools.lock` pins three tools:
   plugin together with `rules/yara/manifest.yaml`.
 
 `guarddog` is registered as a plugin/adapter but has no pin, so it fails
-closed as pending. `vet tools list` and `vet tools verify` show the trusted
-and pending states.
+closed as pending. The nine Phase 4 tools (`capa`, `floss`, `die`, `semgrep`,
+`bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) are likewise registered
+adapters with no `tools.lock` entries yet; they fail closed as pending
+(Skipped: required tool ... is not trusted) and no real Phase 4 binary is
+approved or installed by the repository. `vet tools list` and
+`vet tools verify` show only pinned tools (currently the three above) and
+their trusted/pending states.
+
+#### 6.7.5 Ruleset manifests
+
+Rules can change findings, so both external rulesets are pinned manifests
+reviewed like code:
+
+- **YARA (`rules/yara/manifest.yaml`):** 10 files total — six vendored
+  `signature-base` rules pinned to commit
+  `1e703c529e2cad86c564aed3b973f7b5ffcdcc32` under DRL-1.1, plus four
+  project-local VET rules under `vet/` (`suspicious_powershell.yar`,
+  `install_scripts.yar`, `persistence.yar`, `installer_behaviour.yar`) with
+  project-local license/source. Top-level `source`, `commit`, `license`,
+  `retrieved_at`, `files` and each file's `path`/`sha256`/`source`/`license`
+  are validated. The core preflight (`load_rule_manifest` /
+  `ruleset_for_worker`) and the worker re-verify file hashes, path
+  containment, non-empty ruleset and `yara.max_rule_age_days` age limit.
+- **Semgrep (`rules/semgrep/manifest.yaml`):** four project-local VET rule
+  files (`suspicious_powershell.yaml`, `install_scripts.yaml`,
+  `persistence.yaml`, `installer.yaml`) under a manifest with top-level
+  `source` (HTTPS URL to the VET repository rules directory), `license`,
+  `retrieved_at` and `files` entries carrying `path`/`sha256`/`source`/
+  `license` (no fabricated upstream commit). `semgrep_rules.load_rule_manifest`
+  validates strict keys, HTTPS sources, non-empty list, path containment (no
+  absolute/`..`/colon), duplicate paths, 64-hex SHA-256 digests, file existence
+  and hashes, and `semgrep.max_rule_age_days`; failures raise
+  `SemgrepRuleManifestError`, which `SemgrepPlugin.preflight` turns into `LOW
+  INCOMPLETE` `Pinned Semgrep ruleset is missing, changed or stale`. The
+  worker receives only the verified rules metadata, copies the rules into a
+  temporary directory, re-hashes the copies, and removes temporary files in a
+  `finally` block.
 
 ### 6.8 External scanner worker
 
@@ -1284,6 +1401,12 @@ Request shape:
   "timeout_seconds": 30
 }
 ```
+
+The pipeline injects `"tool": "<verified primary tool path>"` when the
+plugin sets `needs_tool_path=True`, and `"tools": {"<logical_name>":
+"<verified extra-tool path>"}` only for plugins declaring `extra_tools` (Grype
+uses `"tools": {"syft": "<verified syft path>"}`). Adapters never resolve
+executables from `PATH`.
 
 Response shape:
 
@@ -1340,9 +1463,21 @@ Real adapter entries in `scanners/external.py` share the same execution
 framework: explicit argv construction, subprocess timeouts (`overall timeout`
 minus a margin so the worker can return an INCOMPLETE response before the
 parent kills it), exit-code handling, output parsers, finding normalization
-(`complete`/`incomplete`, severity mapping) and tool/signature-database
-metadata. Each adapter verifies the requested tool path and, where relevant,
-its own inputs before running:
+(`complete`/`incomplete`, severity mapping), a `MAX_REPORT_FINDINGS = 100` cap
+(an extra `INCOMPLETE` finding reports the truncation), and
+tool/signature-database metadata. Each adapter verifies the requested tool
+path and, where relevant, its own inputs before running. Phase 4 source
+adapters share `_extract_source_tree`, which safely unpacks package/repository
+artifacts with `extract_archive` using the configured archive limits into a
+temporary tree and treats extraction failure or an empty archive as
+INCOMPLETE; temporary trees/reports are removed in `finally`. Phase 4 adapters
+also verify the tool version before the scan via `--version`/`version` (a
+failed/unparseable version probe is INCOMPLETE). Source artifacts are data
+only: vet never runs package managers, build scripts, install hooks or tests.
+Adapters returning a not-applicable result produce a neutral complete `INFO`
+finding with `details["applicable"]=False`.
+
+Local detection adapters:
 
 - `defender`: `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation`
   plus non-remediating flags; exit 0 with Defender/engine/signature versions is
@@ -1362,6 +1497,78 @@ its own inputs before running:
   only; non-package artifacts are complete neutral not-applicable, unsupported
   ecosystems and missing/unparseable output are INCOMPLETE. No real binary is
   pinned yet, so production use stays pending.
+
+Phase 4 advanced static, source and dependency adapters (all opt-in and all
+currently pending tool pins):
+
+- `capa`: runs only when the artifact file type is one of the recognized
+  binary kinds (`pe-exe`, `pe-dll`, `pe`, `mz`, `elf`, `macho`); other
+  recognized non-binary files get neutral not-applicable. Runs capa `--version`
+  then capa `-j <artifact>`, parses a JSON object with a `rules` mapping
+  (accepting a wrapper `data` object), and maps rule metadata severity capped
+  at `MEDIUM` (keyword fallback is `MEDIUM` for suspicious capabilities else
+  `LOW`); findings carry `weak_signal=True`, `capability_heuristic=True` and
+  `severity_capped` when metadata severity exceeded `MEDIUM`. Empty rules are
+  clean complete; malformed/nonzero/timeout/version failures are INCOMPLETE.
+- `floss`: same binary-kind applicability. Runs FLOSS `--version` then
+  `floss -j <artifact>`, requires a `strings` object whose group values are
+  strings or objects with `string`/`value`, and matches only heuristic
+  suspicious-string patterns (PowerShell/shell/download-pipe/persistence/
+  credentials = MEDIUM; URL/base64 = LOW). Findings are `weak_signal=True`,
+  `heuristic=True`; no suspicious matches is complete clean with string/group
+  counts; malformed/nonzero/timeout/version failures are INCOMPLETE.
+- `die`: runs on any artifact: DIE `--version` then `die -j <artifact>`,
+  accepting top-level JSON or a `detectiteasy` object with `filetype` and/or
+  `detects` (list or mapping). File format is `INFO` evidence-only; detection
+  entries of kind/name packer/protector/crypter/obfuscator/anti-debug are
+  `MEDIUM` with `weak_signal=True`/`heuristic=True`, other detections `INFO`;
+  malformed/nonzero/timeout/version failures are INCOMPLETE.
+- `semgrep`: only package/repository subjects; other artifacts are neutral
+  not-applicable. Requires verified pinned rules (core preflight already
+  checked the manifest); worker re-hashes supplied rules, copies them to a
+  temp directory and re-hashes the copies, extracts the source tree, probes
+  Semgrep `--version`, runs `semgrep scan --json --metrics=off
+  --disable-version-check --no-git-ignore --config <rule>... <tree>`. A
+  non-empty `errors` list, malformed JSON, timeout, nonzero exit or hash
+  mismatch is INCOMPLETE; unknown/INFO severity defaults to `MEDIUM` with
+  `weak_signal=True`; results carry rule id/check id/path/line/category.
+- `bandit`: only package/repository subjects. Extracts source tree, probes
+  Bandit `--version`, runs `bandit -q -r <tree> -f json`; exits 0 and 1 are
+  accepted (1 only with findings; 1 without findings is INCOMPLETE), a
+  non-empty `errors` list or malformed output is INCOMPLETE; severity maps
+  from `issue_severity`, unknown defaults `MEDIUM` with `weak_signal=True`;
+  details include test id/name/file/line/confidence.
+- `gitleaks`: only package/repository subjects. Extracts source tree, probes
+  gitleaks `version`, runs `gitleaks detect --no-git --source <tree>
+  --report-format json --report-path <temp> --redact --exit-code 0`; missing
+  report, report >4 MiB, malformed JSON or nonzero exit is INCOMPLETE. Every
+  finding is `MEDIUM` with `redacted=True` and `weak_signal=True`; only rule
+  id, file, line and tags are stored — never `Secret`, `Match`, `Line` or raw
+  matched values.
+- `osv_scanner`: package/repository subjects scan recursively after safe
+  extraction; recognized lockfiles scan with `-L`; SPDX/CycloneDX SBOMs are
+  detected by name/content, copied to a temporary file with an SBOM suffix and
+  scanned with `-L`; other artifacts are neutral not-applicable. Probes
+  osv-scanner `--version`, runs `scan source ... --format=json --verbosity=error`
+  accepting exit 0/1 (1 without vulnerabilities is INCOMPLETE); parses
+  `results[].packages[].vulnerabilities[]`, mapping explicit severity/CVSS or
+  defaulting to `MEDIUM` with `weak_signal=True`; malformed/nonzero/timeout
+  are INCOMPLETE.
+- `syft`: only package/repository subjects; extracts source tree, probes
+  Syft `version`, runs `syft <tree> -o spdx-json`, validates an SPDX JSON
+  object (`spdxVersion` SPDX-* and `packages` list), and returns an evidence-
+  only clean finding with SPDX version and package count (`evidence_only=True`).
+  Malformed output/nonzero/timeout are INCOMPLETE.
+- `grype`: package/repository subjects are converted to an SPDX SBOM by the
+  separately verified Syft extra tool (after Syft's version probe) and then
+  scanned; SPDX/CycloneDX SBOM artifacts are validated directly (JSON object,
+  16 MiB max) and scanned; a recognized lockfile alone is neutral
+  not-applicable with title `Grype is not applicable to this lockfile alone`;
+  other files are neutral not-applicable. The adapter probes both Grype and
+  Syft `version` even in direct-SBOM mode, runs `grype sbom:<path> -o json`,
+  requires a `matches` list, maps vulnerability severity/CVSS or defaults to
+  `MEDIUM` with `weak_signal=True`, and treats any parse/validation/tool
+  failure or timeout as INCOMPLETE.
 
 `PluginRun.tool_version` and `signature_db_version` are populated from the
 adapter response, so terminal, JSON, HTML and GUI tool rows show observed
@@ -1753,9 +1960,15 @@ is the `Report.complete` value contributed by the listed outcome.
 | Invalid `metadata.execution` | `LOW INCOMPLETE` “Plugin has an invalid execution class” | `False` | REVIEW | `core/pipeline.py` |
 | External metadata wrong/no `requires_tool` | `LOW INCOMPLETE` “External plugin is not configured for worker execution” | `False` | REVIEW | `core/pipeline.py` |
 | Required tool not trusted (built-in or external) | `LOW INCOMPLETE` “Skipped: required tool '<tool>' is not trusted” | `False` | REVIEW | `core/pipeline.py` |
+| Required extra tool not trusted/unavailable (Grype `syft`) | `LOW INCOMPLETE` “Skipped: required extra tool '<name>' is not trusted” with `details={"extra_tool": name}`; worker not started | `False` | REVIEW | `core/pipeline.py` |
 | `tools.lock` missing/invalid while a tool-requiring plugin runs | Tool unavailable; plugin `LOW INCOMPLETE` with “Trust store unavailable: ...” | `False` | REVIEW | `core/pipeline.py` → `trust/verifier.py` |
+| YARA/Semgrep ruleset manifest missing, changed, malformed, empty or stale | `LOW INCOMPLETE` “Pinned YARA/Semgrep ruleset is missing, changed or stale” (`ruleset_valid=False` for Semgrep; no worker started) | `False` | REVIEW | `scanners/engines.py` preflight, `yara_rules.py`/`semgrep_rules.py` |
+| External preflight raises | `LOW INCOMPLETE` “External plugin preflight failed” | `False` | REVIEW | `core/pipeline.py` |
 | External `build_worker_request`/`worker_command` raises | `LOW INCOMPLETE` “External plugin failed to build a worker request” | `False` | REVIEW | `core/pipeline.py` |
 | Worker timeout, crash, non-zero exit, malformed/empty/failed-`ok` output, overflow | `LOW INCOMPLETE` “External scanner worker failed” (details include `timed_out`, `exit_code`) | `False` | REVIEW | `scanners/worker.py` → `core/pipeline.py` |
+| Phase 4 adapter tool/version failure, malformed JSON or report, scan errors, timeouts, missing gitleaks report/oversized report, unsafe/unreadable/empty source tree, malformed/oversized SBOM | Adapter returns `LOW INCOMPLETE` finding (or worker failure) with evidence; no clean result | `False` | REVIEW | `scanners/external.py` |
+| Phase 4 adapter not applicable (capa/FLOSS non-binary kind; source scanners on non-package/repository artifact; osv_scanner on unsupported artifact; Grype lockfile alone) | Neutral complete `INFO COMPLETE` not-applicable finding with `details["applicable"]=False` | `True` | none | `scanners/external.py` |
+| Phase 4 adapter output exceeds 100 reported findings | First 100 findings kept; extra `LOW INCOMPLETE` report-limit finding (`XX findings reported; only the first 100 are listed.`) | `False` | REVIEW | `scanners/external.py` |
 | Worker returns zero findings | `_parse_response` turns it into `ok=False`; parent emits `LOW INCOMPLETE` “External scanner worker failed” with evidence “Worker returned no findings; an empty result is treated as incomplete.” | `False` | REVIEW | `scanners/worker.py` → `core/pipeline.py` |
 | In-place file changes or becomes unreadable during scan | Single `LOW INCOMPLETE` `check="integrity"`; all findings, runs and children discarded | `False` | REVIEW | `core/pipeline.py` |
 | Archive expansion requested on non-archive | `INFO COMPLETE` “Not an archive” | `True` | none | `core/pipeline.py` |
@@ -1805,9 +2018,15 @@ The canonical list and rationale are in
 - Python's `zipfile`/`tarfile` parsing combined with vet's streaming safe
   extractor;
 - SQLite and the local files under `.vet/`;
-- vet's own core code and first-party built-in plugins (`dummy`,
-  `virustotal`, `artifact`, `archive`);
-- pinned external tools, but only after every `tools.lock` check passes;
+- vet's own core code and all first-party built-in plugins (`dummy`,
+  `virustotal`, `malwarebazaar`, `osv`, `artifact`, `archive`,
+  `package_provenance`, `typosquat`, `repo_provenance`, `scorecard`);
+- pinned external tools (Defender, ClamAV, YARA, guarddog and the nine Phase 4
+  adapters) only after every required/extra `tools.lock` check passes; the
+  Phase 4 nine and guarddog remain unpinned/pending;
+- YARA/Semgrep rule manifests (`rules/yara/manifest.yaml`,
+  `rules/semgrep/manifest.yaml`) as reviewed repository configuration whose
+  hashes/age are verified by core preflight and the worker;
 - `tools.lock` as reviewed configuration, and the worker boundary as a
   process boundary (not an OS sandbox);
 - the current user's local `gpg`/`minisign`/`cosign` executables and keyring
@@ -1838,6 +2057,8 @@ is never evidence.
 | Extension mismatch is display-only | Stored in `FileTypeInfo`, rendered in terminal/HTML/GUI, not turned into a Finding | A renamed executable can show PASS if the checks that ran found nothing | Make it a finding in a later policy/Phase 5 change if desired |
 | GUI has no coverage/score breakdown, download or snapshot UI | Shared workflow and approval service, options, package/repo inputs, progress/cancel, pending notices, subject/signature/tool/archive display and explicit approval dialog are implemented | Not a full policy console; coverage/score fields do not exist in the core until Phase 5 | Remaining plan §6.1 item: coverage/score display |
 | Phase 3 engine pins await human approval and guarddog is unpinned | Real Defender (trusted), ClamAV and YARA (weak `sha256-pin`, pending) adapters exist; guarddog adapter exists but no binary/pin; YARA rules pinned by manifest | Defender catches EICAR and clean fixtures pass; ClamAV/YARA cannot contribute to PASS until a human approves their pins; guarddog fails closed; YARA signature-base has no EICAR rule | Approve ClamAV/YARA pins via the runbook, re-run `tests/integration/test_real_engines.py` (two-engine gate = Defender + ClamAV), pin guarddog separately |
+| Phase 4 adapters/rules exist but all nine external tools are unpinned; heuristic evidence limits | `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype` plugins/adapters, config sections, source extraction/SBOM validation, YARA (10 files incl. 4 project-local) and Semgrep (4 project-local) manifests and positive/negative fixtures are implemented and covered by offline fake-worker/rules tests. No Phase 4 binary is installed/pinned; all nine fail closed as pending (`REVIEW (incomplete)`), and no real Phase 4 engine integration tests exist yet. | Phase 4 analyses cannot contribute findings to a scan until each tool is pinned and human-approved; capability/string/format/source/SBOM results are heuristic evidence (capa capped at MEDIUM; FLOSS/DIE/gitleaks weak signals; gitleaks values redacted; Syft SBOM is evidence only); Grype depends on the separately verified `syft` tool; Semgrep/YARA rules are project-local/VET-reviewed configuration, not upstream-attested vulnerability intelligence | Pin/approve each Phase 4 tool through the re-pin runbook with human-reviewed evidence and add real-engine validation; refresh rule manifests via reviewed hash updates; never fabricate pins/approvals or treat heuristic findings as proof of safety |
+| Phase 4 source/SBOM processing scope | Source scanners run only on package/repository artifacts extracted safely into temporary trees (under archive limits); lockfiles/SBOMs only for osv_scanner/Grype where specified; no package managers/build scripts/tests are ever executed; SBOM JSON validation caps direct SBOM inputs at 16 MiB; temp trees/rules/reports are cleaned up in `finally` | Malicious source archives can still consume extraction CPU/disk up to archive limits, and external scanners may reach the network; findings reflect only the tools' static rules/databases and can miss issues or produce false positives | Accepted Phase 4 limitation; coverage/weighted policy remains Phase 5, OS sandbox remains future hardening |
 
 ### 9.3 Non-goals and explicit constraints
 
@@ -1857,9 +2078,12 @@ is never evidence.
   least-privilege execution or a VM for unvetted software.
 - `vet` does not protect against a compromised OS, administrator, same-user
   attacker, malicious Python runtime/venv, or compromised certificate store.
-- Dynamic analysis, static-analysis wrappers, weighted policy, allow/blocklists,
-  download monitoring, rescan jobs and an OS sandbox are later phases or
-  accepted hardening gaps, not hidden parts of the current system.
+- Phase 4 static/source/dependency adapters are present as opt-in plugins with
+  unpinned tools; vet still does not execute or install analyzed software, run
+  package managers/build scripts/tests, or treat static heuristic findings as a
+  safety verdict. Dynamic analysis, weighted policy, allow/blocklists, download
+  monitoring, rescan jobs and an OS sandbox are later phases or accepted
+  hardening gaps, not hidden parts of the current system.
 
 ## 10. Extension guide
 
@@ -1917,20 +2141,33 @@ plugin” section and the plan's Phase 6.3 test expectations.
 
    Keep the request JSON-serializable and free of secrets. `worker_command`
    defaults to `[sys.executable, "-m", "vet.scanners.worker"]`; override only
-   in tests or a deliberately different trusted launcher.
+   in tests or a deliberately different trusted launcher. If the adapter needs
+   a second verified tool, declare `extra_tools = {"<logical_name>":
+   "<tools.lock name>"}` (as Grype does for Syft): the core verifies extras
+   before preflight and injects `request["tools"]` only when extras exist; the
+   adapter must read verified paths from `request["tools"]`/`request["tool"]`
+   rather than resolving executables from `PATH`.
 2. Implement the adapter function in `scanners/external.py` and register it in
    that module's `ADAPTERS` map (which `scanners/worker.py` merges with the
    test-only `selftest` adapter). Real adapters (`defender`, `clamav`, `yara`,
-   `guarddog`) show the pattern: explicit argv, timeout margin, exit-code
-   parsing, output parsing, finding normalization, and tool/signature-database
-   metadata. The worker must return the protocol response with at least one
-   finding on success and a non-zero/`ok=false`/error outcome when the tool
-   fails; an empty result is treated as INCOMPLETE. The parent forces
-   `check=adapter`, so adapter findings cannot pretend to come from another
-   check. Override `preflight(artifact)` when rule files or other inputs must be
-   validated before the worker starts (YARA does this), and set
-   `needs_tool_path=True` when the request should carry `tool` (the resolved
-   pinned path) to the worker.
+   `guarddog`, `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`,
+   `osv_scanner`, `syft`, `grype`) show the pattern: explicit argv, timeout
+   margin, exit-code parsing, output parsing, finding normalization, version
+   probing and tool/signature-database metadata. The worker must return the
+   protocol response with at least one finding on success and a
+   non-zero/`ok=false`/error outcome when the tool fails; an empty result is
+   treated as INCOMPLETE. The parent forces `check=adapter`, so adapter findings
+   cannot pretend to come from another check. For source scanners, use the
+   guarded archive extractor into a temporary tree and never execute project
+   code, package managers, build scripts or tests; for rule-based scanners,
+   override `preflight(artifact)` to verify the pinned manifest/hashes/age
+   before the worker starts (YARA and Semgrep do this) and re-verify supplied
+   rule hashes in the adapter; cap report volume with an explicit INCOMPLETE
+   limit finding. Set `needs_tool_path=True` when the request should carry
+   `tool` (the resolved pinned path) to the worker. Return explicit neutral
+   complete not-applicable findings (`applicable=False`) only for inputs the
+   adapter knowingly does not cover, and fail closed for unsupported/malformed
+   input rather than treating it as clean.
 3. Pin the tool in `tools.lock` with the right method (`authenticode`,
    `gpg`, `minisign`, `cosign`, or explicit weak `sha256-pin` for unsigned
    binaries), version, SHA-256, expected signer/identity, complete seven-field
@@ -2006,18 +2243,18 @@ each area to where it is realized and its actual status.
 | --- | --- | --- | --- |
 | §1 Purpose and invariants | §2.2, §2.3, §9; `core/risk.py`, `core/pipeline.py`, `scanners/worker.py`, `trust/verifier.py` | **Implemented**, with one planned exception | The fail-closed, core-ownership, no-execution, no-upload-by-default-with-explicit-per-scan-VirusTotal-opt-in, exact-SHA-256 and least-privilege rules are enforced. The §1 coverage rule (`coverage=partial`, capped REVIEW, not approvable) is **not implemented**; see §2.4. |
 | §3.1 Components | §4.1–§4.3 | **Implemented** | CLI, GUI, intake, pipeline, built-in plugins, external tools boundary, external services and artifacts all exist in the listed layers. |
-| §3.2 Plugin contract | §6.3, §6.5, §6.6, `scanners/base.py`, `registry.py` | **Implemented** | Deep-copied findings, forced enum values, empty→INCOMPLETE, exception→INCOMPLETE, no DB handle, namespaced cache, external adapters routed to worker, third-party in-process loading disabled. `applicability` metadata exists but policy does not enforce it yet. |
-| §3.3 External scanner worker | §6.8, `scanners/worker.py`, `scanners/external.py`, `scanners/engines.py`, `scanners/yara_rules.py` | **Implemented** boundary with real adapters; **Partial** overall | Protocol, allowlisted environment, temp cwd, timeout, output cap, process-tree termination, cancellation and response validation are implemented and tested. Real adapters: `defender` (trusted, EICAR tested), `clamav` and `yara` (pinned pending human approval; fake-worker and throwaway real-path verified), `guarddog` (adapter/fake tests, binary unpinned). YARA preflight verifies manifest/hashes/age. OS sandboxing is an explicit residual risk. |
+| §3.2 Plugin contract | §6.3, §6.5, §6.6, `scanners/base.py`, `registry.py` | **Implemented** | Deep-copied findings, forced enum values, empty→INCOMPLETE, exception→INCOMPLETE, no DB handle, namespaced cache, external adapters routed to worker with required+extra tool verification, third-party in-process loading disabled. `applicability` metadata exists but policy does not enforce it yet; Phase 4 adapters enforce applicability themselves and return neutral not-applicable findings. |
+| §3.3 External scanner worker | §6.8, `scanners/worker.py`, `scanners/external.py`, `scanners/engines.py`, `scanners/yara_rules.py`, `scanners/semgrep_rules.py` | **Implemented** boundary with 13 real adapters; **Partial** overall | Protocol, allowlisted environment, temp cwd, timeout, output cap, process-tree termination, cancellation, extra-tool injection and response validation are implemented and tested. Adapters: `defender` (trusted, EICAR tested), `clamav` and `yara` (pinned pending human approval; fake-worker and throwaway real-path verified), `guarddog` (adapter/fake tests, binary unpinned), and Phase 4 `capa`/`floss`/`die`/`semgrep`/`bandit`/`gitleaks`/`osv_scanner`/`syft`/`grype` (adapters/fake-worker + rules/SBOM tests, all nine tools unpinned/pending). YARA/Semgrep preflight verifies manifests/hashes/age; source extraction and SBOM validation are guarded. OS sandboxing is an explicit residual risk. |
 | §3.4 Data flow | §5.1–§5.5, §7.1 | **Implemented** with current coverage limits | The flow CLI/GUI → intake → pipeline → findings → evaluate → report → SQLite/rendering is the actual code path. The plan's “required plugin set, coverage, policy score” step is planned. |
 | §4.1 Artifact and provenance | §7.1, `core/models.py`, `intake/expectations.py`, `intake/package.py`, `intake/repo.py`, `scanners/artifact.py` | **Implemented** with a model adaptation | `SourceInfo` and `ProvenanceExpectation` are separate typed objects on `Artifact` rather than one combined `Artifact.provenance`. Package and repository artifacts carry typed `PackageSubject`/`RepoSubject` metadata (registry/name/version/integrity/scripts or repo URL/commit/metadata gaps) with the downloaded archive as the inspected artifact. Signature records and archive member fields exist. |
 | §4.2 Report and findings | §7.1–§7.2, `core/models.py` | **Partial** | Implemented: `report_schema_version`, `Report.children`, `PluginRun` tool/signature/exit/timeout/worker/sandbox fields (Defender/ClamAV populate `signature_db_version`), package/repository subject sections in terminal/JSON/HTML/GUI. Not implemented: `policy_version`, `coverage`, `score`, `score_breakdown`, `allowlist_hits`, `blocklist_hits`, `Finding.rule_id`, `Finding.fingerprint`. |
 | §4.3 New tables | §6.10, `storage/db.py` | **Partial** | Present: `schema_meta`, `scans` (with `children_json`), `findings`, `approvals`, `reputation_cache`, `tool_verifications`, `kv`. Not present: `hash_decisions`, `rescan_jobs`, `rescan_runs`, `archive_children`, `schema_migrations`. `kv` has no product use yet. |
 | §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 2; SQLite migrates v1→v2 idempotently; old rows default `children_json='[]'` and `verification_method='authenticode'`. `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
-| §5 Phases | §11.2 | Mixed | Phases 0-3 delivered with the EICAR gate blocked on ClamAV/YARA human approval; later phases partial/planned. |
+| §5 Phases | §11.2 | Mixed | Phases 0-3 delivered with the EICAR gate blocked on ClamAV/YARA human approval; Phase 4 adapters/rules/fixtures and offline tests delivered while all nine external tools remain unpinned/pending; later phases partial/planned. |
 | §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Partial** | Delivered: drag/drop + Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, shared local/package/repo workflow, plugin/confidential/archive options, progress/cancel, pending/unavailable notices, package/repo subject, signature, tool and archive-child display, explicit approval dialog using the shared service, launcher/fallback tests. Pending: coverage/score breakdown (Phase 5 core fields). |
-| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, shared quarantine/state/DB permission hardening (`core/permissions.py`, `Database.initialize()` re-hardens dedicated state dirs and DB files/sidecars; shared-dir DBs harden only DB files), HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub), hash-pinned `requirements.lock` for runtime/dev/GUI/Hatchling on CPython 3.12/Windows. Pending: OS sandbox, pinned worker/detached verifiers, interpreter/wheel attestation and backup/restore/standalone permission audit. |
-| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode, permission-hardening and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval and the two POSIX permission tests skipped on Windows; Tk tests skip when Tk cannot start. CI matrix and golden/deterministic score tests are pending. |
-| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Implemented / in sync** | README, TCB, runbook, tool records, this document and the Chinese guide now reflect Phases 0-3, opt-in VirusTotal upload, hash-pinned dependencies and state/DB permission hardening (2026-12-28). Pending approval/guarddog notes are explicit. |
+| §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, shared quarantine/state/DB permission hardening (`core/permissions.py`, `Database.initialize()` re-hardens dedicated state dirs and DB files/sidecars; shared-dir DBs harden only DB files), HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub), hash-pinned `requirements.lock` for runtime/dev/GUI/Hatchling on CPython 3.12/Windows, Phase 4 source-only extraction without executing code/build scripts/tests, gitleaks secret redaction, YARA/Semgrep ruleset manifests verified in core and worker, and extra-tool verification before worker launch. Pending: OS sandbox, Phase 4 nine tool pins/approvals, pinned worker/detached verifiers, interpreter/wheel attestation and backup/restore/standalone permission audit. |
+| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode, permission-hardening and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval and the two POSIX permission tests skipped on Windows; Tk tests skip when Tk cannot start. Phase 4 adapters/rules have offline fake-worker, manifest, fixture and SBOM tests; no real Phase 4 tool integration tests exist because all nine tools are unpinned. CI matrix and golden/deterministic score tests are pending. |
+| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Implemented / in sync** | README, TCB, runbook, tool records, this document and the Chinese guide now reflect Phases 0-4 at the adapter/rule level, opt-in VirusTotal upload, hash-pinned dependencies and state/DB permission hardening (2026-12-29). Pending approval/guarddog/Phase 4 tool-pin notes are explicit. |
 | Phase 6.4 cross-cutting | §10, §12, §13 | **Implemented** for current code | New plugin/adapter/trust/report guidance and documentation sync rules are captured here. |
 
 ### 11.2 Phase status
@@ -2030,11 +2267,11 @@ each area to where it is realized and its actual status.
 | Phase 3A: Local scanning engines | **Implemented; exit gate blocked on human approval** | Shared adapter framework in `scanners/external.py`; real Defender, ClamAV and YARA plugins through the worker; pinned YARA signature-base manifest/rules with preflight/age/hash checks; fake-worker tests for every adapter; real-engine tests for Defender EICAR, known-clean fixture, unavailable/pending scanner; ClamAV/YARA runtime-EICAR tests written. | Defender EICAR passes. ClamAV 1.5.5 and YARA 4.6.0 are pinned as weak `sha256-pin` but pending human approval, so their real tests and the two-engine EICAR gate skip; a throwaway temp-lockfile probe confirmed ClamAV detects EICAR (Defender+ClamAV gate) and YARA clean/marker paths. YARA's pinned signature-base has no EICAR rule. |
 | Phase 3B: Reputation | **Implemented** | VirusTotal and MalwareBazaar hash-only lookups (separate cache TTLs, optional keys never logged/cached), VirusTotal explicit opt-in upload (`--upload-to-virustotal` on `scan`/`download`/`package`/`repo` and GUI **Upload missing files to VirusTotal (opt-in; sends file bytes)** checkbox, default off, no config key: re-hash exact handle, `POST /files` or verified `/files/upload_url`, poll `/analyses/{id}`, validate and cache final report with upload provenance; cached no-record bypassed; upload/poll/timeout/cancel failures LOW INCOMPLETE not cached; confidential never uploads), OSV.dev over parsed lockfiles, generic provider cache (provider/version/config keys + TTL/rate limit/`Retry-After`), explicit lookup refresh (`--refresh-lookups` / GUI checkbox clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata; skipped for confidential scans), per-file confidential skip (all `external_lookup` plugins, inherited by archive children, explicit INCOMPLETE), result complete/incomplete status everywhere. | Public API rate/availability can make scans incomplete by design; external lookups share hash or package metadata unless confidential is set; opt-in uploads send full file bytes to VirusTotal and join its dataset; cached provider answers can be stale within TTL unless refreshed; an accepted upload followed by a failure is recorded but not cached. |
 | Phase 3C: Package and repo provenance | **Implemented except guarddog pin** | `vet package` (PyPI/npm) and `vet repo` (GitHub tarballs), shared intake/verification workflow, typed package/repository subjects, registry SHA-256/SRI integrity + static script evidence, repository age/archived/maintainers metadata with missing-metadata gaps, typosquat heuristic, Scorecard HTTP API, guarddog worker adapter (fake-worker tested), shared CLI/GUI approval service and full no-execution tests. | Real `guarddog` binary is not installed/pinned in `tools.lock`, so that optional plugin fails closed as pending and is outside the recommended package profile. Scorecard uses the public API by design (no pinned CLI); API failure/404 is INCOMPLETE. |
-| Phase 4: Advanced static analysis | **Not started** | None. | No capa/FLOSS/DIE, source scanning, dependency/SBOM/Grype, custom YARA/Semgrep rules or fixtures. |
+| Phase 4: Advanced static analysis | **Implemented at adapter/rules/fixtures level; real-tool validation blocked on pins** | Nine opt-in external plugins/adapters (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`) with worker-side parsing/normalization, applicability checks, heuristics/severity caps/redaction/SBOM evidence, guarded source extraction, extra-tool verification (`grype` -> `syft`), Semgrep ruleset preflight/verification, YARA manifest with 10 entries (6 signature-base + 4 project-local `vet/`), Semgrep manifest with 4 project-local rules, positive/negative rule fixtures, 26 YAML config sections, and offline fake-worker/rules/SBOM tests. | All nine external tools (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) remain unpinned in `tools.lock` (no fabricated pins/approvals) and fail closed as pending `REVIEW (incomplete)`; real engine integration tests and real-tool validation are blocked until each binary is pinned/approved; no package-manager/build-script/test execution ever occurs. |
 | Phase 5: Risk engine, policy and reports | **Partial** | Severity normalization, hard rules, separate `complete`, `vet approve`, `vet history`, terminal/JSON/HTML reports with versions/timestamps/reasons, report schema version 2. | No weighted score/policy, allow/blocklists, full-coverage PASS guard (`coverage=partial`), `policy_version`, `score_breakdown`, `rule_id`/`fingerprint`, scoped suppression, deterministic-score golden tests or golden JSON/HTML reports. |
 | Phase 6: Dynamic analysis | **Not started** | None. | Deferred until Phases 0-5 are stable; no VM harness/network capture/fake internet. |
 | Phase 7: Automation, rescanning and hardening | **Not started / early partial** | Hash-pinned dependency lock (`requirements.lock`), hash-pinned tool/state permissions (`core/permissions.py` + `Database.initialize()`) and optional desktop GUI delivered early. | No Downloads-folder monitor, scanner/signature update scheduling, rescan jobs/runs, notifications, backup/restore, standalone permission audit or CI matrix. |
-| §6.1 GUI | **Partial** | Working scan UI with Phase 1-3 data presentation, package/repo inputs, options, progress/cancel, notices and explicit approval dialog (see §6.13). | Coverage/score breakdown pending Phase 5 core fields; no download/snapshot GUI or manifest picker. |
+| §6.1 GUI | **Partial** | Working scan UI with Phase 1-4 data presentation (including pending notices for the nine Phase 4 adapters), package/repo inputs, options, progress/cancel and explicit approval dialog (see §6.13). | Coverage/score breakdown pending Phase 5 core fields; no download/snapshot GUI or manifest picker. |
 
 ### 11.3 Implementation deltas and known stale plan items
 
@@ -2066,6 +2303,48 @@ each area to where it is realized and its actual status.
   public HTTPS API for the resolved commit instead of a pinned CLI; 404/rate
   limit/API/malformed responses are INCOMPLETE and never cached. Both are
   recorded in the TCB and plan.
+- **Phase 4 adapters/rules are implemented but all nine tools are unpinned:**
+  `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`
+  (tool name `osv-scanner`), `syft` and `grype` are registered as optional
+  external plugins (`default_enabled=False`, not in `PACKAGE_PLUGIN_NAMES` or
+  `REPO_PLUGIN_NAMES`). The repository's `tools.lock` is unchanged from Phase
+  3 (three pins only); no Phase 4 binary has been approved/pinned, so every
+  Phase 4 plugin currently fails closed as pending before preflight/worker.
+  `GrypePlugin` also declares `extra_tools={"syft": "syft"}`; the pipeline
+  verifies the extra tool before preflight and injects `request["tools"]` only
+  when extras exist, and the Grype adapter probes Syft's version even for
+  direct SBOM input. Config has 26 YAML sections (plus internal `source_path`);
+  `capa`/`floss`/`bandit`/`osv_scanner`/`syft` default to 180 s, `die`/
+  `gitleaks` 120 s, `semgrep` 300 s with `rules_manifest` and
+  `max_rule_age_days=365`, and `grype` 240 s.
+- **Phase 4 rule manifests and fixtures:** `rules/yara/manifest.yaml` now has
+  10 entries — 6 vendored `signature-base` files plus 4 project-local `vet/`
+  rules with project-local source/license — and `rules/semgrep/manifest.yaml`
+  pins 4 project-local rules with top-level `source`/`license`/`retrieved_at`/
+  `files` and per-file SHA-256/source/license (no fabricated upstream commit;
+  source URL points at the VET repository rules directory). Positive/negative
+  fixtures live under `tests/fixtures/rules/{yara,semgrep}/`; offline tests
+  cover manifest validation, rule contents, adapter parsing/heuristics/limits
+  and SBOM/source handling. Semgrep preflight title is `Pinned Semgrep ruleset
+  is missing, changed or stale`; YARA keeps `Pinned YARA ruleset is missing,
+  changed or stale`.
+- **Phase 4 analysis boundaries and evidence:** `capa`/`floss` run only on
+  recognized binary kinds (`pe-exe`, `pe-dll`, `pe`, `mz`, `elf`, `macho`) and
+  otherwise return neutral complete not-applicable (`applicable=False`).
+  `semgrep`/`bandit`/`gitleaks`/`syft` run only on package/repository subjects;
+  `osv_scanner` runs on package/repository source trees, recognized lockfiles
+  or SPDX/CycloneDX SBOMs; `grype` runs on package/repository source trees or
+  SPDX/CycloneDX SBOMs (a lockfile alone is neutral not-applicable with
+  `Grype is not applicable to this lockfile alone`). Source trees are extracted
+  with the guarded archive extractor into temporary directories (archive config
+  limits apply; empty/unsafe extraction is INCOMPLETE) and no package manager,
+  build script, install hook or test is ever executed. capa severity is capped
+  at `MEDIUM` with `weak_signal=True`/`capability_heuristic=True`/
+  `severity_capped`; FLOSS/DIE/gitleaks/Semgrep/Bandit/OSV/Grype findings carry
+  weak/heuristic markers where applicable; gitleaks stores only rule id/file/
+  line/tags (`redacted=True`, never secret/match/line values); Syft output is
+  evidence-only SPDX validation; adapters cap reports at 100 findings with an
+  INCOMPLETE limit finding.
 - **Approval service and shared workflow:** CLI and GUI both use
   `core.approval.record_approval` and `core.workflow.scan_local` /
   `scan_package` / `scan_repo`, so verdict and approval rules cannot drift.
@@ -2108,7 +2387,7 @@ each area to where it is realized and its actual status.
   worker; `gpg`/`minisign`/`cosign` are resolved from `PATH`.
 - **Dependency lock:** runtime, dev, GUI and Hatchling build-backend packages
   are hash-pinned in `requirements.lock` for CPython 3.12/Windows, constrained
-  to the versions exercised by the full suite on 2026-12-28. `setup.ps1` and
+  to the versions exercised by the full suite on 2026-12-29. `setup.ps1` and
   the README install with `pip install --require-hashes -r requirements.lock`
   then `pip install --no-deps --no-build-isolation -e .`; `pyproject.toml`
   stays version-ranged. The lock pins versions/hashes but does not attest the
@@ -2124,18 +2403,20 @@ each area to where it is realized and its actual status.
   permission audit remain open.
 - **Plan checklist:** the plan is the active requirements authority and was
   updated alongside the code. Items that are genuinely blocked or partial
-  (two-engine EICAR approval, guarddog pin, coverage/score UI,
-  backup/restore/standalone permission audit, interpreter/wheel attestation)
-  remain unticked with explicit Partial notes.
+  (two-engine EICAR approval, guarddog pin, Phase 4 nine tool pins/real
+  validation, coverage/score UI, backup/restore/standalone permission audit,
+  interpreter/wheel attestation) remain unticked with explicit Partial notes.
 - **Old plan:** `vet build plan and checklist.md` is the original plan and
   Sprint 1 note; the “new” plan is the active requirement document.
 
 The dependency order for remaining work stays as the plan's §7: finish the
 Phase 3 human-approval gate (approve ClamAV/YARA pins, run real-engine tests),
-then static analysis (Phase 4), policy/coverage (Phase 5), and automation
-(Phase 7), with OS sandboxing, guarddog pinning, reviewed dependency-lock
-regeneration / interpreter attestation and backup/restore/standalone permission
-audit as cross-cutting hardening.
+complete Phase 4 real-tool validation by pinning/approving the nine external
+tools (implementation, rules and offline tests are already in place), then
+policy/coverage (Phase 5), and automation (Phase 7), with OS sandboxing,
+guarddog pinning, reviewed dependency-lock regeneration / interpreter
+attestation and backup/restore/standalone permission audit as cross-cutting
+hardening.
 
 ## 12. Verification and test map
 
@@ -2143,10 +2424,10 @@ audit as cross-cutting hardening.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\python.exe -m ruff check src tests
 ```
 
-The recorded baseline at this document's date (2026-12-28) is **1366 passed,
+The recorded baseline at this document's date (2026-12-29) is **1470 passed,
 6 skipped, 1 warning** (Windows, CPython 3.12.10) with Ruff clean. The warning
 is intentional in the test suite (invalid-input/expected-warning path), not a
 failed check. Four skips are in `tests/integration/test_real_engines.py`: the
@@ -2155,8 +2436,10 @@ gate, because the ClamAV/YARA weak `sha256-pin` entries are pending human
 approval. The other two are the POSIX-only permission tests in
 `tests/unit/test_permissions.py` skipped on Windows. The real Defender EICAR,
 known-clean fixture and unavailable/pending-scanner tests run and pass, as do
-all fake-worker adapter tests and the Windows ACL/DB permission tests. Follow
-the README Development section for the environment.
+all fake-worker adapter tests, Phase 4 offline adapter/rule/SBOM tests and the
+Windows ACL/DB permission tests. No Phase 4 real-engine tests exist yet because
+all nine Phase 4 tools are unpinned/pending. Follow the README Development
+section for the environment.
 
 ### 12.2 Test architecture
 
@@ -2182,6 +2465,12 @@ the README Development section for the environment.
   a temporary ZIP (never committed); and copies of a signed Windows system
   binary for the known-clean fixture. Package/repository tests assert that no
   install script, setup hook or repository code is executed.
+- Phase 4 tests are offline: fake workers/commands cover the nine adapter
+  output/error/limit/applicability/redaction/extra-tool paths; manifest and
+  fixture tests cover YARA/Semgrep hashes, age, layout, positive/negative rules
+  and source extraction/SBOM validation without installing or running any
+  Phase 4 binary. No test requires a live network or executes package/repo
+  code.
 
 ### 12.3 Test file map
 
@@ -2200,7 +2489,8 @@ the README Development section for the environment.
 | Storage | `test_storage.py`, `test_storage_migration.py` | Save/get/list/history, cascade, approvals latest, cache TTL, result-only cache clearing preserving throttle metadata and other providers, tool verification audit, v1→v2 migration idempotency, storage error translation |
 | Reporting | `test_reporting.py`, `test_reporting_phase2.py` | Terminal/HTML escaping, sections, children flattening, JSON schema v2 round-trip, approval overlay, no raw HTML injection |
 | VirusTotal / external lookups | `test_virustotal.py`, `test_malwarebazaar.py`, `test_osv.py`, `test_lockfiles.py`, `test_provider_cache.py`, `test_package_plugins.py`, `test_repo_plugins.py` | Default-off never uploads; opt-in upload only after confirmed 404: re-hash/size/empty/too-large checks, direct `POST /files` and verified `/files/upload_url` path (`>32 MiB`), untrusted/malformed upload URL rejection, upload HTTP 400/401/403/429/5xx/network/invalid responses, analysis poll timeout/interval/cancel/HTTP/network/malformed/status/stats failures, final report HTTP/network/invalid failures, provenance kept for failures after upload acceptance, no result caching and 429 `Retry-After`-only metadata, cached-negative bypass vs cached-found reuse, confidential no-HTTP even when opted in, secret/upload-URL leak checks, malicious mapping with upload evidence, CLI (`scan`/`download`/`package`/`repo`) and GUI service/window forwarding (default off, confidential clears), plus default hash-only: disabled/missing key, confirmed vs unconfirmed 404 (HTML/wrong/missing error detail never cached), 401/403/429/5xx/network/malformed, cache/TTLs/provider-version/config keys, lookup provenance fields, throttle/`Retry-After`, cached-negative refresh guidance, `--refresh-lookups` CLI/GUI bypass of cached 404 (preserving metadata), severity mapping, OSV lockfile parsing fail-closed, typosquat/provenance/Scorecard mapping, confidential skip, archive children inheritance |
-| Local engine adapters and worker | `test_external_adapters.py`, `test_yara_rules.py`, `test_worker.py` | Fake-worker clean/detected/timeout/crash/malformed/missing/untrusted for Defender/ClamAV/YARA/guarddog; YARA version/version-failure; YARA manifest hash/commit/license/age/empty tests; preflight blocks before worker |
+| Local engine adapters and worker | `test_external_adapters.py`, `test_yara_rules.py`, `test_worker.py` | Fake-worker clean/detected/timeout/crash/malformed/missing/untrusted for Defender/ClamAV/YARA/guarddog; YARA version/version-failure; YARA manifest hash/commit/license/age/empty tests (10 files incl. 4 `vet/`); preflight blocks before worker |
+| Phase 4 adapters, rules and SBOM | `test_phase4_adapters.py`, `test_phase4_rules.py`, `test_semgrep_rules.py` | Fake-worker/manifest tests for capa/FLOSS/DIE/Semgrep/Bandit/gitleaks/osv_scanner/Syft/Grype: pending/untrusted and extra-tool gating, binary/source applicability, malformed/error/timeout/limit paths, capa severity cap, FLOSS/DIE heuristics, gitleaks redaction, Semgrep rules copy/re-hash/temp cleanup, source extraction failures/archive limits, SBOM validation/lockfile not-applicable, Semgrep manifest validation and positive/negative YARA/Semgrep fixtures |
 | Package/repository intake and CLI | `test_package_intake.py`, `test_repo_intake.py` | PyPI SHA-256/npm SRI verify-mismatch-missing, static install scripts (never executed), argument validation before network, GitHub URL parsing, API metadata/commit/contributors, optional tokens never logged, missing metadata recorded, tarball failure cleanup |
 | Shared workflow and approval | `test_workflow_approval.py` | Plugin profile resolution, local/package/repo orchestration, refresh forwarding and pipeline cache clearing/confidential skip, cancellation between plugins/children, confidential skips, shared approval rules (note/SHA/prior scan/REJECT force) |
 | GUI helpers and service | `test_gui_presentation.py` | Drop target selection, badge/title/detail/meta, approval summary, file-type text, reason tone, subject rows, signature/tool/archive helpers, scanner notices; `test_gui_service.py` runs the shared workflow, package/repo, confidential/archive forwarding, cancel event, approval and HTML export |
@@ -2214,13 +2504,16 @@ Not yet covered or only partially covered: real ClamAV/YARA EICAR and
 marker/clean runs in the default suite while their pins await human approval
 (the tests exist and skip with an explicit blocked message; a throwaway probe
 verified the real paths); the two-engine EICAR gate (same blocker); real
-guarddog execution (binary unpinned); real malicious-sample detections;
-deterministic weighted-score/golden report tests, CI on Windows and Linux,
-backup/restore and a standalone permission-audit command, interpreter/wheel
-attestation, and GUI scenarios for coverage/score once Phase 5 core fields
-exist. `tests/integration/test_real_engines.py` has 4 skips on 2026-12-28 for
-these approval/pin reasons, and `tests/unit/test_permissions.py` has 2
-POSIX-only skips on Windows; none are treated as PASS or as failed checks.
+guarddog execution (binary unpinned); real Phase 4 engine integration tests for
+`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`
+and `grype` (all nine tools unpinned/pending; offline fake-worker/rule tests
+only); real malicious-sample detections; deterministic weighted-score/golden
+report tests, CI on Windows and Linux, backup/restore and a standalone
+permission-audit command, interpreter/wheel attestation, and GUI scenarios for
+coverage/score once Phase 5 core fields exist.
+`tests/integration/test_real_engines.py` has 4 skips on 2026-12-29 for these
+approval/pin reasons, and `tests/unit/test_permissions.py` has 2 POSIX-only
+skips on Windows; none are treated as PASS or as failed checks.
 
 When changing behavior, run the full suite and Ruff, then add or update tests
 at the lowest layer that can prove the rule, plus an end-to-end CLI/GUI test
@@ -2235,16 +2528,19 @@ unstarted and that leaked environment variables/DB paths are absent.
 
 | Document | Audience | Role | Authority / sync state |
 | --- | --- | --- | --- |
-| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-3, opt-in VirusTotal upload, hash-pinned `requirements.lock` and state/DB permission hardening (plus pending-approval/unpinned notes); user-facing entry point |
-| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, design and operations guide | **Synchronized 2026-12-28** with Phases 0-3, VT opt-in upload, package/repo, generalized tools, schema v2, permissions and dependency lock; see §1.3 / §13.2 |
-| [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; updated for Phase 3 with explicit Partial notes for human-approval/pin blockers. |
-| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-3 including opt-in VirusTotal upload (2026-12-28); update with behavior/schema changes |
-| [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; updated for Phase 3 engines, YARA rules, external services, pending pins, guarddog/Scorecard gaps |
+| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-4 at adapter/rule level, opt-in VirusTotal upload, hash-pinned `requirements.lock` and state/DB permission hardening (plus pending-approval/unpinned notes for Phase 3/4 tools); user-facing entry point |
+| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, design and operations guide | **Synchronized 2026-12-29** with Phases 0-4 at adapter/rule level, VT opt-in upload, package/repo, generalized tools, schema v2, permissions, dependency lock and Phase 4 pending tool-pin notes; see §1.3 / §13.2 |
+| [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; updated for Phase 3 and Phase 4 with explicit Partial notes for human-approval/pin blockers and pending Phase 4 tool validation. |
+| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-4 adapter/rule level including opt-in VirusTotal upload (2026-12-29); update with behavior/schema changes |
+| [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; updated for Phase 3 engines, Phase 4 adapters/rules, YARA/Semgrep manifests, external services, pending pins, guarddog/Scorecard gaps |
 | [`docs/tool-repin-runbook.md`](tool-repin-runbook.md) | Maintainers/operators | Re-pin procedure when a scanner updates | Current; includes pending ClamAV/YARA notes and unsigned-tool `sha256-pin` procedure |
 | [`docs/tool-verification/microsoft-defender.md`](tool-verification/microsoft-defender.md) | Maintainers/auditors | Hand-verification evidence for the pinned Defender build | Update when the pin changes |
 | [`docs/tool-verification/clamav.md`](tool-verification/clamav.md) | Maintainers/auditors | Verification record for ClamAV `clamscan` 1.5.5 | Pinned as weak `sha256-pin`, pending human approval |
 | [`docs/tool-verification/yara.md`](tool-verification/yara.md) | Maintainers/auditors | Verification record for YARA `yara64` 4.6.0 | Pinned as weak `sha256-pin`, pending human approval |
-| [`rules/yara/manifest.yaml`](../rules/yara/manifest.yaml) | Maintainers/auditors | Pinned YARA ruleset provenance/hashes | Reviewed like code; refreshed via YARA rule-management tests |
+| [`rules/yara/manifest.yaml`](../rules/yara/manifest.yaml) | Maintainers/auditors | Pinned YARA ruleset provenance/hashes (10 files: 6 signature-base + 4 `vet/` project-local) | Reviewed like code; refreshed via YARA rule-management tests |
+| [`rules/yara/vet/`](../rules/yara/vet) | Maintainers/auditors | Four project-local VET YARA rules (PowerShell, install scripts, persistence, installer behaviour) | Pinned by `rules/yara/manifest.yaml`; hash updates must be reviewed |
+| [`rules/semgrep/manifest.yaml`](../rules/semgrep/manifest.yaml) | Maintainers/auditors | Pinned Semgrep ruleset manifest (4 project-local rules; source/license/retrieved_at/files) | Reviewed like code; refreshed via Semgrep manifest tests |
+| [`rules/semgrep/rules/`](../rules/semgrep/rules) | Maintainers/auditors | Four project-local VET Semgrep rules (PowerShell, install scripts, persistence, installer) | Pinned by `rules/semgrep/manifest.yaml`; hash/age updates must be reviewed |
 | [`config/default.yaml`](../config/default.yaml) | Operators | Default repository configuration | Keep defaults documented in §6.1 |
 | [`tools.lock`](../tools.lock) | Maintainers/auditors | Pinned tool trust anchors | Reviewed like code; never trust by popularity |
 | [`requirements.lock`](../requirements.lock) | Maintainers/operators | Hash-pinned runtime/dev/GUI/Hatchling dependencies for CPython 3.12/Windows | Regenerate deliberately after dependency review; `pyproject.toml` stays version-ranged; not an interpreter/wheel attestation |
@@ -2252,37 +2548,38 @@ unstarted and that leaked environment variables/DB paths are absent.
 
 ### 13.2 Chinese guide section map
 
-The Chinese guide was rewritten/synchronized on 2026-12-28. This table maps
+The Chinese guide was rewritten/synchronized on 2026-12-29. This table maps
 each section to its English counterpart and records what it now covers.
 
-| Guide section (Chinese) | Topic | Current counterpart in this document | Sync note (2026-12-28) |
+| Guide section (Chinese) | Topic | Current counterpart in this document | Sync note (2026-12-29) |
 | --- | --- | --- | --- |
-| 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | Covers PASS caveat, opt-in VT upload, fail-closed behavior and the current baseline |
-| 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | Updated implemented-status matrix for Phases 1-3, pending ClamAV/YARA approval and unpinned guarddog |
-| 3 (总体架构与数据流) | Layered architecture, `scan`/`download`/package/repo flows | §3, §4, §5 | Includes worker boundary, provenance, archives, auto `artifact` plugin, TOCTOU/snapshot and package/repository flows |
+| 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | Covers PASS caveat, opt-in VT upload, fail-closed behavior, Phase 4 adapters/rules with nine pending tools, and the current baseline |
+| 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | Implemented-status matrix for Phases 0-4 at adapter/rule level, pending ClamAV/YARA approval, unpinned guarddog and nine pending Phase 4 tools |
+| 3 (总体架构与数据流) | Layered architecture, `scan`/`download`/package/repo flows | §3, §4, §5 | Includes worker boundary and `extra_tools`/`request["tools"]`, provenance, archives, auto `artifact` plugin, TOCTOU/snapshot, package/repository flows, Phase 4 source extraction/SBOM evidence and Phase 4 configuration paths |
 | 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Schema v2, `children`, expectations/signature, `PluginRun` worker fields and package/repository subjects |
-| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | All 14 plugins, execution classes/worker, encrypted VT upload opt-in/confidential/refresh, package/repo/reputation checks |
-| 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Generalized verification methods, trusted Defender, pending weak ClamAV/YARA pins, unpinned guarddog and worker gating |
+| 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | All 23 plugins alphabetically, execution classes/worker, `extra_tools`, Phase 4 plugin applicability/heuristics/redaction/SBOM evidence, encrypted VT upload opt-in/confidential/refresh, package/repo/reputation checks |
+| 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Generalized verification methods, trusted Defender, pending weak ClamAV/YARA pins, unpinned guarddog, nine unpinned Phase 4 tools, YARA 10-file/Semgrep 4-file manifests and worker gating |
 | 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Current; includes shared permission helper, SQLite state hardening and the note that scanning a quarantine file directly does not read the download sidecar |
-| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | All config sections/keys and environment variables, archive/VT-upload settings, schema v2 files and `.vet` permissions |
+| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | All 26 config sections/keys and environment variables, Phase 4 engine/manifest settings, archive/VT-upload settings, schema v2 files and `.vet` permissions |
 | 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Hash-pinned `requirements.lock` install, current CLI flags, `vet package`/`vet repo`, GUI package/repo/options/cancel/approval dialog |
-| 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Workflow plus coverage/limit caveats, pending ClamAV/YARA pins and opt-in upload privacy |
-| 11 (命令参考) | CLI reference | §6.12 | All commands and flags including provenance, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `package`/`repo` and `--force` |
+| 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Workflow plus coverage/limit caveats, pending ClamAV/YARA pins, nine pending Phase 4 tools and opt-in upload privacy |
+| 11 (命令参考) | CLI reference | §6.12 | All commands and flags including provenance, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `package`/`repo`, all 23 `--plugin` names and `--force` |
 | 12 (退出码、stdout/stderr、脚本) | Exit codes and scripting | §6.12, §5.1 | 0/1/2/3 semantics with usage errors remapped to 3 |
 | 13 (SQLite 存储与审计记录) | SQLite schema and audit | §6.10, §7.3 | Schema v2 (`children_json`, `verification_method`), provider cache keys, subject JSON and DB/state permission hardening |
-| 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Worker/detached-verifier residuals, opt-in upload disclosure/confidential mode, pending pins, guarddog, dependency-lock scope and owner-only DB/state ACLs |
-| 15 (故障排查 FAQ) | Troubleshooting | §8, §9, §12 | Current failure catalogue plus pending engines, subprocess worker, blocking upload URL, DB permission and dependency-lock symptoms |
-| 16 (开发、测试与扩展) | Development, tests, extension | §10, §12, §13 | Current 1366 passed/6 skipped baseline, test map, worker/adapter/trust-method extension paths, YARA manifest refresh, dependency-lock regeneration and permission-helper changes |
-| Appendix A (术语表) | Glossary | §2, §7, §9 | Includes coverage gap, worker, provenance expectation, provider cache, package/repository subject, weak `sha256-pin`, confidential marker, CT/TOCTOU, permission hardening and dependency lock |
-| Appendix B (源码与文档索引) | Source/doc index | §4.2, §13.1 | Lists Phase 1/2/3 modules, `core/permissions.py`, `requirements.lock`, `rules/yara/manifest.yaml`, tool records and this architecture document |
+| 14 (安全模型、已知限制与最佳实践) | Security model and limits | §3.3, §9, TCB | Worker/detached-verifier residuals, opt-in upload disclosure/confidential mode, pending engine/tool pins, guarddog, Phase 4 heuristic/redaction/source/SBOM limits, dependency-lock scope and owner-only DB/state ACLs |
+| 15 (故障排查 FAQ) | Troubleshooting | §8, §9, §12 | Current failure catalogue plus pending engines and Phase 4 tools, subprocess worker, blocking upload URL, DB permission and dependency-lock symptoms |
+| 16 (开发、测试与扩展) | Development, tests, extension | §10, §12, §13 | Current 1470 passed/6 skipped baseline, test map, Phase 4 adapter/rule/SBOM tests and extension paths (`extra_tools`, rule manifests), worker/adapter/trust-method extension paths, dependency-lock regeneration and permission-helper changes |
+| Appendix A (术语表) | Glossary | §2, §7, §9 | Includes coverage gap, worker, provenance expectation, provider cache, package/repository subject, weak `sha256-pin`, confidential marker, CT/TOCTOU, permission hardening, dependency lock, Phase 4 adapter/extra tool/SBOM evidence |
+| Appendix B (源码与文档索引) | Source/doc index | §4.2, §13.1 | Lists Phase 1-4 modules (incl. `semgrep_rules.py`), `core/permissions.py`, `requirements.lock`, `rules/yara/manifest.yaml`, `rules/semgrep/manifest.yaml`, VET rule dirs, tool records and this architecture document |
 
 ### 13.3 Documentation synchronization matrix
 
 | If you change... | Update at least... |
 | --- | --- |
 | A verdict rule, severity mapping, invariant or PASS meaning | `core/risk.py` tests, README safety/verdict text, TCB if trust assumptions change, this document §2/§8/§11, plan §1/Phase 5, Chinese guide §4/§12/§14 |
-| A plugin or adapter | `scanners/registry.py` and worker `ADAPTERS`, README plugin/VT sections, this document §6/§10/§11/§12, plan checklist and exit-test notes, Chinese guide §5/§16 |
-| A tool pin or verification method | `tools.lock`, tool-verification record, `docs/tool-repin-runbook.md`, TCB, this document §6.7/§9, plan Phase 1, README tool trust section |
+| A plugin or adapter | `scanners/registry.py` and worker `ADAPTERS`, README plugin/VT sections, this document §6/§10/§11/§12, plan checklist and exit-test notes, Chinese guide §5/§16; source/rule adapters also update `test_phase4_adapters.py`/manifest tests and both rule manifests if fixtures change |
+| A tool pin or verification method | `tools.lock`, tool-verification record, `docs/tool-repin-runbook.md`, TCB, this document §6.7/§9, plan Phase 1 (and Phase 4 tool pins when approved), README tool trust section, Chinese guide §6/§14 |
+| A YARA or Semgrep rule/manifest | `rules/yara/manifest.yaml` + `rules/yara/vet/` or `rules/semgrep/manifest.yaml` + rules, `test_yara_rules.py`/`test_semgrep_rules.py`/`test_phase4_rules.py` and fixture files, README rules/coverage text, TCB rules rows, this document §6.7.5/§6.8/§12, plan Phase 4, Chinese guide §5/§14/§16 |
 | A schema, report or JSON field | `storage/db.py` migration + version, serialization/HTML/terminal renderers, round-trip/migration tests, this document §7, Chinese guide §13, plan §4 |
 | A CLI command, flag, exit code or stdout contract | README commands/quick start, this document §5/§6.12/§8, Chinese guide §11/§12, integration tests |
 | A security boundary, residual risk or accepted limitation | `docs/trusted-computing-base.md`, README safety notes, this document §3/§9/§11, plan §6.2/§11 exception record, Chinese guide §14 |

@@ -28,9 +28,18 @@ from vet.scanners.artifact import ArtifactProvenancePlugin
 from vet.scanners.base import PluginMetadata, ScannerPlugin
 from vet.scanners.dummy import DummyCheck
 from vet.scanners.engines import (
+    BanditPlugin,
+    CapaPlugin,
     ClamAVPlugin,
     DefenderPlugin,
+    DiePlugin,
+    FlossPlugin,
+    GitleaksPlugin,
+    GrypePlugin,
     GuarddogPlugin,
+    OsvScannerPlugin,
+    SemgrepPlugin,
+    SyftPlugin,
     YaraPlugin,
 )
 from vet.scanners.malwarebazaar import MalwareBazaarPlugin
@@ -70,15 +79,24 @@ def available_plugins() -> dict[str, PluginMetadata]:
     metadata = (
         ArchivePlugin.metadata,
         ArtifactProvenancePlugin.metadata,
+        BanditPlugin.metadata,
+        CapaPlugin.metadata,
         ClamAVPlugin.metadata,
         DefenderPlugin.metadata,
+        DiePlugin.metadata,
         DummyCheck.metadata,
+        FlossPlugin.metadata,
+        GitleaksPlugin.metadata,
+        GrypePlugin.metadata,
         GuarddogPlugin.metadata,
         MalwareBazaarPlugin.metadata,
         OsvPlugin.metadata,
+        OsvScannerPlugin.metadata,
         PackageProvenancePlugin.metadata,
         RepoProvenancePlugin.metadata,
         ScorecardPlugin.metadata,
+        SemgrepPlugin.metadata,
+        SyftPlugin.metadata,
         TyposquatPlugin.metadata,
         VirusTotalPlugin.metadata,
         YaraPlugin.metadata,
@@ -125,6 +143,14 @@ def _build_archive(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return ArchivePlugin(cache)
 
 
+def _build_bandit(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return BanditPlugin(config, cache)
+
+
+def _build_capa(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return CapaPlugin(config, cache)
+
+
 def _build_artifact(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return ArtifactProvenancePlugin(
         cache, timeout=config.tools.inspect_timeout_seconds
@@ -139,8 +165,24 @@ def _build_defender(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return DefenderPlugin(config, cache)
 
 
+def _build_die(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return DiePlugin(config, cache)
+
+
 def _build_dummy(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return DummyCheck(cache)
+
+
+def _build_floss(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return FlossPlugin(config, cache)
+
+
+def _build_gitleaks(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return GitleaksPlugin(config, cache)
+
+
+def _build_grype(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return GrypePlugin(config, cache)
 
 
 def _build_guarddog(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
@@ -155,6 +197,10 @@ def _build_osv(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return OsvPlugin(config.osv, cache)
 
 
+def _build_osv_scanner(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return OsvScannerPlugin(config, cache)
+
+
 def _build_package_provenance(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return PackageProvenancePlugin(cache)
 
@@ -165,6 +211,14 @@ def _build_repo_provenance(config: Config, cache: SqlitePluginCache) -> ScannerP
 
 def _build_scorecard(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
     return ScorecardPlugin(config.scorecard, cache)
+
+
+def _build_semgrep(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return SemgrepPlugin(config, cache)
+
+
+def _build_syft(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
+    return SyftPlugin(config, cache)
 
 
 def _build_typosquat(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
@@ -185,15 +239,24 @@ def _build_yara(config: Config, cache: SqlitePluginCache) -> ScannerPlugin:
 _BUILDERS = {
     "archive": _build_archive,
     "artifact": _build_artifact,
+    "bandit": _build_bandit,
+    "capa": _build_capa,
     "clamav": _build_clamav,
     "defender": _build_defender,
+    "die": _build_die,
     "dummy": _build_dummy,
+    "floss": _build_floss,
+    "gitleaks": _build_gitleaks,
+    "grype": _build_grype,
     "guarddog": _build_guarddog,
     "malwarebazaar": _build_malwarebazaar,
     "osv": _build_osv,
+    "osv_scanner": _build_osv_scanner,
     "package_provenance": _build_package_provenance,
     "repo_provenance": _build_repo_provenance,
     "scorecard": _build_scorecard,
+    "semgrep": _build_semgrep,
+    "syft": _build_syft,
     "typosquat": _build_typosquat,
     "virustotal": _build_virustotal,
     "yara": _build_yara,

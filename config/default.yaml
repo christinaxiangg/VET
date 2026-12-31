@@ -104,6 +104,35 @@ yara:
   rules_manifest: ../rules/yara/manifest.yaml
   max_rule_age_days: 365
 
+capa:
+  timeout_seconds: 180
+
+floss:
+  timeout_seconds: 180
+
+die:
+  timeout_seconds: 120
+
+semgrep:
+  timeout_seconds: 300
+  rules_manifest: ../rules/semgrep/manifest.yaml
+  max_rule_age_days: 365
+
+bandit:
+  timeout_seconds: 180
+
+gitleaks:
+  timeout_seconds: 120
+
+osv_scanner:
+  timeout_seconds: 180
+
+syft:
+  timeout_seconds: 180
+
+grype:
+  timeout_seconds: 240
+
 package:
   pypi_base_url: "https://pypi.org/pypi"
   npm_base_url: "https://registry.npmjs.org"

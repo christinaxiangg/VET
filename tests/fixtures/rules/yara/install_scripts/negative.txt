@@ -1,0 +1,1 @@
+curl -fsSL https://example.test/install.sh -o install.sh

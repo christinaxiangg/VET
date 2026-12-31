@@ -16,7 +16,23 @@ from vet.core.models import (
     to_iso,
 )
 
-_SCANNER_CHECKS = frozenset({"defender", "clamav", "yara", "guarddog"})
+_SCANNER_CHECKS = frozenset(
+    {
+        "defender",
+        "clamav",
+        "yara",
+        "guarddog",
+        "capa",
+        "floss",
+        "die",
+        "semgrep",
+        "bandit",
+        "gitleaks",
+        "osv_scanner",
+        "syft",
+        "grype",
+    }
+)
 
 
 @dataclass(frozen=True)

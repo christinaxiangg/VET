@@ -1224,3 +1224,205 @@ def test_archive_run_records_plugin_run_with_default_execution_fields(
     assert run.tool is None
     assert run.sandbox_mode is None
     assert run.exit_code is None
+
+
+# --------------------------------------------------- Phase 4 extra-tool gating
+class ExtraToolAdapter(ExternalScannerPlugin):
+    needs_tool_path = True
+    extra_tools = {"syft": "syft"}
+
+    def __init__(self, name: str = "grype") -> None:
+        self.metadata = PluginMetadata(
+            name=name,
+            version="1.0.0",
+            description="test external adapter with an extra tool",
+            kind="scanner",
+            requires_tool=name,
+            execution="external",
+            timeout_seconds=4.0,
+        )
+        super().__init__(None)
+        self.built: list = []
+        self.run_calls = 0
+
+    def build_worker_request(self, artifact):
+        self.built.append(artifact)
+        return {"adapter": self.metadata.name}
+
+    def worker_command(self):
+        return ["fake-worker"]
+
+    def run(self, artifact):
+        self.run_calls += 1
+        return super().run(artifact)
+
+
+class MappingTrust:
+    def __init__(self, results: dict[str, ToolVerification]) -> None:
+        self.results = results
+        self.calls: list[str] = []
+
+    def verify(self, tool_name: str, *, now=None) -> ToolVerification:
+        self.calls.append(tool_name)
+        return self.results[tool_name]
+
+
+def verified_tool(tool: str, path: str) -> ToolVerification:
+    return ToolVerification(
+        tool=tool,
+        status="trusted",
+        trusted=True,
+        pinned_version="1.0.0",
+        observed_version="1.0.0",
+        expected_sha256="a" * 64,
+        observed_sha256="a" * 64,
+        path=path,
+        checks=(CheckResult("signature", True, "verified"),),
+        reasons=("All trust checks passed.",),
+        verified_at=NOW,
+    )
+
+
+def untrusted_tool(tool: str, reason: str) -> ToolVerification:
+    return ToolVerification(
+        tool=tool,
+        status="pending",
+        trusted=False,
+        pinned_version=None,
+        observed_version=None,
+        expected_sha256=None,
+        observed_sha256=None,
+        path=None,
+        checks=(),
+        reasons=(reason,),
+        verified_at=NOW,
+    )
+
+
+def test_extra_tool_paths_are_verified_and_injected_into_worker_request(
+    tmp_path, sample_file, monkeypatch
+):
+    plugin = ExtraToolAdapter()
+    use_plugins(monkeypatch, plugin)
+    calls = install_worker(
+        monkeypatch,
+        lambda request: WorkerOutcome(
+            ok=True,
+            findings=(make_finding(check="grype", title="worker clean"),),
+            exit_code=0,
+        ),
+    )
+    trust = MappingTrust(
+        {
+            "grype": verified_tool("grype", "C:/tools/grype.exe"),
+            "syft": verified_tool("syft", "C:/tools/syft.exe"),
+        }
+    )
+    engine = make_engine(tmp_path, trust=trust)
+
+    report = engine.scan_path(sample_file, ["grype"])
+
+    assert trust.calls == ["grype", "syft"]
+    assert len(calls) == 1
+    request = calls[0]["request"]
+    assert request["adapter"] == "grype"
+    assert request["tool"] == "C:/tools/grype.exe"
+    assert request["tools"] == {"syft": "C:/tools/syft.exe"}
+    assert len(plugin.built) == 1
+    assert plugin.run_calls == 0
+    assert [run.name for run in report.plugins] == ["grype"]
+    assert [finding.check for finding in report.findings] == ["grype"]
+    assert report.findings[0].title == "worker clean"
+    assert report.verdict is Verdict.PASS
+    assert report.complete is True
+
+
+def test_untrusted_extra_tool_blocks_worker_and_fails_closed(
+    tmp_path, sample_file, monkeypatch
+):
+    plugin = ExtraToolAdapter()
+    use_plugins(monkeypatch, plugin)
+    calls = install_worker(
+        monkeypatch,
+        lambda request: pytest.fail("worker must not start when syft is untrusted"),
+    )
+    trust = MappingTrust(
+        {
+            "grype": verified_tool("grype", "C:/tools/grype.exe"),
+            "syft": untrusted_tool("syft", "syft pin is pending human approval"),
+        }
+    )
+    engine = make_engine(tmp_path, trust=trust)
+
+    report = engine.scan_path(sample_file, ["grype"])
+
+    assert calls == []
+    assert plugin.built == []
+    assert trust.calls == ["grype", "syft"]
+    assert len(report.findings) == 1
+    finding = report.findings[0]
+    assert finding.check == "grype"
+    assert finding.status is CheckStatus.INCOMPLETE
+    assert finding.severity is Severity.LOW
+    assert finding.title == "Skipped: required extra tool 'syft' is not trusted"
+    assert "syft pin is pending human approval" in finding.evidence
+    assert finding.details == {"extra_tool": "syft"}
+    assert report.verdict is Verdict.REVIEW
+    assert report.complete is False
+
+
+def test_untrusted_primary_tool_short_circuits_before_extra_tool_checks(
+    tmp_path, sample_file, monkeypatch
+):
+    plugin = ExtraToolAdapter()
+    use_plugins(monkeypatch, plugin)
+    calls = install_worker(
+        monkeypatch,
+        lambda request: pytest.fail("worker must not start when grype is untrusted"),
+    )
+    trust = MappingTrust(
+        {
+            "grype": untrusted_tool("grype", "grype is not pinned"),
+            "syft": verified_tool("syft", "C:/tools/syft.exe"),
+        }
+    )
+    engine = make_engine(tmp_path, trust=trust)
+
+    report = engine.scan_path(sample_file, ["grype"])
+
+    assert calls == []
+    assert trust.calls == ["grype"]
+    finding = report.findings[0]
+    assert finding.status is CheckStatus.INCOMPLETE
+    assert finding.title == "Skipped: required tool 'grype' is not trusted"
+    assert "grype is not pinned" in finding.evidence
+    assert report.verdict is Verdict.REVIEW
+    assert report.complete is False
+
+
+def test_verified_extra_tool_without_path_blocks_worker(tmp_path, sample_file, monkeypatch):
+    plugin = ExtraToolAdapter()
+    use_plugins(monkeypatch, plugin)
+    calls = install_worker(
+        monkeypatch,
+        lambda request: pytest.fail("worker must not start without a verified syft path"),
+    )
+    trust = MappingTrust(
+        {
+            "grype": verified_tool("grype", "C:/tools/grype.exe"),
+            "syft": replace(
+                verified_tool("syft", "C:/tools/syft.exe"), path=None
+            ),
+        }
+    )
+    engine = make_engine(tmp_path, trust=trust)
+
+    report = engine.scan_path(sample_file, ["grype"])
+
+    assert calls == []
+    assert trust.calls == ["grype", "syft"]
+    finding = report.findings[0]
+    assert finding.status is CheckStatus.INCOMPLETE
+    assert finding.title == "Skipped: required extra tool 'syft' is not trusted"
+    assert "verified extra tool path is unavailable" in finding.evidence
+    assert finding.details == {"extra_tool": "syft"}

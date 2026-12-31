@@ -99,6 +99,11 @@ class ExternalScannerPlugin(ScannerPlugin):
 
     needs_tool_path: bool = False
 
+    # Additional tools that must be verified against tools.lock before the
+    # worker starts. The pipeline injects verified paths into the request as
+    # ``"tools": {logical_name: path}``; the adapter never resolves tools.
+    extra_tools: dict[str, str] = {}
+
     def build_worker_request(self, artifact: Artifact) -> dict[str, Any]:
         """Return the worker request for this artifact (protocol 1)."""
         raise NotImplementedError

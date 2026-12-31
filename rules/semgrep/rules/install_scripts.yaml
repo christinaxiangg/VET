@@ -1,0 +1,15 @@
+rules:
+  - id: vet-install-curl-wget-pipe-shell
+    languages:
+      - generic
+    severity: ERROR
+    message: Install script pipes remote download output directly into a shell
+    metadata:
+      id: VET-SEMGREP-002
+      severity: high
+      description: curl or wget download piped directly into sh/bash
+      category: install_scripts
+    pattern-regex: '(?i)\b(curl|wget)\b[^\n|]{0,200}\|\s*(sudo\s+)?(sh|bash|zsh|dash|python[0-9.]*|pwsh|powershell)\b'
+    paths:
+      include:
+        - "*"

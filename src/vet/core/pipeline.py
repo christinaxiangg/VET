@@ -483,6 +483,26 @@ class ScanEngine:
                     reasons,
                     tool_path,
                 ) = self._verify_tool(meta.requires_tool, plugin=meta.name)
+                extra_tool_paths: dict[str, str] = {}
+                extra_blocked: tuple[str, str] | None = None
+                if tool_verified:
+                    for logical_name, extra_tool_name in plugin.extra_tools.items():
+                        (
+                            extra_verified,
+                            _,
+                            extra_reasons,
+                            extra_path,
+                        ) = self._verify_tool(extra_tool_name, plugin=meta.name)
+                        if not extra_verified or not extra_path:
+                            extra_reason = (
+                                "; ".join(extra_reasons)
+                                or "the required extra tool is not trusted"
+                            )
+                            if extra_verified and not extra_path:
+                                extra_reason = "the verified extra tool path is unavailable"
+                            extra_blocked = (extra_tool_name, extra_reason)
+                            break
+                        extra_tool_paths[logical_name] = extra_path
                 if not tool_verified:
                     blocked_reason = "; ".join(reasons) or "the required tool is not trusted"
                     logger.warning("plugin %s skipped: %s", meta.name, blocked_reason)
@@ -495,6 +515,27 @@ class ScanEngine:
                                 f"Skipped: required tool '{meta.requires_tool}' is not trusted"
                             ),
                             evidence=blocked_reason,
+                        )
+                    ]
+                elif extra_blocked is not None:
+                    extra_tool_name, extra_reason = extra_blocked
+                    logger.warning(
+                        "plugin %s skipped: required extra tool %s is not trusted: %s",
+                        meta.name,
+                        extra_tool_name,
+                        extra_reason,
+                    )
+                    findings = [
+                        Finding(
+                            check=meta.name,
+                            severity=Severity.LOW,
+                            status=CheckStatus.INCOMPLETE,
+                            title=(
+                                f"Skipped: required extra tool '{extra_tool_name}' "
+                                "is not trusted"
+                            ),
+                            evidence=extra_reason,
+                            details={"extra_tool": extra_tool_name},
                         )
                     ]
                 else:
@@ -546,6 +587,8 @@ class ScanEngine:
                                 # The verified path comes from tools.lock, never
                                 # from the plugin or from PATH inside the worker.
                                 request["tool"] = tool_path
+                            if extra_tool_paths:
+                                request["tools"] = dict(extra_tool_paths)
                             command = built_command
                     if request is not None:
                         sandbox_mode = "process"

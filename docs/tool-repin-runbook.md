@@ -88,7 +88,7 @@ Statuses reported by `vet tools verify`:
 | `signer_mismatch` | Authenticode subject/thumbprint differ, or detached verification returned `identity_mismatch`. |
 | `inspection_failed` | Inspection or the verifier was unavailable, threw, returned something unusable, or an unknown method was reached. |
 
-## Current pending pins (verified 2026-12-28)
+## Current pending pins (verified 2026-12-29)
 
 - `clamav-clamscan` 1.5.5 and `yara-yara64` 4.6.0 are pinned with
   `verification_method = "sha256-pin"` because their Windows binaries are
@@ -106,6 +106,13 @@ Statuses reported by `vet tools verify`:
 - `guarddog` is not pinned in `tools.lock` at all; the adapter exists and is
   fake-worker tested, but real use fails closed as pending until a human adds a
   verified pin and approval following this runbook.
+- The nine Phase 4 tools (`capa`, `floss`, `die`, `semgrep`, `bandit`,
+  `gitleaks`, `osv-scanner`, `syft`, `grype`) have implemented plugins/adapters
+  and offline tests but no `tools.lock` entries or verification records yet;
+  every Phase 4 plugin fails closed as pending. `grype` requires a separately
+  pinned and approved `syft` extra tool even when scanning a direct SBOM. Do
+  not fabricate pins or approvals; add reviewed evidence for each binary via
+  this runbook before enabling real Phase 4 validation.
 
 This "pending" state is the expected fail-closed behavior, not a bug to work
 around by weakening checks or fabricating approval fields.

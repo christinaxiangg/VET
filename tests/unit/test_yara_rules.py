@@ -55,13 +55,22 @@ def test_vendored_signature_base_manifest_is_valid_and_complete():
     assert ruleset.commit == "1e703c529e2cad86c564aed3b973f7b5ffcdcc32"
     assert "DRL" in ruleset.license
     assert ruleset.retrieved_at.isoformat() == "2026-12-26"
-    assert len(ruleset.files) >= 5
+    assert len(ruleset.files) >= 10
+    relative_paths = {entry.relative_path for entry in ruleset.files}
+    assert sum(path.startswith("signature-base/") for path in relative_paths) >= 6
+    assert sum(path.startswith("vet/") for path in relative_paths) >= 4
     for entry in ruleset.files:
-        assert entry.relative_path.startswith("signature-base/")
+        assert entry.relative_path.startswith(("signature-base/", "vet/"))
         assert entry.path.is_file()
         observed = hashlib.sha256(entry.path.read_bytes()).hexdigest()
         assert observed == entry.sha256
-        assert entry.source.startswith("https://github.com/Neo23x0/signature-base/")
+        if entry.relative_path.startswith("signature-base/"):
+            assert entry.source.startswith("https://github.com/Neo23x0/signature-base/")
+        else:
+            assert entry.source.startswith(
+                "https://github.com/christinaxiangg/VET/blob/main/rules/yara/vet/"
+            )
+            assert "Project-local" in entry.license
         assert entry.license
     payload = ruleset_for_worker(ruleset)
     assert payload[0]["sha256"] == ruleset.files[0].sha256

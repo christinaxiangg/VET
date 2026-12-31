@@ -229,8 +229,9 @@ def test_real_yara_completes_clean_with_the_pinned_signature_base_ruleset(tmp_pa
     assert finding.status is CheckStatus.COMPLETE
     assert finding.severity is Severity.INFO
     assert finding.title == "YARA ruleset matched no rules"
-    assert len(finding.details["rules"]) == 6
+    assert len(finding.details["rules"]) == 10
     assert "crime_malware_generic.yar" in finding.details["rules"]
+    assert "suspicious_powershell.yar" in finding.details["rules"]
     run = _run(report, "yara")
     assert run.tool == "yara-yara64"
     assert run.tool_verified is True
