@@ -18,13 +18,17 @@ from typing import Any, TypeVar
 
 from vet.core.errors import StorageError
 from vet.core.models import (
+    POLICY_VERSION,
+    AllowBlockInfo,
     Approval,
     Artifact,
     CheckStatus,
+    CoverageInfo,
     Finding,
     PluginRun,
     Report,
     ScanSummary,
+    ScoreBreakdown,
     Severity,
     Verdict,
     from_iso,
@@ -36,9 +40,10 @@ from vet.core.permissions import (
     harden_directory,
     harden_file,
 )
+from vet.core.risk import AllowlistEntry, BlocklistEntry
 from vet.trust.models import CheckResult, ToolVerification
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _BUSY_TIMEOUT_MS = 5000
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 # Directories containing only these entries are treated as vet's dedicated
@@ -94,7 +99,13 @@ CREATE TABLE IF NOT EXISTS scans (
     artifact_json TEXT NOT NULL,
     reasons_json  TEXT NOT NULL,
     plugins_json  TEXT NOT NULL,
-    children_json TEXT NOT NULL DEFAULT '[]'
+    children_json TEXT NOT NULL DEFAULT '[]',
+    policy_version TEXT NOT NULL DEFAULT '1.0',
+    score         INTEGER NOT NULL DEFAULT 0,
+    score_breakdown_json TEXT,
+    coverage_json TEXT,
+    allow_block_json TEXT,
+    report_schema_version INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_scans_sha256 ON scans(artifact_sha256);
 CREATE INDEX IF NOT EXISTS idx_scans_created ON scans(created_at);
@@ -108,7 +119,9 @@ CREATE TABLE IF NOT EXISTS findings (
     status       TEXT NOT NULL,
     title        TEXT NOT NULL,
     evidence     TEXT NOT NULL,
-    details_json TEXT NOT NULL
+    details_json TEXT NOT NULL,
+    rule_id      TEXT NOT NULL DEFAULT '',
+    fingerprint  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_findings_scan ON findings(scan_id);
 
@@ -152,6 +165,23 @@ CREATE TABLE IF NOT EXISTS kv (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS blocklist (
+    sha256     TEXT PRIMARY KEY,
+    note       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS allowlist (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256     TEXT NOT NULL,
+    note       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    check_name TEXT NOT NULL DEFAULT '',
+    rule_id    TEXT NOT NULL DEFAULT '',
+    expires_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_allowlist_sha256 ON allowlist(sha256);
 """
 
 
@@ -195,16 +225,31 @@ class Database:
                 (str(SCHEMA_VERSION),),
             )
             current = str(SCHEMA_VERSION)
-        elif current not in {"1", str(SCHEMA_VERSION)}:
+        elif current not in {"1", "2", str(SCHEMA_VERSION)}:
             raise StorageError(
                 f"Unsupported database schema version {current!r} in {self.path} "
-                f"(supported: 1, {SCHEMA_VERSION})."
+                f"(supported: 1, 2, {SCHEMA_VERSION})."
             )
 
-        if "children_json" not in self._table_columns(connection, "scans"):
-            connection.execute(
-                "ALTER TABLE scans ADD COLUMN children_json TEXT NOT NULL DEFAULT '[]'"
-            )
+        scan_columns = self._table_columns(connection, "scans")
+        for column, definition in (
+            ("children_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("policy_version", "TEXT NOT NULL DEFAULT '1.0'"),
+            ("score", "INTEGER NOT NULL DEFAULT 0"),
+            ("score_breakdown_json", "TEXT"),
+            ("coverage_json", "TEXT"),
+            ("allow_block_json", "TEXT"),
+            ("report_schema_version", "INTEGER"),
+        ):
+            if column not in scan_columns:
+                connection.execute(f"ALTER TABLE scans ADD COLUMN {column} {definition}")
+        finding_columns = self._table_columns(connection, "findings")
+        for column, definition in (
+            ("rule_id", "TEXT NOT NULL DEFAULT ''"),
+            ("fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in finding_columns:
+                connection.execute(f"ALTER TABLE findings ADD COLUMN {column} {definition}")
         if "verification_method" not in self._table_columns(
             connection, "tool_verifications"
         ):
@@ -212,7 +257,7 @@ class Database:
                 "ALTER TABLE tool_verifications ADD COLUMN verification_method "
                 "TEXT NOT NULL DEFAULT 'authenticode'"
             )
-        if current == "1":
+        if current in {"1", "2"}:
             connection.execute(
                 "UPDATE schema_meta SET value = ? WHERE key = 'version'",
                 (str(SCHEMA_VERSION),),
@@ -278,8 +323,9 @@ class Database:
                     INSERT INTO scans (
                         id, created_at, vet_version, verdict, complete, target_name,
                         artifact_sha256, artifact_json, reasons_json, plugins_json,
-                        children_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        children_json, policy_version, score, score_breakdown_json,
+                        coverage_json, allow_block_json, report_schema_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         report.scan_id,
@@ -296,13 +342,32 @@ class Database:
                             [child.to_dict() for child in report.children],
                             ensure_ascii=False,
                         ),
+                        report.policy_version,
+                        report.score,
+                        (
+                            json.dumps(report.score_breakdown.to_dict(), ensure_ascii=False)
+                            if report.score_breakdown is not None
+                            else None
+                        ),
+                        (
+                            json.dumps(report.coverage.to_dict(), ensure_ascii=False)
+                            if report.coverage is not None
+                            else None
+                        ),
+                        (
+                            json.dumps(report.allow_block.to_dict(), ensure_ascii=False)
+                            if report.allow_block is not None
+                            else None
+                        ),
+                        report.report_schema_version,
                     ),
                 )
                 connection.executemany(
                     """
                     INSERT INTO findings (
-                        scan_id, position, check_name, severity, status, title, evidence, details_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        scan_id, position, check_name, severity, status, title, evidence,
+                        details_json, rule_id, fingerprint
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -314,6 +379,8 @@ class Database:
                             finding.title,
                             finding.evidence,
                             json.dumps(finding.details, ensure_ascii=False),
+                            finding.rule_id,
+                            finding.fingerprint,
                         )
                         for position, finding in enumerate(report.findings)
                     ],
@@ -324,6 +391,7 @@ class Database:
     def _report_from_rows(
         self, scan_row: sqlite3.Row, finding_rows: list[sqlite3.Row]
     ) -> Report:
+        scan = dict(scan_row)
         findings = tuple(
             Finding(
                 check=row["check_name"],
@@ -332,24 +400,39 @@ class Database:
                 title=row["title"],
                 evidence=row["evidence"],
                 details=json.loads(row["details_json"]),
+                rule_id=row.get("rule_id", ""),
+                fingerprint=row.get("fingerprint", ""),
             )
-            for row in finding_rows
+            for row in (dict(item) for item in finding_rows)
         )
-        plugins = tuple(PluginRun.from_dict(item) for item in json.loads(scan_row["plugins_json"]))
+        plugins = tuple(PluginRun.from_dict(item) for item in json.loads(scan["plugins_json"]))
         children = tuple(
-            Report.from_dict(item) for item in json.loads(scan_row["children_json"] or "[]")
+            Report.from_dict(item) for item in json.loads(scan["children_json"] or "[]")
         )
+        raw_breakdown = scan.get("score_breakdown_json")
+        raw_coverage = scan.get("coverage_json")
+        raw_allow_block = scan.get("allow_block_json")
         return Report(
-            scan_id=scan_row["id"],
-            created_at=from_iso(scan_row["created_at"]),
-            vet_version=scan_row["vet_version"],
-            artifact=Artifact.from_dict(json.loads(scan_row["artifact_json"])),
+            scan_id=scan["id"],
+            created_at=from_iso(scan["created_at"]),
+            vet_version=scan["vet_version"],
+            artifact=Artifact.from_dict(json.loads(scan["artifact_json"])),
             findings=findings,
-            verdict=Verdict(scan_row["verdict"]),
-            complete=bool(scan_row["complete"]),
-            reasons=tuple(json.loads(scan_row["reasons_json"])),
+            verdict=Verdict(scan["verdict"]),
+            complete=bool(scan["complete"]),
+            reasons=tuple(json.loads(scan["reasons_json"])),
             plugins=plugins,
             children=children,
+            report_schema_version=int(scan.get("report_schema_version") or 2),
+            policy_version=str(scan.get("policy_version") or POLICY_VERSION),
+            score=int(scan.get("score") or 0),
+            score_breakdown=(
+                ScoreBreakdown.from_dict(json.loads(raw_breakdown)) if raw_breakdown else None
+            ),
+            coverage=CoverageInfo.from_dict(json.loads(raw_coverage)) if raw_coverage else None,
+            allow_block=(
+                AllowBlockInfo.from_dict(json.loads(raw_allow_block)) if raw_allow_block else None
+            ),
         )
 
     @_translate_storage_errors("load a scan")
@@ -464,6 +547,123 @@ class Database:
                 note=row["note"],
                 approved_at=from_iso(row["approved_at"]),
                 scan_id=row["scan_id"],
+            )
+            for row in rows
+        ]
+
+    # ------------------------------------------------- hash allow/block lists
+    @_translate_storage_errors("record a blocklist entry")
+    def add_blocklist(
+        self,
+        sha256: str,
+        note: str,
+        *,
+        created_at: datetime | None = None,
+    ) -> BlocklistEntry:
+        digest = sha256.strip().lower()
+        timestamp = created_at or utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO blocklist (sha256, note, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(sha256) DO UPDATE SET
+                    note = excluded.note, created_at = excluded.created_at
+                """,
+                (digest, note, to_iso(timestamp)),
+            )
+        return BlocklistEntry(sha256=digest, note=note, created_at=timestamp)
+
+    @_translate_storage_errors("load a blocklist entry")
+    def get_blocklist(self, sha256: str) -> BlocklistEntry | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM blocklist WHERE sha256 = ?", (sha256.strip().lower(),)
+            ).fetchone()
+        return (
+            BlocklistEntry(
+                sha256=row["sha256"],
+                note=row["note"],
+                created_at=from_iso(row["created_at"]),
+            )
+            if row is not None
+            else None
+        )
+
+    @_translate_storage_errors("list blocklist entries")
+    def list_blocklist(self, limit: int = 50) -> list[BlocklistEntry]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM blocklist ORDER BY created_at DESC, sha256 LIMIT ?", (limit,)
+            ).fetchall()
+        return [
+            BlocklistEntry(
+                sha256=row["sha256"],
+                note=row["note"],
+                created_at=from_iso(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+    @_translate_storage_errors("record an allowlist entry")
+    def add_allowlist(
+        self,
+        sha256: str,
+        note: str,
+        *,
+        check: str = "",
+        rule_id: str = "",
+        expires_at: datetime | None = None,
+        created_at: datetime | None = None,
+    ) -> AllowlistEntry:
+        digest = sha256.strip().lower()
+        timestamp = created_at or utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO allowlist (sha256, note, created_at, check_name, rule_id, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    digest,
+                    note,
+                    to_iso(timestamp),
+                    (check or "").strip().lower(),
+                    (rule_id or "").strip(),
+                    to_iso(expires_at) if expires_at is not None else None,
+                ),
+            )
+        return AllowlistEntry(
+            sha256=digest,
+            note=note,
+            created_at=timestamp,
+            check=(check or "").strip().lower(),
+            rule_id=(rule_id or "").strip(),
+            expires_at=expires_at,
+        )
+
+    @_translate_storage_errors("list allowlist entries")
+    def list_allowlist(
+        self, sha256: str | None = None, *, limit: int = 100
+    ) -> list[AllowlistEntry]:
+        with self._connect() as connection:
+            if sha256 is not None:
+                rows = connection.execute(
+                    "SELECT * FROM allowlist WHERE sha256 = ? ORDER BY id DESC LIMIT ?",
+                    (sha256.strip().lower(), limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM allowlist ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [
+            AllowlistEntry(
+                sha256=row["sha256"],
+                note=row["note"],
+                created_at=from_iso(row["created_at"]),
+                check=row["check_name"] or "",
+                rule_id=row["rule_id"] or "",
+                expires_at=from_iso(row["expires_at"]) if row["expires_at"] else None,
             )
             for row in rows
         ]

@@ -151,6 +151,14 @@ repo:
 guarddog:
   timeout_seconds: 180
 
+risk:
+  # Required-check profile override for the coverage guard. Keep null to use
+  # the policy profile (default local scan: virustotal; package/repo: their
+  # recommended profiles). Explicit --plugin selections that omit a required
+  # check are diagnostic subsets: coverage=partial, verdict capped at REVIEW
+  # and approval refused. An explicit empty list [] disables the guard.
+  required_plugins: null
+
 privacy:
   # Set true to skip all external lookups by default. Per-scan --confidential
   # or manifest "confidential: true" always overrides this.

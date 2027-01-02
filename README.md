@@ -17,8 +17,9 @@ Defender's real-time protection enabled.
 ## Project status
 
 Phases 0-4 of the revised plan are implemented at the adapter/rules/fixture
-level, with unresolved blockers that fail closed rather than being silently
-waived; Phase 5 is not started:
+level, and Phase 5 (weighted risk policy, coverage guard, hash allow/block
+lists, policy versioning and report schema v3) is implemented. Unresolved
+external-tool blockers still fail closed rather than being silently waived:
 
 - **EICAR by two trusted local engines:** Defender catches EICAR and is
   trusted. ClamAV 1.5.5 and YARA 4.6.0 are pinned in `tools.lock` as explicit
@@ -52,8 +53,9 @@ waived; Phase 5 is not started:
   export; `vet-gui.cmd` launches it without the command line
 - Immutable data model (`Artifact`, `Finding`, `Report`, `PluginRun`,
   `Approval`, expectations, signature records, package/repository subjects),
-  SQLite storage schema v2 (idempotent migration from v1) for scans, findings,
-  approvals, reputation cache, tool verification history and key/value state;
+  SQLite storage schema v3 (idempotent v1/v2 -> v3 migration) for scans,
+  findings, approvals, hash allow/block decisions, reputation cache, tool
+  verification history and key/value state;
   `Database.initialize()` re-hardens dedicated state directories and database
   files/sidecars to the current user on every open (shared-directory databases
   harden only the DB files), and permission failures become `StorageError`
@@ -123,20 +125,26 @@ waived; Phase 5 is not started:
   list` / `vet tools verify`, fail-closed gating of any plugin that declares a
   required tool, and a re-pin runbook. Defender is trusted; ClamAV and YARA
   are pinned but pending human approval
-- Risk engine with PASS / REVIEW / REJECT, separate `complete` state and
-  human-readable reasons
-- Terminal, JSON (report schema v2) and self-contained escaped HTML reports,
+- Deterministic risk engine: hard rules first, then a capped weighted score
+  (info 0, low 1, medium 5, high 20, critical 50, max 100) with a per-finding
+  score breakdown and `policy_version`
+- Coverage guard: required-check profiles per scan profile; `--plugin`
+  diagnostic subsets record `coverage=partial`, are capped at `REVIEW` and
+  cannot be approved
+- Hash allowlist/blocklist keyed by exact SHA-256 (`vet block`, `vet allow`),
+  with scoped, optionally expiring allowlist suppressions visible in reports
+- Terminal, JSON (report schema v3) and self-contained escaped HTML reports,
   including supplied expectations, signature summary, package/repository
-  subject, tool/signature-database/worker versions and flattened archive
+  subject, tool/signature-database/worker versions, rule IDs/fingerprints,
+  coverage, score breakdown, allow/block decisions and flattened archive
   member results
 - Approvals tied to an exact SHA-256 through one shared approval service for
-  CLI and GUI
+  CLI and GUI (refused for `coverage=partial` scans)
 
 **Not built yet** (later phases of the plan, or waiting on human approval)
 
-- Phase 5: weighted scoring, hash allowlist/blocklist, coverage guard, report
-  policy versioning and clean-vs-incomplete scoring breakdown; plus
-  downloads-folder monitor, rescan jobs/automation and dynamic analysis
+- Phase 7 automation (downloads-folder monitor, scheduled updates, rescan jobs)
+  and Phase 6 dynamic analysis
 - Real `guarddog` binary pin/approval
 - Real pins/approvals and real-engine validation for all nine Phase 4 binaries
   (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`,
@@ -147,7 +155,6 @@ waived; Phase 5 is not started:
   as the same user, and detached-signature verifier binaries
   (`gpg`/`minisign`/`cosign`) are not yet pinned in `tools.lock` or routed
   through the worker
-- GUI coverage/score breakdown (the core does not compute these fields yet)
 - Attestation of the CPython interpreter build and wheel provenance beyond the
   hash-pinned `requirements.lock` (the lock itself does not attest them)
 
@@ -321,8 +328,9 @@ Notes and limits:
 - The GUI is a launcher/presenter, not a new verdict path: it never
   auto-approves, never installs or runs the file, and never uploads file bytes
   unless the opt-in **Upload missing files to VirusTotal** checkbox is ticked
-  (never for confidential scans). Coverage and score breakdown are not shown
-  because the core does not compute those Phase 5 fields yet.
+  (never for confidential scans). It shows coverage, policy version, score
+  breakdown and allow/block decisions, and disables the approval button for
+  `coverage=partial` scans.
 
 ## Quick start
 
@@ -335,7 +343,7 @@ workflow, double-click `vet-gui.cmd` and drop a file onto the window.
 .\vet-gui.cmd
 vet gui .\Downloads\tool-setup.exe
 
-# Self-check that needs no network or API key: PASS, exit code 0
+# Offline diagnostic self-check (coverage=partial, capped at REVIEW, exit 1)
 vet scan .\tests\fixtures\hello.txt --plugin dummy
 
 # Default scan (VirusTotal). Without an API key the lookup is INCOMPLETE -> REVIEW
@@ -375,10 +383,24 @@ vet report <scan-id-or-unique-prefix> --format json
 # Human approval, tied to the exact SHA-256 and a required note
 vet approve <full-sha256> --note "Verified against the official release page"
 
+# Hash decisions (keyed by exact SHA-256)
+vet block <full-sha256> --note "Known malicious file"
+vet allow <full-sha256> --note "Reviewed installer" --check yara --rule installer_powershell --expires 2027-06-30
+vet block --list
+vet allow --list
+
 # Verify the scanners vet depends on
 vet tools list
 vet tools verify
 ```
+
+`--plugin <name>` selects an explicit check set. When that set omits a
+required check for the scan profile (`virustotal` by default for local scans;
+the recommended profiles for `vet package` / `vet repo`), the report records
+`coverage=partial`, caps the verdict at `REVIEW` and refuses approval. To
+change the required set for your installation, set `risk.required_plugins` in
+`config/default.yaml` (`null` = use the policy profile, `[]` = disable the
+coverage guard).
 
 ## Commands
 
@@ -612,20 +634,35 @@ the verification records, which are also stored in SQLite as an audit trail.
 
 ## Verdicts and exit codes
 
-The risk engine applies fixed hard rules; there is no configurable numeric
-score that could be tuned to let something through.
+The risk engine applies hard rules first, then a deterministic weighted score
+(`info 0`, `low 1`, `medium 5`, `high 20`, `critical 50`, capped at `100`,
+`policy_version = 1.0`). The score never overrides a hard rule.
 
 | Condition | Verdict | `complete` |
 | --- | --- | --- |
-| Any CRITICAL or HIGH finding | `REJECT` | true (unless an INCOMPLETE finding is also present) |
-| Any LOW or MEDIUM finding | `REVIEW` | true |
+| Blocklist hit for the exact SHA-256 | `REJECT` | true (unless an INCOMPLETE finding is also present) |
+| Any CRITICAL or HIGH finding (including a mandatory-signature failure) | `REJECT` | true (unless an INCOMPLETE finding is also present) |
+| Any unsuppressed LOW or MEDIUM finding, or a score >= 1 | `REVIEW` | true |
 | Any INCOMPLETE finding (no key, no record, rate limit, network error, scanner untrusted/unavailable, plugin failure, plugin returned nothing) | `REVIEW` | false |
+| `coverage=partial` with no hard-rule rejection | `REVIEW` | true (unless a check is incomplete) |
 | No findings at all | `REVIEW` | false |
-| Only INFO findings and every check completed | `PASS` | true |
+| Only INFO findings, full coverage and every check completed | `PASS` | true |
 
-`complete = false` means at least one required check did not produce a reliable
-result. An incomplete scan is always at least `REVIEW`, never `PASS`, and the
-terminal report labels it `REVIEW (incomplete)`.
+`complete = false` means at least one check did not produce a reliable result.
+An incomplete scan is always at least `REVIEW`, never `PASS`, and the terminal
+report labels it `REVIEW (incomplete)`. `coverage=partial` is reported
+separately and blocks approval (even with `--force`).
+
+**Hash decisions.** `vet block <sha256> --note "..."` is a hard `REJECT` that
+no allowlist entry or approval overrides. `vet allow <sha256> --note "..."
+[--check NAME] [--rule ID] [--expires YYYY-MM-DD]` may suppress only scoped
+`REVIEW`-level findings for that exact hash; it never suppresses `HIGH`/
+`CRITICAL`, incomplete checks, signature failures, blocklist hits or partial
+coverage. Expired entries are ignored, approval remains a separate decision,
+and every applied suppression is listed in the report (`allow_block`,
+`SUPPRESSED:` reasons, score breakdown). Determinism: identical artifacts,
+plugin/tool/signature-database/config versions, findings and hash decisions
+always produce the same verdict, score and reasons.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -1119,6 +1156,7 @@ directory.
 | `package` | `pypi_base_url`, `npm_base_url`, `timeout_seconds`, `cache_ttl_seconds`, `max_metadata_bytes` |
 | `repo` | `github_api_base_url`, `codeload_base_url`, `token`, `timeout_seconds`, `cache_ttl_seconds` |
 | `guarddog` | `timeout_seconds` |
+| `risk` | `required_plugins` (`null` = policy profile defaults, `[]` = no coverage guard, or an explicit list of plugin names) |
 | `privacy` | `default_confidential` (per-scan `--confidential` / manifest flag overrides) |
 | `tools` | `lockfile`, `powershell`, `inspect_timeout_seconds` |
 
@@ -1184,10 +1222,11 @@ and the parent case is never executed.
   chain, checks run with plugin/tool versions, extended worker fields (sandbox
   mode, exit code, worker version, TIMED OUT), approval status and the PASS
   disclaimer.
-- **JSON** - the complete report (`report_schema_version: 2`, including
+- **JSON** - the complete report (`report_schema_version: 3`, including
   `expectation`, `signature`, `package`/`repository` subject objects, nested
-  `children` and extended plugin-run fields) plus the latest `approval`,
-  suitable for scripting. Reports written before schema v2 load with
+  `children`, extended plugin-run fields, `policy_version`, `coverage`, `score`,
+  `score_breakdown`, `allow_block` and `rule_id`/`fingerprint`) plus the latest
+  `approval`, suitable for scripting. Legacy v1/v2 reports load with
   empty/default values for the new fields.
 - **HTML** - one self-contained file with inline CSS, no scripts or external
   resources, every dynamic value HTML-escaped; includes escaped expectation,
@@ -1195,8 +1234,11 @@ and the parent case is never executed.
   **Open HTML report** button writes the same document to
   `<db folder>/reports/<scan_id>.html` and opens it with the default browser.
 
-Reports include scan ID, timestamps, vet version, plugin versions, tool name
-and verified version where applicable, signature-database version where
+Reports include scan ID, timestamps, vet version, `report_schema_version` (3),
+`policy_version`, weighted score and per-finding score breakdown, coverage
+status/profile/required and missing checks, allow/block decisions and
+suppressions, rule IDs and stable finding fingerprints, plugin versions, tool
+name and verified version where applicable, signature-database version where
 reported (Defender and ClamAV populate it), worker version/sandbox mode/exit
 code/timeout for external runs, and the reason for the verdict. Archive
 children are embedded in the parent report rather than stored as separate
@@ -1211,8 +1253,8 @@ found.
 .\.venv\Scripts\ruff.exe check .
 ```
 
-The current baseline is **1470 passed, 6 skipped, 1 warning** (Windows, CPython
-3.12.10, 2026-12-29) with Ruff clean. Four skips are the real-engine tests in
+The current baseline is **1505 passed, 6 skipped** (Windows, CPython
+3.12.10, 2027-01-01) with Ruff clean. Four skips are the real-engine tests in
 `tests/integration/test_real_engines.py` that wait on human approval for the
 ClamAV/YARA pins plus the two-engine EICAR gate; the other two are the
 POSIX-permission tests in `tests/unit/test_permissions.py` skipped on Windows.
@@ -1223,19 +1265,22 @@ path), not a failed check. No real Phase 4 tool binary is pinned or installed,
 so Phase 4 coverage is offline fake-worker, manifest, rule-fixture and
 config/pipeline-extra-tool testing rather than real-engine integration. The
 suite covers unit tests (models, risk rules, hashing, file type, config
-including the 26 YAML sections, quarantine and database/state permission
+including the 27 YAML sections, quarantine and database/state permission
 hardening, download, VirusTotal, MalwareBazaar, OSV and lockfile parsers,
 provider cache and result-only lookup refresh, package/repository intake and
 plugins, pinned YARA and Semgrep manifests, custom YARA/Semgrep rules and
 positive/negative fixtures, Phase 4 fake-worker adapters
 (`tests/unit/test_phase4_adapters.py`), external-engine fake-worker adapters,
-pipeline extra-tool verification/injection, storage and v1 -> v2 migration,
-lockfile and generalized trust methods, detached signatures, expectations and
-manifests, artifact provenance, safe archive extraction, pipeline
-TOCTOU/snapshot/archive recursion, confidential skips, cancellation, worker
-protocol and plugin boundary, reporting and report-schema-v2 roundtrips,
-workflow/approval and GUI presentation helpers) and integration tests (CLI
-scan/download/package/repo/report/history/approve/gui/tools, provenance flags
+pipeline extra-tool verification/injection, storage and v1 -> v2 -> v3
+migration, deterministic risk policy / weighted score / coverage / allowlist
+tests, golden JSON and HTML reports, lockfile and generalized trust methods,
+detached signatures, expectations and manifests, artifact provenance, safe
+archive extraction, pipeline TOCTOU/snapshot/archive recursion, confidential
+skips, cancellation, worker protocol and plugin boundary, reporting and
+report-schema-v3 roundtrips, workflow/approval and GUI presentation helpers)
+and integration tests (CLI
+scan/download/package/repo/report/history/approve/block/allow/gui/tools,
+Phase 5 coverage/allow/block/expiry/determinism tests, provenance flags
 and manifests, snapshots, archive scans, generalized `tools verify`, GUI scan
 service, hidden-window Tk tests for
 drop/scan/render/error/action/package/repo/cancel/approval/notice flows,
@@ -1258,7 +1303,7 @@ src/vet/
                 (13 adapters incl. Phase 4 capa/floss/die/semgrep/bandit/gitleaks/osv_scanner/syft/grype),
                 semgrep_rules.py (Semgrep rule manifest), YARA manifest verification
   reporting/    terminal, JSON, HTML
-  storage/      SQLite repository (schema v2 migration) and plugin cache
+  storage/      SQLite repository (schema v3 migration, hash allow/block lists) and plugin cache
   trust/        Authenticode inspection, detached signatures, tools.lock parser, trust verifier
 rules/yara/     vendored signature-base rules, project-local vet rules + SHA-256 manifest
 rules/semgrep/  project-local Semgrep rules + SHA-256 manifest

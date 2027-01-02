@@ -84,7 +84,7 @@ def test_default_scan_without_virustotal_key_is_review_incomplete(runner, app_co
     result = invoke(runner, app_config, "scan", str(sample_file))
     assert result.exit_code == 1, result.output
     assert "REVIEW (incomplete)" in result.output
-    assert "VirusTotal API key not configured" in result.output
+    assert "VirusTotal API key not configured" in " ".join(result.output.split())
 
     report = db_for(app_config).latest_scan_for_hash(hash_file(sample_file).sha256)
     assert report is not None

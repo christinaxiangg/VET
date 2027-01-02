@@ -448,7 +448,7 @@ def test_json_report_schema_v2_includes_children_and_extended_fields():
     report = phase2_report()
     data = json.loads(report_to_json(report))
 
-    assert data["report_schema_version"] == 2
+    assert data["report_schema_version"] == 3
     assert data["artifact"]["expectation"]["expected_publisher"] == "Acme Corporation"
     assert data["artifact"]["signature"]["method"] == "authenticode"
     assert data["plugins"][1]["exit_code"] == 0

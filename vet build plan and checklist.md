@@ -149,14 +149,14 @@ Two files with identical scan results can have different provenance: an installe
 ## Phase 5: Risk engine and reports (week 10)
 
 - [x] Normalize all findings to a common severity scale
-- [ ] Implement the weighted score plus the hard rules from Design decisions
+- [x] Implement the weighted score plus the hard rules from Design decisions
 - [x] Report clean scans and incomplete scans as different states
-- [ ] Add the hash allowlist and blocklist, keyed by SHA-256
+- [x] Add the hash allowlist and blocklist, keyed by SHA-256
 - [x] Add `vet approve <sha256> --note` that records your decision with a timestamp
 - [x] Add `vet history`
 - [x] Produce terminal, JSON and HTML reports with scanner versions, signature-database versions, timestamps and an explanation of the verdict
 
-**Done when:** the same file always gives the same verdict and the report explains why. This completes the first usable version of `vet`.
+**Done when:** the same file always gives the same verdict and the report explains why. Implemented on 2027-01-01 with `policy_version`, score breakdown, coverage guard, scoped allow/block lists, report schema v3, deterministic-verdict tests and golden JSON/HTML reports; external tool pins/approvals from earlier phases remain the remaining gate for the first usable version.
 
 ## Phase 6: Dynamic analysis (weeks 11-13)
 
@@ -235,8 +235,9 @@ Two files with identical scan results can have different provenance: an installe
 - **Phase 3, VirusTotal privacy:** lookups are configurable and can be skipped
   by disabling VirusTotal or selecting plugins explicitly; there is no
   per-file confidential marker.
-- **Phase 5, scoring:** hard verdict rules are implemented; no numeric
-  weighted score was added, so the rule cannot be tuned to pass a file.
+- **Phase 5, scoring (historical note):** at the 2026-12-20 sprint checkpoint
+  only hard verdict rules existed; the deterministic weighted score was later
+  implemented in 2027-01-01 (`policy_version=1.0`, report schema v3).
 - **Phase 5, reports:** `PluginRun.signature_db_version` is carried through
   storage and reports, but no current plugin emits a signature-database
   version yet (that arrives with the Defender plugin).

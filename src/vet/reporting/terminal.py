@@ -234,6 +234,63 @@ def render_terminal(
     for reason in report.reasons:
         console.print(Text(f"  - {reason}"))
 
+    # --- risk policy, coverage and hash decisions --------------------------
+    coverage = report.coverage
+    if coverage is not None:
+        console.print()
+        console.print(Text("Risk policy and coverage", style="bold"))
+        console.print(Text(f"  Policy version: {report.policy_version}"))
+        console.print(Text(f"  Score: {report.score} (see breakdown below)"))
+        console.print(Text(f"  Coverage: {coverage.status.value} (profile {coverage.profile})"))
+        console.print(Text(f"  Required checks: {', '.join(coverage.required_plugins) or 'none'}"))
+        if coverage.missing_plugins:
+            console.print(
+                Text(
+                    f"  Missing required checks: {', '.join(coverage.missing_plugins)} "
+                    "(verdict capped at REVIEW; approval not allowed)",
+                    style="bold yellow",
+                )
+            )
+        console.print(Text(f"  {coverage.reason}", style="dim"))
+    if report.score_breakdown is not None and report.score_breakdown.contributions:
+        breakdown_table = Table(box=None, pad_edge=False, expand=True)
+        breakdown_table.add_column("Check", no_wrap=True, style="bold")
+        breakdown_table.add_column("Severity", no_wrap=True)
+        breakdown_table.add_column("Weight", justify="right", no_wrap=True)
+        breakdown_table.add_column("Rule", no_wrap=True)
+        breakdown_table.add_column("Fingerprint", no_wrap=True)
+        breakdown_table.add_column("Note", ratio=1, overflow="fold")
+        for item in report.score_breakdown.contributions:
+            breakdown_table.add_row(
+                Text(item.check),
+                Text(item.severity.value, style=SEVERITY_STYLES.get(item.severity, "")),
+                Text(str(item.weight)),
+                Text(item.rule_id or "-"),
+                Text(item.fingerprint),
+                Text(item.reason),
+            )
+        console.print(breakdown_table)
+    allow_block = report.allow_block
+    if allow_block is not None and (
+        allow_block.blocklist_hit is not None or allow_block.suppressions
+    ):
+        console.print(Text("Hash list decisions", style="bold"))
+        if allow_block.blocklist_hit is not None:
+            hit = allow_block.blocklist_hit
+            console.print(
+                Text(
+                    f"  BLOCKLIST hit {hit.sha256}: {hit.note}",
+                    style="bold red",
+                )
+            )
+        for suppression in allow_block.suppressions:
+            console.print(
+                Text(
+                    f"  SUPPRESSED {suppression.check} [{suppression.fingerprint}]: "
+                    f"{suppression.finding_title} (allowlist note: {suppression.note})"
+                )
+            )
+
     # --- findings ---------------------------------------------------------
     console.print()
     console.print(Text("Findings", style="bold"))
@@ -241,6 +298,7 @@ def render_terminal(
     findings_table.add_column("Check", no_wrap=True, style="bold")
     findings_table.add_column("Severity", no_wrap=True)
     findings_table.add_column("Status", no_wrap=True)
+    findings_table.add_column("Rule / fingerprint", no_wrap=True)
     findings_table.add_column("Result", ratio=1, overflow="fold")
     for finding in report.findings:
         result = Text(finding.title)
@@ -252,10 +310,16 @@ def render_terminal(
             if finding.status is CheckStatus.COMPLETE
             else Text(finding.status.value, style="bold yellow")
         )
+        rule_text = (
+            f"{finding.rule_id} / {finding.fingerprint}"
+            if finding.rule_id
+            else finding.fingerprint
+        )
         findings_table.add_row(
             Text(finding.check),
             Text(finding.severity.value, style=severity_style),
             status_text,
+            Text(rule_text, style="dim"),
             result,
         )
     console.print(findings_table)

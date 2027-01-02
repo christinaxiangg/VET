@@ -82,6 +82,7 @@ def _scan_artifact(
     refresh_lookups: bool,
     upload_to_virustotal: bool,
     cancel_event: threading.Event | None,
+    profile: str = "default",
 ) -> Report:
     selected = resolve_scan_plugins(
         plugin_names, recommended=recommended, scan_archives=scan_archives
@@ -95,6 +96,7 @@ def _scan_artifact(
         refresh_lookups=refresh_lookups,
         upload_to_virustotal=upload_to_virustotal,
         cancel_event=cancel_event,
+        profile=profile,
     )
 
 
@@ -164,6 +166,7 @@ def scan_package(
         artifact,
         plugin_names,
         recommended=PACKAGE_PLUGIN_NAMES,
+        profile="package",
         scan_archives=scan_archives,
         expectation=expectation,
         confidential=confidential,
@@ -216,6 +219,7 @@ def scan_repo(
         artifact,
         plugin_names,
         recommended=REPO_PLUGIN_NAMES,
+        profile="repo",
         scan_archives=scan_archives,
         expectation=expectation,
         confidential=confidential,

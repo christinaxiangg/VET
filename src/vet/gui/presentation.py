@@ -132,9 +132,9 @@ def file_type_text(report: Report) -> str:
 def reason_tone(reason: str) -> str:
     """Classify a verdict reason for coloring in the GUI."""
     prefix = reason.split(":", 1)[0].strip().upper()
-    if prefix == "REJECT":
+    if prefix in {"REJECT", "BLOCKLIST"}:
         return "reject"
-    if prefix in {"REVIEW", "INCOMPLETE"}:
+    if prefix in {"REVIEW", "INCOMPLETE", "COVERAGE", "SUPPRESSED"}:
         return "review"
     return "neutral"
 
@@ -252,6 +252,69 @@ def scanner_notices(report: Report) -> list[str]:
             if notice not in notices:
                 notices.append(notice)
     return notices
+
+
+def approval_eligible(report: Report) -> bool:
+    """Partial-coverage reports are never approval-eligible."""
+    coverage = report.coverage
+    return coverage is None or coverage.status.value != "partial"
+
+
+def coverage_rows(report: Report) -> list[tuple[str, str]]:
+    """Policy version, score and coverage rows for the file-details panel."""
+    coverage = report.coverage
+    rows = [
+        ("Policy version", report.policy_version),
+        ("Risk score", f"{report.score} / 100"),
+    ]
+    if coverage is not None:
+        rows.append(("Coverage", coverage.status.value))
+        rows.append(("Profile", coverage.profile))
+        rows.append(("Required checks", ", ".join(coverage.required_plugins) or "none"))
+        if coverage.missing_plugins:
+            rows.append(
+                (
+                    "Missing required checks",
+                    f"{', '.join(coverage.missing_plugins)} (approval disabled)",
+                )
+            )
+        rows.append(("Coverage detail", coverage.reason))
+    return rows
+
+
+def score_rows(report: Report) -> list[tuple[str, str]]:
+    """One row per weighted finding contribution in the score breakdown."""
+    breakdown = report.score_breakdown
+    if breakdown is None:
+        return []
+    rows: list[tuple[str, str]] = []
+    for item in breakdown.contributions:
+        label = f"{item.check} ({item.severity.value})"
+        detail = f"+{item.weight}" if item.weight else "0"
+        if item.rule_id:
+            detail += f"  rule {item.rule_id}"
+        detail += f"  fp {item.fingerprint}"
+        if item.suppressed:
+            detail += "  [suppressed by allowlist]"
+        rows.append((label, detail))
+    return rows
+
+
+def decision_lines(report: Report) -> list[str]:
+    """Human-readable allowlist/blocklist decisions applied to this report."""
+    info = report.allow_block
+    if info is None:
+        return []
+    lines: list[str] = []
+    if info.blocklist_hit is not None:
+        hit = info.blocklist_hit
+        lines.append(f"BLOCKLIST hit {hit.sha256}: {hit.note}")
+    for suppression in info.suppressions:
+        lines.append(
+            f"SUPPRESSED {suppression.check} [{suppression.fingerprint}]: "
+            f"{suppression.finding_title} (allowlist note: {suppression.note})"
+        )
+    return lines
 
 
 def archive_children(report: Report, depth: int = 1) -> Iterator[tuple[int, Report]]:

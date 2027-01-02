@@ -252,6 +252,7 @@ def legacy_report_expected() -> Report:
         complete=False,
         reasons=("incomplete check: dummy",),
         plugins=(PluginRun(name="dummy", version="1.0.0", duration_ms=3),),
+        report_schema_version=2,
     )
 
 
@@ -289,10 +290,15 @@ def test_v1_database_is_migrated_to_v2_preserving_existing_rows(tmp_path):
     connection.close()
 
     def assert_migrated(db: Database) -> None:
-        assert schema_version(db_path) == "2"
-        assert SCHEMA_VERSION == 2
+        assert schema_version(db_path) == "3"
+        assert SCHEMA_VERSION == 3
         assert "children_json" in table_columns(db_path, "scans")
+        assert "coverage_json" in table_columns(db_path, "scans")
+        assert "report_schema_version" in table_columns(db_path, "scans")
+        assert "fingerprint" in table_columns(db_path, "findings")
         assert "verification_method" in table_columns(db_path, "tool_verifications")
+        assert "sha256" in table_columns(db_path, "blocklist")
+        assert "check_name" in table_columns(db_path, "allowlist")
 
         report = db.get_report(LEGACY_SCAN_ID)
         assert report == legacy_report_expected()
@@ -333,8 +339,9 @@ def test_missing_version_row_on_v1_schema_is_migrated_and_marked_v2(tmp_path):
     connection.close()
 
     db = Database(db_path)
-    assert schema_version(db_path) == "2"
+    assert schema_version(db_path) == "3"
     assert "children_json" in table_columns(db_path, "scans")
+    assert "coverage_json" in table_columns(db_path, "scans")
     assert "verification_method" in table_columns(db_path, "tool_verifications")
     assert db.get_report(LEGACY_SCAN_ID) == legacy_report_expected()
     verification = db.latest_tool_verification("legacy-tool")
@@ -350,7 +357,7 @@ def test_missing_version_row_on_v2_schema_records_version(tmp_path):
     assert schema_version(db_path) is None
 
     db = Database(db_path)
-    assert schema_version(db_path) == "2"
+    assert schema_version(db_path) == "3"
     report = make_report([make_finding(title="still readable")])
     db.save_report(report)
     assert db.get_report(report.scan_id) == report
@@ -365,8 +372,9 @@ def test_version_2_database_missing_new_columns_is_repaired(tmp_path):
     connection.close()
 
     db = Database(db_path)
-    assert schema_version(db_path) == "2"
+    assert schema_version(db_path) == "3"
     assert "children_json" in table_columns(db_path, "scans")
+    assert "coverage_json" in table_columns(db_path, "scans")
     assert "verification_method" in table_columns(db_path, "tool_verifications")
     assert db.get_report(LEGACY_SCAN_ID) == legacy_report_expected()
     verification = db.latest_tool_verification("legacy-tool")
@@ -397,14 +405,14 @@ def test_version_2_database_with_columns_is_unchanged_on_reopen(tmp_path):
     db.save_report(report)
 
     reopened = Database(db_path)
-    assert schema_version(db_path) == "2"
+    assert schema_version(db_path) == "3"
     assert reopened.get_report(report.scan_id) == report
     verification = reopened.latest_tool_verification("gpgtool")
     assert verification is not None
     assert verification.verification_method == "gpg"
 
 
-@pytest.mark.parametrize("version", ["0", "3", "next", "2.0", "v2"])
+@pytest.mark.parametrize("version", ["0", "4", "next", "3.0", "v3"])
 def test_unsupported_schema_version_is_rejected(tmp_path, version):
     db_path = tmp_path / "future.db"
     db = Database(db_path)
@@ -418,7 +426,7 @@ def test_unsupported_schema_version_is_rejected(tmp_path, version):
     with pytest.raises(StorageError, match="Unsupported database schema version") as excinfo:
         Database(db_path)
     assert repr(version) in str(excinfo.value)
-    assert "supported: 1, 2" in str(excinfo.value)
+    assert "supported: 1, 2, 3" in str(excinfo.value)
     # The rejected database is left untouched.
     assert schema_version(db_path) == version
 
@@ -678,7 +686,7 @@ def test_full_phase2_report_roundtrips_through_sqlite(tmp_path):
     restored = db.get_report(report.scan_id)
     assert restored == report
     assert restored is not None
-    assert restored.report_schema_version == 2
+    assert restored.report_schema_version == 3
     assert restored.artifact.expectation == report.artifact.expectation
     assert restored.artifact.signature == report.artifact.signature
     assert restored.artifact.subject_kind == "archive"

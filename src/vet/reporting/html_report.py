@@ -22,6 +22,7 @@ section { background: #fff; border: 1px solid #dde3ea; border-radius: 8px;
           padding: 18px 22px; margin-top: 18px; }
 h2 { font-size: 16px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: .04em;
      color: #48586a; }
+h3 { font-size: 14px; margin: 16px 0 8px; color: #48586a; }
 .verdict { display: inline-block; font-size: 24px; font-weight: 700; padding: 4px 14px;
            border-radius: 6px; }
 .verdict-PASS { background: #e2f5e9; color: #146c3a; }
@@ -297,6 +298,68 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
             f"<th>Findings</th></tr></thead><tbody>{child_rows}</tbody></table></section>"
         )
 
+    policy_html = ""
+    coverage = report.coverage
+    if coverage is not None:
+        policy_rows: list[tuple[str, str]] = [
+            ("Policy version", _e(report.policy_version)),
+            ("Score", f"{report.score} / 100"),
+            ("Coverage", _e(coverage.status.value)),
+            ("Profile", _e(coverage.profile)),
+            ("Required checks", _e(", ".join(coverage.required_plugins) or "none")),
+        ]
+        if coverage.missing_plugins:
+            policy_rows.append(
+                (
+                    "Missing required checks",
+                    f'<span class="warning">{_e(", ".join(coverage.missing_plugins))}</span>',
+                )
+            )
+        policy_rows.append(("Explanation", _e(coverage.reason)))
+        breakdown_rows = "".join(
+            "<tr>"
+            f"<td>{_e(item.check)}</td>"
+            f"<td>{_e(item.severity.value)}</td>"
+            f"<td>{item.weight}</td>"
+            f"<td>{_e(item.rule_id or '-')}</td>"
+            f'<td class="mono">{_e(item.fingerprint)}</td>'
+            f"<td>{_e(item.reason)}</td>"
+            "</tr>"
+            for item in (report.score_breakdown.contributions if report.score_breakdown else ())
+        )
+        breakdown_html = (
+            "<h3>Score breakdown</h3><table><thead><tr><th>Check</th><th>Severity</th>"
+            "<th>Weight</th><th>Rule</th><th>Fingerprint</th><th>Reason</th></tr></thead>"
+            f"<tbody>{breakdown_rows}</tbody></table>"
+        )
+        allow_block = report.allow_block
+        decisions_html = ""
+        if allow_block is not None and (
+            allow_block.blocklist_hit is not None or allow_block.suppressions
+        ):
+            lines: list[str] = []
+            if allow_block.blocklist_hit is not None:
+                hit = allow_block.blocklist_hit
+                lines.append(
+                    f'<li><span class="warning">BLOCKLIST hit</span> '
+                    f'<span class="mono">{_e(hit.sha256)}</span>: {_e(hit.note)}</li>'
+                )
+            for suppression in allow_block.suppressions:
+                lines.append(
+                    f'<li>SUPPRESSED {_e(suppression.check)} '
+                    f'<span class="mono">{_e(suppression.fingerprint)}</span>: '
+                    f"{_e(suppression.finding_title)} "
+                    f"(allowlist note: {_e(suppression.note)})</li>"
+                )
+            decisions_html = (
+                "<h3>Allow/block decisions</h3>"
+                f'<ul class="reasons">{"".join(lines)}</ul>'
+            )
+        policy_html = (
+            "<section><h2>Risk policy and coverage</h2>"
+            f"{_kv_table(policy_rows)}{breakdown_html}{decisions_html}</section>"
+        )
+
     finding_rows = []
     for finding in report.findings:
         severity_class = "sev-" + finding.severity.value
@@ -304,16 +367,23 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
         evidence_html = (
             f'<div class="muted">{_e(finding.evidence)}</div>' if finding.evidence else ""
         )
+        rule_html = (
+            f"{_e(finding.rule_id)} / {_e(finding.fingerprint)}"
+            if finding.rule_id
+            else _e(finding.fingerprint)
+        )
         finding_rows.append(
             "<tr>"
             f"<td>{_e(finding.check)}</td>"
             f'<td><span class="badge {severity_class}">{_e(finding.severity.value)}</span></td>'
             f'<td class="{status_class}">{_e(finding.status.value)}</td>'
+            f'<td class="mono">{rule_html}</td>'
             f"<td><strong>{_e(finding.title)}</strong>{evidence_html}</td>"
             "</tr>"
         )
     findings_html = (
-        "<table><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>Result</th></tr></thead>"
+        "<table><thead><tr><th>Check</th><th>Severity</th><th>Status</th>"
+        "<th>Rule / fingerprint</th><th>Result</th></tr></thead>"
         f"<tbody>{''.join(finding_rows)}</tbody></table>"
     )
 
@@ -401,6 +471,7 @@ def render_html(report: Report, approval: Approval | None = None) -> str:
 {expectation_html}
 {signature_html}
 
+{policy_html}
 <section>
   <h2>Findings</h2>
   {findings_html}

@@ -57,5 +57,9 @@ class ApprovalError(VetError):
     """A human approval could not be recorded (invalid input, no scan, REJECT)."""
 
 
+class HashListError(VetError):
+    """An allowlist or blocklist entry could not be validated or recorded."""
+
+
 class RepoError(IntakeError):
     """Repository metadata or archive could not be fetched safely."""

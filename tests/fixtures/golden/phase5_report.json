@@ -1,0 +1,170 @@
+{
+  "report_schema_version": 3,
+  "scan_id": "20261231-120000-golden",
+  "created_at": "2026-12-31T12:00:00Z",
+  "vet_version": "0.1.0",
+  "verdict": "REVIEW",
+  "complete": false,
+  "reasons": [
+    "REVIEW: yara reported a low finding: Suspicious installer behaviour",
+    "INCOMPLETE: clamav did not produce a complete result: Skipped: required tool 'clamav-clamscan' is not trusted",
+    "COVERAGE: coverage=full; All 1 required check(s) for profile 'default' were selected.",
+    "SCORE: 1/100 (policy 1.0) from 1 weighted finding(s)."
+  ],
+  "artifact": {
+    "path": "C:/tmp/sample.txt",
+    "name": "golden-installer.exe",
+    "size_bytes": 15,
+    "sha256": "32d6d3d1a286225cf0714f235fca9edb02261685e44678abcd64bb3db1641f6a",
+    "sha1": "09dd1f12acefe4a76801551b4f0f2157721d5439",
+    "md5": "1db543b493c4038269fee95fd0afc478",
+    "file_type": {
+      "kind": "text",
+      "description": "text",
+      "extension": ".txt",
+      "extension_mismatch": false,
+      "expected_kind": null
+    },
+    "source": {
+      "original_url": null,
+      "redirect_chain": [],
+      "final_url": null,
+      "final_domain": null,
+      "content_type": null,
+      "downloaded_at": null,
+      "local_path": "C:/tmp/sample.txt"
+    },
+    "quarantined": false,
+    "expectation": {
+      "expected_sha256": "",
+      "expected_publisher": "",
+      "release_page": "",
+      "signature_path": "",
+      "signature_type": "",
+      "signing_identity": "",
+      "signing_issuer": "",
+      "expectation_source": "",
+      "manifest_source": "",
+      "confidential": false
+    },
+    "signature": null,
+    "subject_kind": "file",
+    "parent_sha256": null,
+    "container_path": null,
+    "depth": 0,
+    "confidential": false,
+    "package": null,
+    "repository": null
+  },
+  "findings": [
+    {
+      "check": "clamav",
+      "severity": "low",
+      "status": "incomplete",
+      "title": "Skipped: required tool 'clamav-clamscan' is not trusted",
+      "evidence": "Pin has no approval date (approved_at); the tool is pending.",
+      "details": {},
+      "rule_id": "",
+      "fingerprint": "80faa547dfc2c509"
+    },
+    {
+      "check": "virustotal",
+      "severity": "info",
+      "status": "complete",
+      "title": "VirusTotal: no detections",
+      "evidence": "",
+      "details": {},
+      "rule_id": "",
+      "fingerprint": "3e44640a3d675cc2"
+    },
+    {
+      "check": "yara",
+      "severity": "low",
+      "status": "complete",
+      "title": "Suspicious installer behaviour",
+      "evidence": "matched rule installer_powershell",
+      "details": {
+        "rule": "installer_powershell"
+      },
+      "rule_id": "installer_powershell",
+      "fingerprint": "1b77f6555c7abb9d"
+    }
+  ],
+  "plugins": [],
+  "children": [],
+  "policy_version": "1.0",
+  "score": 1,
+  "score_breakdown": {
+    "policy_version": "1.0",
+    "score": 1,
+    "max_score": 100,
+    "capped": false,
+    "contributions": [
+      {
+        "check": "clamav",
+        "severity": "low",
+        "weight": 0,
+        "rule_id": "",
+        "fingerprint": "80faa547dfc2c509",
+        "suppressed": false,
+        "reason": "incomplete finding"
+      },
+      {
+        "check": "virustotal",
+        "severity": "info",
+        "weight": 0,
+        "rule_id": "",
+        "fingerprint": "3e44640a3d675cc2",
+        "suppressed": false,
+        "reason": "info weight"
+      },
+      {
+        "check": "yara",
+        "severity": "low",
+        "weight": 1,
+        "rule_id": "installer_powershell",
+        "fingerprint": "1b77f6555c7abb9d",
+        "suppressed": false,
+        "reason": "low weight"
+      }
+    ]
+  },
+  "coverage": {
+    "status": "full",
+    "profile": "default",
+    "required_plugins": [
+      "virustotal"
+    ],
+    "selected_plugins": [
+      "virustotal",
+      "yara",
+      "clamav"
+    ],
+    "missing_plugins": [],
+    "reason": "All 1 required check(s) for profile 'default' were selected."
+  },
+  "allow_block": {
+    "blocklist_hit": {
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "note": "other hash",
+      "source": "blocklist"
+    },
+    "suppressions": [
+      {
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "check": "yara",
+        "fingerprint": "1b77f6555c7abb9d",
+        "rule_id": "installer_powershell",
+        "finding_title": "Suspicious installer behaviour",
+        "note": "pending",
+        "expires_at": null
+      }
+    ]
+  },
+  "approval": {
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "note": "Reviewed installer",
+    "approved_at": "2026-12-31T12:00:00Z",
+    "scan_id": "20261231-120000-golden"
+  }
+}

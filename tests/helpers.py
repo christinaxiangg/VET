@@ -63,6 +63,8 @@ def make_finding(
     title: str = "test finding",
     evidence: str = "",
     details: dict[str, Any] | None = None,
+    rule_id: str = "",
+    fingerprint: str = "",
 ) -> Finding:
     return Finding(
         check=check,
@@ -71,6 +73,8 @@ def make_finding(
         title=title,
         evidence=evidence,
         details=details or {},
+        rule_id=rule_id,
+        fingerprint=fingerprint,
     )
 
 
@@ -137,6 +141,11 @@ def write_config(tmp_path: Path, overrides: dict[str, Any] | None = None) -> Pat
             "powershell": "powershell.exe",
             "inspect_timeout_seconds": 30,
         },
+        # The shared test harness runs isolated plugins (dummy, fake scripted
+        # plugins, single-provenance checks) to test other pipeline mechanics.
+        # Tests exercising the coverage guard itself override this with an
+        # explicit required list or null to use the policy profile.
+        "risk": {"required_plugins": []},
     }
     if overrides:
         _deep_merge(data, overrides)

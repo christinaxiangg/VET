@@ -11,6 +11,7 @@ from vet.cli import (
     cmd_approve,
     cmd_download,
     cmd_gui,
+    cmd_hashlist,
     cmd_history,
     cmd_package,
     cmd_repo,
@@ -89,6 +90,8 @@ app.command("repo")(cmd_repo.repo)
 app.command("report")(cmd_report.report)
 app.command("history")(cmd_history.history)
 app.command("approve")(cmd_approve.approve)
+app.command("block")(cmd_hashlist.block)
+app.command("allow")(cmd_hashlist.allow)
 app.command("gui")(cmd_gui.gui)
 app.add_typer(cmd_tools.tools_app, name="tools")
 

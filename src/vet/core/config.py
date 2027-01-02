@@ -230,6 +230,19 @@ class GuarddogConfig:
 
 
 @dataclass(frozen=True)
+class RiskConfig:
+    """Policy overrides for coverage requirements.
+
+    ``None`` (the default) derives required checks from the risk policy's
+    profile for the scan (default/package/repo). An explicit empty list means
+    no required checks are configured (full coverage for any selection); a
+    non-empty list replaces the profile's required set.
+    """
+
+    required_plugins: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
 class PrivacyConfig:
     default_confidential: bool = False
 
@@ -267,6 +280,7 @@ class Config:
     package: PackageConfig = field(default_factory=PackageConfig)
     repo: RepoConfig = field(default_factory=RepoConfig)
     guarddog: GuarddogConfig = field(default_factory=GuarddogConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
     privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     source_path: Path | None = None
@@ -374,6 +388,13 @@ class Config:
                 "cache_ttl_seconds": self.repo.cache_ttl_seconds,
             },
             "guarddog": {"timeout_seconds": self.guarddog.timeout_seconds},
+            "risk": {
+                "required_plugins": (
+                    None
+                    if self.risk.required_plugins is None
+                    else list(self.risk.required_plugins)
+                )
+            },
             "privacy": {"default_confidential": self.privacy.default_confidential},
             "tools": {
                 "lockfile": str(self.tools.lockfile),
@@ -527,6 +548,7 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         "package",
         "repo",
         "guarddog",
+        "risk",
         "privacy",
         "tools",
     }
@@ -1015,6 +1037,33 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         )
     )
 
+    risk = _section(raw, "risk", {"required_plugins"})
+    raw_required = risk.get("required_plugins", defaults.risk.required_plugins)
+    required_names: tuple[str, ...] | None
+    if raw_required is None:
+        required_names = None
+    elif isinstance(raw_required, (list, tuple)):
+        names: list[str] = []
+        for item in raw_required:
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError("risk.required_plugins entries must be non-empty strings.")
+            name = item.strip().lower()
+            if name not in names:
+                names.append(name)
+        from vet.scanners.registry import available_plugins
+
+        unknown = sorted(set(names) - set(available_plugins()))
+        if unknown:
+            raise ConfigError(
+                f"Unknown plugin(s) in risk.required_plugins: {', '.join(unknown)}."
+            )
+        required_names = tuple(names)
+    else:
+        raise ConfigError(
+            "risk.required_plugins must be null (use profile defaults) or a list of plugin names."
+        )
+    risk_cfg = RiskConfig(required_plugins=required_names)
+
     privacy = _section(raw, "privacy", {"default_confidential"})
     privacy_defaults = defaults.privacy
     privacy_cfg = PrivacyConfig(
@@ -1063,6 +1112,7 @@ def _from_mapping(raw: dict[str, Any], base_dir: Path) -> Config:
         package=package_cfg,
         repo=repo_cfg,
         guarddog=guarddog_cfg,
+        risk=risk_cfg,
         privacy=privacy_cfg,
         tools=tools_cfg,
     )

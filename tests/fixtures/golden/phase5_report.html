@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vet report 20261231-120000-golden</title>
+<style>
+:root { color-scheme: light; }
+body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; margin: 0;
+       background: #f4f6f8; color: #1d2733; line-height: 1.45; }
+main { max-width: 1040px; margin: 0 auto; padding: 32px 24px 56px; }
+header h1 { margin: 0 0 4px; font-size: 26px; }
+header p { margin: 0; color: #5b6b7c; font-size: 14px; }
+section { background: #fff; border: 1px solid #dde3ea; border-radius: 8px;
+          padding: 18px 22px; margin-top: 18px; }
+h2 { font-size: 16px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: .04em;
+     color: #48586a; }
+h3 { font-size: 14px; margin: 16px 0 8px; color: #48586a; }
+.verdict { display: inline-block; font-size: 24px; font-weight: 700; padding: 4px 14px;
+           border-radius: 6px; }
+.verdict-PASS { background: #e2f5e9; color: #146c3a; }
+.verdict-REVIEW { background: #fff3d1; color: #7a5300; }
+.verdict-REJECT { background: #fde2e1; color: #9d1c17; }
+.incomplete { font-size: 14px; font-weight: 600; color: #7a5300; margin-left: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e7ecf1;
+         vertical-align: top; }
+th { color: #5b6b7c; font-weight: 600; font-size: 12px; text-transform: uppercase;
+     letter-spacing: .03em; }
+tr:last-child td { border-bottom: none; }
+th.key { width: 170px; }
+code, .mono { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 13px;
+              word-break: break-all; }
+ul.reasons { margin: 8px 0 0; padding-left: 20px; }
+ul.reasons li { margin: 4px 0; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px;
+         font-weight: 600; background: #e8edf2; color: #33475b; }
+.sev-high, .sev-critical { background: #fde2e1; color: #9d1c17; }
+.sev-medium { background: #fff3d1; color: #7a5300; }
+.sev-low { background: #e3f0fb; color: #14507d; }
+.sev-info { background: #e8edf2; color: #33475b; }
+.status-complete { color: #146c3a; }
+.status-incomplete { color: #9a5b00; font-weight: 700; }
+.muted { color: #5b6b7c; font-size: 13px; }
+.warning { color: #9d1c17; font-weight: 700; }
+footer { margin-top: 20px; color: #5b6b7c; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>vet report</h1>
+  <p>Scan 20261231-120000-golden &middot; 2026-12-31T12:00:00Z &middot; vet 0.1.0</p>
+</header>
+
+<section>
+  <h2>Verdict</h2>
+  <span class="verdict verdict-REVIEW">REVIEW</span><span class="incomplete">INCOMPLETE</span>
+  <ul class="reasons"><li>REVIEW: yara reported a low finding: Suspicious installer behaviour</li><li>INCOMPLETE: clamav did not produce a complete result: Skipped: required tool &#x27;clamav-clamscan&#x27; is not trusted</li><li>COVERAGE: coverage=full; All 1 required check(s) for profile &#x27;default&#x27; were selected.</li><li>SCORE: 1/100 (policy 1.0) from 1 weighted finding(s).</li></ul>
+</section>
+
+<section>
+  <h2>Artifact</h2>
+  <table class="kv"><tr><th class="key">Name</th><td>golden-installer.exe</td></tr><tr><th class="key">SHA-256</th><td><span class="mono">32d6d3d1a286225cf0714f235fca9edb02261685e44678abcd64bb3db1641f6a</span></td></tr><tr><th class="key">SHA-1</th><td><span class="mono">09dd1f12acefe4a76801551b4f0f2157721d5439</span></td></tr><tr><th class="key">MD5</th><td><span class="mono">1db543b493c4038269fee95fd0afc478</span></td></tr><tr><th class="key">Size</th><td>15 bytes</td></tr><tr><th class="key">File type</th><td>text (text)</td></tr><tr><th class="key">Local path</th><td><span class="mono">C:/tmp/sample.txt</span></td></tr><tr><th class="key">Stored in</th><td><span class="mono">C:/tmp/sample.txt</span> (in place)</td></tr></table>
+</section>
+
+
+
+
+<section><h2>Risk policy and coverage</h2><table class="kv"><tr><th class="key">Policy version</th><td>1.0</td></tr><tr><th class="key">Score</th><td>1 / 100</td></tr><tr><th class="key">Coverage</th><td>full</td></tr><tr><th class="key">Profile</th><td>default</td></tr><tr><th class="key">Required checks</th><td>virustotal</td></tr><tr><th class="key">Explanation</th><td>All 1 required check(s) for profile &#x27;default&#x27; were selected.</td></tr></table><h3>Score breakdown</h3><table><thead><tr><th>Check</th><th>Severity</th><th>Weight</th><th>Rule</th><th>Fingerprint</th><th>Reason</th></tr></thead><tbody><tr><td>clamav</td><td>low</td><td>0</td><td>-</td><td class="mono">80faa547dfc2c509</td><td>incomplete finding</td></tr><tr><td>virustotal</td><td>info</td><td>0</td><td>-</td><td class="mono">3e44640a3d675cc2</td><td>info weight</td></tr><tr><td>yara</td><td>low</td><td>1</td><td>installer_powershell</td><td class="mono">1b77f6555c7abb9d</td><td>low weight</td></tr></tbody></table><h3>Allow/block decisions</h3><ul class="reasons"><li><span class="warning">BLOCKLIST hit</span> <span class="mono">eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee</span>: other hash</li><li>SUPPRESSED yara <span class="mono">1b77f6555c7abb9d</span>: Suspicious installer behaviour (allowlist note: pending)</li></ul></section>
+<section>
+  <h2>Findings</h2>
+  <table><thead><tr><th>Check</th><th>Severity</th><th>Status</th><th>Rule / fingerprint</th><th>Result</th></tr></thead><tbody><tr><td>clamav</td><td><span class="badge sev-low">low</span></td><td class="status-incomplete">incomplete</td><td class="mono">80faa547dfc2c509</td><td><strong>Skipped: required tool &#x27;clamav-clamscan&#x27; is not trusted</strong><div class="muted">Pin has no approval date (approved_at); the tool is pending.</div></td></tr><tr><td>virustotal</td><td><span class="badge sev-info">info</span></td><td class="status-complete">complete</td><td class="mono">3e44640a3d675cc2</td><td><strong>VirusTotal: no detections</strong></td></tr><tr><td>yara</td><td><span class="badge sev-low">low</span></td><td class="status-complete">complete</td><td class="mono">installer_powershell / 1b77f6555c7abb9d</td><td><strong>Suspicious installer behaviour</strong><div class="muted">matched rule installer_powershell</div></td></tr></tbody></table>
+</section>
+
+<section><h2>Checks run</h2><table><thead><tr><th>Plugin</th><th>Version</th><th>Kind</th><th>Duration</th><th>Tool</th></tr></thead><tbody></tbody></table></section>
+
+
+<section>
+  <h2>Approval</h2>
+  <p><strong>Approved at</strong> 2026-12-31T12:00:00Z</p><p><strong>Note:</strong> Reviewed installer</p>
+</section>
+
+<footer>A PASS means vet found no known problems. It does not prove the software is safe.</footer>
+</main>
+</body>
+</html>

@@ -39,6 +39,7 @@ from functools import partial
 from pathlib import Path
 
 from vet import VET_VERSION
+from vet.core.approval import load_hash_decisions
 from vet.core.config import Config
 from vet.core.errors import LockfileError
 from vet.core.models import (
@@ -55,7 +56,7 @@ from vet.core.models import (
     Verdict,
     utc_now,
 )
-from vet.core.risk import evaluate
+from vet.core.risk import DEFAULT_POLICY, RiskPolicy, evaluate, resolve_coverage
 from vet.intake.archive import (
     ArchiveLimitError,
     ArchiveUnsafeError,
@@ -96,11 +97,13 @@ class ScanEngine:
         *,
         trust: TrustManager | None = None,
         clock: Callable[[], datetime] = utc_now,
+        policy: RiskPolicy = DEFAULT_POLICY,
     ) -> None:
         self.config = config
         self.db = db
         self._trust = trust
         self._clock = clock
+        self._policy = policy
 
     # ------------------------------------------------------------------ public
     def scan_path(
@@ -114,6 +117,7 @@ class ScanEngine:
         refresh_lookups: bool = False,
         upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
+        profile: str = "default",
     ) -> Report:
         """Scan a local file read-only (never copied, moved or executed unless snapshot).
 
@@ -152,6 +156,7 @@ class ScanEngine:
             refresh_lookups=refresh_lookups,
             upload_to_virustotal=upload_to_virustotal,
             cancel_event=cancel_event,
+            profile=profile,
         )
 
     def scan_artifact(
@@ -162,6 +167,7 @@ class ScanEngine:
         refresh_lookups: bool = False,
         upload_to_virustotal: bool = False,
         cancel_event: threading.Event | None = None,
+        profile: str = "default",
     ) -> Report:
         """Run the selected plugins on an artifact, evaluate it and persist the report."""
         if (
@@ -210,7 +216,7 @@ class ScanEngine:
                         providers,
                         cleared,
                     )
-        report = self._scan_with_plugins(artifact, plugins, cancel_event)
+        report = self._scan_with_plugins(artifact, plugins, cancel_event, profile=profile)
         self.db.save_report(report)
         logger.info(
             "scan stored id=%s verdict=%s complete=%s findings=%d children=%d",
@@ -228,6 +234,8 @@ class ScanEngine:
         artifact: Artifact,
         base_plugins: list[ScannerPlugin],
         cancel_event: threading.Event | None = None,
+        *,
+        profile: str = "default",
     ) -> Report:
         """Scan one artifact with the given explicit plugin list (no persistence)."""
         effective: list[ScannerPlugin] = list(base_plugins)
@@ -279,7 +287,7 @@ class ScanEngine:
                     break
                 if isinstance(plugin, ArchivePlugin):
                     run, plugin_findings, plugin_children = self._run_archive_plugin(
-                        plugin, artifact, base_plugins, cancel_event
+                        plugin, artifact, base_plugins, cancel_event, profile=profile
                     )
                     runs.append(run)
                     findings.extend(plugin_findings)
@@ -306,16 +314,32 @@ class ScanEngine:
         if integrity_failure is None:
             enriched = self._enrich_artifact_signature(artifact, findings)
 
-        decision = evaluate(findings)
+        coverage = resolve_coverage(
+            profile,
+            [plugin.metadata.name for plugin in effective],
+            policy=self._policy,
+            required_override=self.config.risk.required_plugins,
+        )
+        decisions = load_hash_decisions(self.db, sha256=artifact.sha256)
+        decision = evaluate(
+            findings,
+            policy=self._policy,
+            coverage=coverage,
+            decisions=decisions,
+            sha256=artifact.sha256,
+        )
         now = self._clock()
         if integrity_failure is None:
             logger.info(
                 "verdict evaluated artifact=%s sha256=%s verdict=%s complete=%s "
-                "findings=%d children=%d reasons=%s",
+                "coverage=%s score=%d policy=%s findings=%d children=%d reasons=%s",
                 artifact.name,
                 artifact.sha256,
                 decision.verdict.value,
                 decision.complete,
+                coverage.status.value,
+                decision.score,
+                decision.policy_version,
                 len(findings),
                 len(children),
                 list(decision.reasons),
@@ -332,6 +356,11 @@ class ScanEngine:
             plugins=tuple(runs),
             children=tuple(children),
             report_schema_version=REPORT_SCHEMA_VERSION,
+            policy_version=decision.policy_version,
+            score=decision.score,
+            score_breakdown=decision.score_breakdown,
+            coverage=coverage,
+            allow_block=decision.allow_block,
         )
 
     # -------------------------------------------------------------- TOCTOU
@@ -835,11 +864,15 @@ class ScanEngine:
         artifact: Artifact,
         base_plugins: list[ScannerPlugin],
         cancel_event: threading.Event | None = None,
+        *,
+        profile: str = "default",
     ) -> tuple[PluginRun, list[Finding], list[Report]]:
         meta = plugin.metadata
         started = time.perf_counter()
         try:
-            findings, children = self._handle_archive(artifact, base_plugins, cancel_event)
+            findings, children = self._handle_archive(
+                artifact, base_plugins, cancel_event, profile=profile
+            )
         except Exception as exc:  # fail closed if archive coordination breaks
             logger.exception("archive handling raised an exception")
             findings = [
@@ -867,6 +900,8 @@ class ScanEngine:
         artifact: Artifact,
         base_plugins: list[ScannerPlugin],
         cancel_event: threading.Event | None = None,
+        *,
+        profile: str = "default",
     ) -> tuple[list[Finding], list[Report]]:
         limits = self.config.archive
         if cancel_event is not None and cancel_event.is_set():
@@ -1081,7 +1116,7 @@ class ScanEngine:
             )
             try:
                 child_report = self._scan_with_plugins(
-                    child_artifact, base_plugins, cancel_event
+                    child_artifact, base_plugins, cancel_event, profile=profile
                 )
             except Exception as exc:
                 logger.exception(

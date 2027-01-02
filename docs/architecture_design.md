@@ -5,14 +5,16 @@
 > put together, how the parts depend on each other, and how each function is
 > implemented at the current baseline.
 >
-> **Baseline.** `vet 0.1.0`, 2026-12-29. Phases 0-3 of the revised plan are
-> implemented; Phase 3's two-engine EICAR gate is blocked on human approval of
-> the ClamAV/YARA weak `sha256-pin` entries, and the optional `guarddog` binary
-> is not yet pinned. Phase 4's nine advanced static-analysis plugins, worker
-> adapters, YARA/Semgrep rulesets and fixtures are implemented and covered by
-> offline tests, but none of those nine external tools is pinned in
-> `tools.lock` yet, so each fails closed as pending until a human pins and
-> approves it. Runtime/dev/GUI/build dependencies are hash-pinned in
+> **Baseline.** `vet 0.1.0`, 2027-01-01. Phases 0-5 of the revised plan are
+> implemented. Phase 3's two-engine EICAR gate is still blocked on human
+> approval of the ClamAV/YARA weak `sha256-pin` entries, and the optional
+> `guarddog` binary is not yet pinned. Phase 4's nine advanced static-analysis
+> plugins, worker adapters, YARA/Semgrep rulesets and fixtures are implemented
+> and covered by offline tests, but none of those nine external tools is pinned
+> in `tools.lock` yet, so each fails closed as pending until a human pins and
+> approves it. Phase 5's deterministic weighted risk policy, coverage guard,
+> hash allow/block lists and report schema v3 are implemented and tested.
+> Runtime/dev/GUI/build dependencies are hash-pinned in
 > `requirements.lock`, and quarantine plus SQLite state/database files are
 > owner-only permission-hardened on every open. Later phases and unbuilt parts
 > are marked **Partial** or **Planned**.
@@ -65,7 +67,8 @@ registered plugins and execution classes, the external worker boundary and
 safe archive recursion, TOCTOU re-hashing/snapshots, package and repository
 intake, generalized `tools.lock` methods and the trusted Defender/pending
 ClamAV/YARA entries, opt-in VirusTotal upload and confidential mode, lookup
-refresh, report schema v2, CLI/GUI command and option changes,
+refresh, report schema v3 (weighted risk policy, coverage guard, hash
+allow/block lists, policy versioning), CLI/GUI command and option changes,
 `requirements.lock` installation, SQLite/quarantine permission hardening, and
 the Phase 4 binary/source/dependency/SBOM adapters, YARA/Semgrep rule manifests
 and fixtures (with all nine Phase 4 tools still unpinned/pending).
@@ -127,7 +130,7 @@ proof of benign behavior.
 
 | Invariant | How the implementation enforces it | Primary locations | Caveat |
 | --- | --- | --- | --- |
-| **Fail closed** | Plugin exceptions, empty results, untrusted tools, missing/invalid rule manifests, extra-tool failures, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. Unsupported inputs are either an explicit neutral complete not-applicable result (`applicable=False`) or `INCOMPLETE`, never a clean detection result. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | Some missing checks are not yet *required*; see the coverage gap in §2.4. |
+| **Fail closed** | Plugin exceptions, empty results, untrusted tools, missing/invalid rule manifests, extra-tool failures, worker crashes/timeouts/overflow, archive extraction failures and lookup errors all become `INCOMPLETE` findings, never clean results. Unsupported inputs are either an explicit neutral complete not-applicable result (`applicable=False`) or `INCOMPLETE`, never a clean detection result. | `core/pipeline.py`, `scanners/worker.py`, `core/risk.py`, `scanners/*.py` | The required-check profiles in §2.4 define which checks must be selected for full coverage; additional checks remain opt-in. |
 | **Never execute or install artifacts; upload only on explicit opt-in** | Artifacts are opened read-only, classified from magic bytes, hashed and, for archives, unpacked as data. No code path executes a target or installer. Phase 4 source scanners (`semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`) run only on package/repository artifacts extracted as data into temporary source trees; vet never invokes package managers, build scripts, install hooks or project tests. VirusTotal is a hash-only `GET /files/{sha256}` unless the current scan explicitly opts in with `--upload-to-virustotal` or the GUI **Upload missing files to VirusTotal** checkbox (default off; no config key enables it). Even then only a confirmed 404 (`NotFoundError` for the exact SHA-256) of a non-confidential local file triggers an upload, after the exact file handle being sent is re-hashed and re-checked; MalwareBazaar and every other lookup remain hash/metadata-only. | `intake/local.py`, `intake/archive.py`, `scanners/virustotal.py`, `scanners/external.py`, `core/pipeline.py`, `core/workflow.py`, `trust/signatures.py` | The opt-in is a deliberate, documented exception to the earlier absolute no-upload rule. Uploaded bytes join VirusTotal's dataset; confidential scans never upload; upload failures are INCOMPLETE and never cached (see §6.6, §9.2, TCB). External tools inspect files via the worker; detached verifiers are subprocesses that read the artifact as data. Phase 4 capability/string/format/source/SBOM findings are heuristic evidence, gitleaks output is redacted, and all nine Phase 4 tools remain unpinned/pending. |
 | **Core owns the verdict and storage** | Only `ScanEngine` builds `Report` and calls `Database.save_report`; only `evaluate()` decides the verdict. Plugins return `list[Finding]` and at most receive an `Artifact` plus a namespaced `PluginCache`. | `core/pipeline.py`, `core/risk.py`, `storage/db.py`, `scanners/base.py` | Built-in plugins are first-party code and part of the TCB; third-party in-process plugin loading is disabled in code. |
 | **Trust is explicit, never popularity** | Tools are trusted only when every `tools.lock` check passes. Human expectations come from CLI flags or a YAML manifest and are recorded with their source. A release-page URL is evidence only and is never fetched or treated as proof. | `trust/lockfile.py`, `trust/verifier.py`, `intake/expectations.py`, `scanners/artifact.py` | `tools.lock`, config and local state are trusted configuration; a same-user attacker can edit them (see §9). |
@@ -146,92 +149,84 @@ The data model in `src/vet/core/models.py` uses frozen dataclasses and
 - `Verdict`: `PASS`, `REVIEW` or `REJECT`.
 
 `Finding.__post_init__` coerces `severity` and `status` to valid enum values
-(an unknown literal raises rather than silently bypassing the rules) and
-deep-copies `details` so a plugin cannot mutate a finding after returning it.
-The pipeline deep-copies plugin findings again at the boundary.
+(an unknown literal raises rather than silently bypassing the rules),
+deep-copies `details` so a plugin cannot mutate a finding after returning it,
+populates `rule_id` from `details["rule_id"]` / `details["rule"]`, and derives
+a stable 16-hex-character `fingerprint` from `(check, rule_id, severity,
+status, title)` (excluding evidence/details so allowlist entries survive
+volatile paths and timestamps). The pipeline deep-copies plugin findings again
+at the boundary.
 
-`evaluate(findings)` in `src/vet/core/risk.py` is deliberately small and
-deterministic:
+`evaluate(findings, *, policy=DEFAULT_POLICY, coverage=None, decisions=None,
+sha256=None)` in `src/vet/core/risk.py` is a pure function of sorted findings,
+coverage, policy and non-expired hash decisions:
 
-```python
-if not findings:
-    return REVIEW, complete=False
+1. Sort findings by `(check, severity.rank, status, rule_id, fingerprint,
+   title, evidence)` so verdict, score and reasons never depend on plugin
+   iteration order or wall-clock time.
+2. Apply hard rules first: a SHA-256 blocklist hit or any HIGH/CRITICAL
+   finding (including a mandatory-signature failure) yields `REJECT`.
+3. Apply scoped allowlist suppressions only to COMPLETE LOW/MEDIUM non-signature
+   findings for the exact SHA-256; suppressed findings contribute zero score
+   and produce `SUPPRESSED:` reasons. Allowlisting never overrides REJECT,
+   incomplete checks, signature failures or blocklist hits.
+4. Compute the deterministic weighted score from unsuppressed COMPLETE
+   findings (`info 0`, `low 1`, `medium 5`, `high 20`, `critical 50`, cap 100)
+   under the frozen `RiskPolicy` (`policy_version = 1.0`; custom weights or
+   thresholds bump the version deterministically). Every contribution is
+   recorded in `score_breakdown`.
+5. Cap at `REVIEW` if any check is INCOMPLETE or `coverage=partial`; otherwise
+   `REJECT` from a hard rule wins, `REVIEW` for a positive score, `PASS` for
+   zero score with full coverage.
 
-incomplete = [f for f in findings if f.status == INCOMPLETE]
-rejecting = [f for f in findings if f.severity in {HIGH, CRITICAL}]
-review_worthy = [
-    f for f in findings
-    if f.severity in {LOW, MEDIUM} and f.status == COMPLETE
-]
-complete = not incomplete
+Consequences:
 
-if rejecting:
-    verdict = REJECT
-elif review_worthy:
-    verdict = REVIEW
-elif incomplete:
-    verdict = REVIEW
-else:
-    verdict = PASS
-```
+- **HIGH/CRITICAL findings reject even when marked INCOMPLETE** (`complete=False`).
+- **An empty findings list is REVIEW and incomplete**, never PASS; a plugin
+  must return at least one finding.
+- **PASS requires full coverage, all findings COMPLETE, and no unsuppressed
+  finding above informational severity.**
+- **A diagnostic subset (`--plugin` omitting a required check) is
+  `coverage=partial`, capped at `REVIEW`, and refused by `vet approve` even
+  with `--force`.**
 
-The consequences are worth stating explicitly:
-
-- **HIGH/CRITICAL findings reject even when marked INCOMPLETE.** The verdict
-  is `REJECT` and `complete` is `False`.
-- **Only COMPLETE LOW/MEDIUM findings trigger the “review-worthy” branch.**
-  An INCOMPLETE LOW/MEDIUM finding still forces `REVIEW` through the
-  `incomplete` branch and makes `complete=False`.
-- **An empty findings list is REVIEW and incomplete**, never PASS. This is
-  why a plugin must return at least one finding.
-- **PASS requires at least one finding, all findings COMPLETE, and only
-  informational severity.**
-
-Reasons are generated in a fixed order: `REJECT:` for each rejecting
-finding, then `Also noted:` for review-worthy findings when the verdict is
-REJECT; `REVIEW:` for review-worthy findings when there is no reject; and
-`INCOMPLETE:` appended for every incomplete finding. The PASS reason is:
+Reasons are generated in a fixed order: `BLOCKLIST:` / `REJECT:` (including
+mandatory-signature failures), `Also noted:`, `REVIEW:`, `INCOMPLETE:`,
+`SUPPRESSED:`, `COVERAGE:` (`coverage=full|partial`) and `SCORE:`. The PASS
+reason is:
 
 > `No findings above informational severity, and every required check completed.`
 
-| Finding mix | Verdict | `complete` |
+| Finding mix / coverage | Verdict | `complete` |
 | --- | --- | --- |
-| `INFO COMPLETE` only (for example, a clean VirusTotal result or `dummy`) | PASS | `True` |
-| `LOW/MEDIUM COMPLETE` only | REVIEW | `True` |
+| `INFO COMPLETE` only, full coverage (for example, clean VirusTotal result) | PASS | `True` |
+| `INFO COMPLETE` only, `coverage=partial` (`--plugin dummy` by default) | REVIEW | `True` |
+| Unsuppressed `LOW/MEDIUM COMPLETE` only | REVIEW | `True` |
+| Suppressed `LOW/MEDIUM COMPLETE`, zero score, full coverage | PASS | `True` |
 | `LOW/MEDIUM INCOMPLETE` only | REVIEW | `False` |
-| `HIGH/CRITICAL COMPLETE` | REJECT | `True` |
-| `HIGH/CRITICAL INCOMPLETE` | REJECT | `False` |
-| `HIGH/CRITICAL` plus any `INCOMPLETE` | REJECT | `False` |
+| `HIGH/CRITICAL COMPLETE` or `INCOMPLETE` or blocklist hit | REJECT | `True` / `False` |
 | no findings at all | REVIEW | `False` |
 
-### 2.4 Current coverage gap (important)
+### 2.4 Required-check profiles and coverage guard
 
-The requirement plan (§1 and Phase 5) calls for a **required plugin set** and
-a coverage guard: diagnostic subset scans should be `coverage=partial`, capped
-at `REVIEW`, and not approval-eligible. That is **not implemented** in the
-current baseline.
+`RiskPolicy.required_check_profiles` lists the required plugins per scan
+profile: `default` = `("virustotal",)` (matching `default_plugin_names()`),
+`package` = `PACKAGE_PLUGIN_NAMES`, `repo` = `REPO_PLUGIN_NAMES`. Config
+`risk.required_plugins` overrides the profile (`null` = use profile, `[]` =
+disable the guard, non-empty list = explicit required set). `ScanEngine`
+computes `CoverageInfo` from the effective plugin list and stores it in the
+report alongside `policy_version`, `score` and `score_breakdown`; `record_approval`
+refuses `coverage=partial` reports.
 
-- `Report` has no `coverage`, `policy_version` or `score` field.
-- `ScanEngine` does not compute a required set of plugins. `vet package` and
-  `vet repo` use recommended opt-in profiles (`PACKAGE_PLUGIN_NAMES`,
-  `REPO_PLUGIN_NAMES`), but they are still advisory selections, not a
-  policy-enforced coverage guard.
-- The only `default_enabled=True` plugin is still `virustotal`; all Phase 3
-  local engines, reputation lookups and package/repository plugins are
-  `default_enabled=False` and selected explicitly or by the recommended
-  profiles.
-- A clean VirusTotal record is an `INFO COMPLETE` finding and therefore
-  produces `PASS` today. `vet scan file --plugin dummy` also produces `PASS`
-  because the dummy check returns `INFO COMPLETE`. A confidential scan, in
-  contrast, never passes because each skipped external lookup is recorded as
-  INCOMPLETE.
-
-So the current PASS sentence should be read as **“all checks that ran
-completed and reported nothing above informational severity”**, not “every
-check we would want ran”. A missing VirusTotal API key, disabled lookup,
-network error or missing record is `LOW INCOMPLETE` and therefore `REVIEW`;
-that is the main default path that fails closed. The coverage guard and
-weighted policy are tracked in §11.
+The only `default_enabled=True` plugin is still `virustotal`; Phase 3 local
+engines, reputation lookups and package/repository plugins are opt-in
+(`default_enabled=False`) or part of the recommended package/repo profiles.
+A clean VirusTotal record is an `INFO COMPLETE` finding and produces `PASS` on
+the default profile; `vet scan file --plugin dummy` is a diagnostic subset and
+is capped at `REVIEW` unless `dummy` is explicitly made required in config. A
+confidential scan never passes because each skipped external lookup is
+recorded as INCOMPLETE. A missing VirusTotal API key, disabled lookup, network
+error or missing record is `LOW INCOMPLETE` and therefore `REVIEW`.
 
 ## 3. System context and trust boundaries
 
@@ -370,7 +365,7 @@ dependency leak.
 | `src/vet/scanners/worker.py` | External tool process boundary and JSON protocol (worker module dispatches to `external.ADAPTERS`; requests may carry verified `tool` and `tools` paths). | `execute_worker`, `worker_environment`, `_parse_response`, `main` |
 | `src/vet/trust/lockfile.py`, `models.py`, `verifier.py` | Parse/validate `tools.lock`; pin and verification records; single tool-verification path. | `load_lockfile`, `ToolPin`, `TrustManager.verify`, `verify_all` |
 | `src/vet/trust/authenticode.py`, `signatures.py` | Windows Authenticode inspector; GPG/minisign/cosign detached verification. | `inspect_pe_windows`, `verify_detached_signature` |
-| `src/vet/storage/db.py` | SQLite schema v2, idempotent migration, repositories, cache (including result-only refresh), plugin cache handle, state/DB permission hardening on every initialize. | `Database`, `Database.initialize`, `_secure_permissions`, `Database.cache_clear_results`, `SqlitePluginCache` |
+| `src/vet/storage/db.py` | SQLite schema v3 (idempotent v1/v2 -> v3 migration), repositories, hash allow/block tables, cache (including result-only refresh), plugin cache handle, state/DB permission hardening on every initialize. | `Database`, `Database.initialize`, `_secure_permissions`, `Database.cache_clear_results`, `SqlitePluginCache` |
 | `src/vet/reporting/serialize.py`, `terminal.py`, `html_report.py` | Schema-v2 JSON, Rich terminal output, self-contained HTML. | `report_to_dict`, `report_to_json`, `render_terminal`, `render_html` |
 
 ### 4.3 Composition and dependency injection
@@ -779,10 +774,12 @@ which calls the shared `core.approval.record_approval`. The GUI never writes
 SQLite directly, never approves automatically and never executes the
 artifact.
 
-Current GUI limits: coverage and score breakdown are not shown because the
-core does not compute those Phase 5 fields yet. The GUI scans local files in
-place (CLI `--snapshot`) and does not offer `vet download` or a manifest
-picker; package/repo inputs cover the normal fields and options named above.
+The GUI shows the Phase 5 coverage status/profile, `policy_version`, score
+breakdown and allow/block decisions, and disables the approval button for
+`coverage=partial` scans (the shared approval service refuses them too). It
+scans local files in place (CLI `--snapshot`) and does not offer `vet download`
+or a manifest picker; package/repo inputs cover the normal fields and options
+named above.
 
 ## 6. Subsystem implementation
 
@@ -799,8 +796,8 @@ then a YAML file, then environment overrides:
 - unknown sections/keys and type or range errors raise `ConfigError`;
 - `Config` is frozen; `Config.redacted()` masks `api_key` as `***`.
 
-There are 26 YAML config sections (the `Config` dataclass also carries the
-internal resolved `source_path`, for 27 dataclass fields total):
+There are 27 YAML config sections (the `Config` dataclass also carries the
+internal resolved `source_path`, for 28 dataclass fields total):
 
 | Section | Fields (defaults) |
 | --- | --- |
@@ -828,6 +825,7 @@ internal resolved `source_path`, for 27 dataclass fields total):
 | `package` | `pypi_base_url` (`https://pypi.org/pypi`), `npm_base_url` (`https://registry.npmjs.org`), `timeout_seconds` (30.0), `cache_ttl_seconds` (300), `max_metadata_bytes` (8388608) |
 | `repo` | `github_api_base_url` (`https://api.github.com`), `codeload_base_url` (`https://codeload.github.com`), `token` (`""`), `timeout_seconds` (30.0), `cache_ttl_seconds` (300) |
 | `guarddog` | `timeout_seconds` (180.0) |
+| `risk` | `required_plugins` (`null` = policy profile, `[]` = no coverage guard, or explicit plugin list) |
 | `privacy` | `default_confidential` (`false`) |
 | `tools` | `lockfile` (`tools.lock`), `powershell` (`powershell.exe`), `inspect_timeout_seconds` (30.0) |
 
@@ -1071,10 +1069,12 @@ unavailable: ...",))`.
 ### 6.4 Risk engine
 
 `evaluate` is the only verdict authority; its logic and reason format are
-shown in §2.3. It is pure, has no I/O, and uses only the immutable findings
-it is given. There is no numeric risk score, no weighted policy, no
-allowlist/blocklist, no `rule_id`/`fingerprint` and no coverage field in the
-current baseline; those remain Phase 5 work.
+shown in §2.3–§2.4. It is pure, has no I/O, and uses only the immutable
+findings, `RiskPolicy`, `CoverageInfo` and non-expired `HashDecisionSet` it is
+given. It computes the capped weighted score and per-finding breakdown,
+records `rule_id`/`fingerprint` and every applied allowlist suppression, and
+enforces the coverage cap. The pipeline loads hash decisions from SQLite and
+computes coverage from the effective plugin list before calling `evaluate`.
 
 ### 6.5 Artifact provenance plugin (implemented)
 
@@ -1793,11 +1793,12 @@ Cross-cutting CLI behavior:
   shows verdict badge/title/details/reasons, “Open HTML report”, “Copy
   SHA-256”, “Approve…”, “Choose another file.”, notices, package/repository
   subject rows, signature, archive children, tool rows, file details
-  (including extension mismatch), the latest approval line and the “Checks
+  (including extension mismatch), the Phase 5 risk policy/coverage/score
+  breakdown/allow-block card, the latest approval line and the “Checks
   (N)” list. The approval dialog validates note/confirmation, only offers
-  force for REJECT and calls the injected service’s shared approval method.
-- **Current boundaries:** coverage and score are not displayed (not computed
-  by the core until Phase 5); no download or `--snapshot` UI. Cancel checks
+  force for REJECT and calls the injected service’s shared approval method;
+  the approve button is disabled for `coverage=partial` reports.
+- **Current boundaries:** no download or `--snapshot` UI. Cancel checks
   between plugins/archive children and terminates a running worker process
   tree; a cancelled scan is INCOMPLETE. `tkinterdnd2` absence degrades to
   Browse only (covered by tests and launcher tests); Tk failure is reported
@@ -1838,19 +1839,20 @@ Other model details:
 - Timestamps are UTC, truncated to whole seconds; JSON uses trailing `Z`.
   Loading accepts ISO-8601 with `Z` or offset.
 
-### 7.2 Report JSON shape (schema v2)
+### 7.2 Report JSON shape (schema v3)
 
 Abbreviated example:
 
 ```json
 {
-  "report_schema_version": 2,
+  "report_schema_version": 3,
   "scan_id": "20261225-101500-a1b2c3",
   "created_at": "2026-12-25T10:15:00Z",
   "vet_version": "0.1.0",
   "verdict": "REVIEW",
   "complete": false,
-  "reasons": ["INCOMPLETE: virustotal did not produce a complete result: ..."],
+  "reasons": ["INCOMPLETE: virustotal did not produce a complete result: ...",
+              "COVERAGE: coverage=full; ...", "SCORE: 0/100 (policy 1.0) ..."],
   "artifact": {
     "path": "...", "name": "example.exe", "size_bytes": 123,
     "sha256": "...", "sha1": "...", "md5": "...",
@@ -1861,22 +1863,39 @@ Abbreviated example:
     "expectation": {"expected_sha256": "...", "expectation_source": "cli"},
     "signature": null,
     "subject_kind": "file", "parent_sha256": null,
-    "container_path": null, "depth": 0
+    "container_path": null, "depth": 0,
+    "package": null, "repository": null
   },
   "findings": [
     {"check": "virustotal", "severity": "low", "status": "incomplete",
-     "title": "...", "evidence": "...", "details": {}}
+     "title": "...", "evidence": "...", "details": {},
+     "rule_id": "", "fingerprint": "3e44640a3d675cc2"}
   ],
   "plugins": [{"name": "virustotal", "version": "1.0.0", "duration_ms": 12, "kind": "reputation"}],
   "children": [],
+  "policy_version": "1.0",
+  "score": 0,
+  "score_breakdown": {
+    "policy_version": "1.0", "score": 0, "max_score": 100, "capped": false,
+    "contributions": [{"check": "virustotal", "severity": "low", "weight": 0,
+                       "rule_id": "", "fingerprint": "3e44640a3d675cc2",
+                       "suppressed": false, "reason": "incomplete finding"}]
+  },
+  "coverage": {
+    "status": "full", "profile": "default",
+    "required_plugins": ["virustotal"], "selected_plugins": ["virustotal"],
+    "missing_plugins": [], "reason": "..."
+  },
+  "allow_block": {"blocklist_hit": null, "suppressions": []},
   "approval": null
 }
 ```
 
 The CLI JSON export adds `approval` at the top level; `Report.to_dict()`
-alone does not include it. `policy_version`, `coverage`, `score`,
-`score_breakdown`, allow/block hits and `rule_id`/`fingerprint` are **not
-present** in the current schema; they are planned Phase 5 additions.
+alone does not include it. Legacy v1/v2 reports keep their original
+`report_schema_version` when loaded and migrate forward in SQLite without
+fabricating Phase 5 fields; golden JSON/HTML fixtures live under
+`tests/fixtures/golden/`.
 
 ### 7.3 SQLite mapping and transaction boundaries
 
@@ -1887,6 +1906,11 @@ present** in the current schema; they are planned Phase 5 additions.
   for history and lookup.
 - `children_json` stores complete child `Report` objects (including their
   findings/plugins/children); only the root `scan_id` appears in `scans`.
+- Phase 5 columns on `scans` hold `policy_version`, `score`,
+  `score_breakdown_json`, `coverage_json`, `allow_block_json` and
+  `report_schema_version` (nullable for legacy rows, interpreted as 2);
+  `findings` adds `rule_id` and `fingerprint`. `blocklist` and `allowlist`
+  tables hold SHA-256-keyed human decisions (expiry stored as UTC ISO-8601).
 - `approvals` are independent rows; `scan_id` is informational linkage to
   the scan that was latest when the approval was recorded; there is no
   foreign-key cascade from approvals to scans.
@@ -1895,8 +1919,9 @@ present** in the current schema; they are planned Phase 5 additions.
 - The plugin cache is the only path by which plugin code can touch storage;
   it is scoped to one provider name and only reads/writes expiring cache
   entries. Plugins never receive `Database`.
-- Migrations are idempotent column additions and a version update. There is
-  no `schema_migrations` table and no down-migration.
+- Migrations are idempotent column/table additions and a version update
+  (v1 -> v2 -> v3). There is no `schema_migrations` table and no
+  down-migration.
 
 ### 7.4 On-disk layout and retention
 
@@ -1910,7 +1935,7 @@ current working directory.
   tools.lock                          pinned tool trust file
   requirements.lock                   hash-pinned Python dependencies (CPython 3.12/Windows)
   .vet/
-    vet.db                            SQLite schema v2 (owner-only ACL/mode)
+    vet.db                            SQLite schema v3 (owner-only ACL/mode)
     logs/vet.log                      rotating log (1,000,000 bytes x 3 backups)
     reports/<scan_id>.html            HTML exports written by the GUI
   quarantine/
@@ -2053,12 +2078,12 @@ is never evidence.
 | Release page and expectations are human input | URL shape validated, never fetched; checksum/signature expectations come from CLI/manifest | Wrong or malicious expectations can produce false assurance/REJECT | Clearly labeled in UI/reports; no “official domain” inference |
 | Dependencies are hash-pinned but not attested; verifier binaries are unpinned | `requirements.lock` pins runtime/dev/GUI/build-backend versions and hashes (CPython 3.12/Windows, installed with `--require-hashes`); `pyproject.toml` stays version-ranged; CPython build/wheel provenance and the mutable `.venv` are not attested; detached verifiers (`gpg`/`minisign`/`cosign`) remain unpinned | A compromised interpreter/wheel or same-user `.venv`/verifier change defeats the pins; another Python/platform needs a reviewed lock regeneration | Review lock updates deliberately; record interpreter build / consider attested artifacts; pin detached verifiers and route them through the worker |
 | Approvals are unauthenticated and mutable by the local user | Append-only CLI rows, exact SHA-256, required note, REJECT needs `--force`, verdict unchanged, latest attached at render time; DB files and dedicated state dirs are owner-only hardened, but same-user edits remain possible | A same-user writer can insert/alter approvals or DB rows; re-rendering old reports shows newer approval | No signatures/auth on approvals; plan Phase 7 backup/restore and standalone permission audit |
-| Coverage and weighted policy are absent | `evaluate` uses hard severity/status rules; no required-plugin set, `coverage`, score, allow/blocklists | `--plugin dummy` or a clean VT-only check can yield PASS; no partial-coverage state | Phase 5; until then read PASS as “checks that ran” |
-| Extension mismatch is display-only | Stored in `FileTypeInfo`, rendered in terminal/HTML/GUI, not turned into a Finding | A renamed executable can show PASS if the checks that ran found nothing | Make it a finding in a later policy/Phase 5 change if desired |
-| GUI has no coverage/score breakdown, download or snapshot UI | Shared workflow and approval service, options, package/repo inputs, progress/cancel, pending notices, subject/signature/tool/archive display and explicit approval dialog are implemented | Not a full policy console; coverage/score fields do not exist in the core until Phase 5 | Remaining plan §6.1 item: coverage/score display |
+| Coverage reflects the configured required-check profile, not all possible checks | `RiskPolicy.required_check_profiles` (`default` = virustotal; package/repo = recommended profiles), `risk.required_plugins` override, `coverage=partial` cap and approval refusal | A profile that requires only `virustotal` can still yield PASS without local engines if VirusTotal is clean; diagnostic subsets are capped at REVIEW | Raise `risk.required_plugins` to demand more checks; read PASS as “required checks that ran found no known problems” |
+| Extension mismatch is display-only | Stored in `FileTypeInfo`, rendered in terminal/HTML/GUI, not turned into a Finding | A renamed executable can show PASS if the checks that ran found nothing | Make it a finding in a later policy change if desired |
+| GUI has no download or snapshot UI | Shared workflow and approval service, options, package/repo inputs, progress/cancel, pending notices, subject/signature/tool/archive display, explicit approval dialog and Phase 5 coverage/policy/score/allow-block display are implemented | Not a full policy console or downloads monitor | Remaining plan §7 automation items |
 | Phase 3 engine pins await human approval and guarddog is unpinned | Real Defender (trusted), ClamAV and YARA (weak `sha256-pin`, pending) adapters exist; guarddog adapter exists but no binary/pin; YARA rules pinned by manifest | Defender catches EICAR and clean fixtures pass; ClamAV/YARA cannot contribute to PASS until a human approves their pins; guarddog fails closed; YARA signature-base has no EICAR rule | Approve ClamAV/YARA pins via the runbook, re-run `tests/integration/test_real_engines.py` (two-engine gate = Defender + ClamAV), pin guarddog separately |
 | Phase 4 adapters/rules exist but all nine external tools are unpinned; heuristic evidence limits | `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype` plugins/adapters, config sections, source extraction/SBOM validation, YARA (10 files incl. 4 project-local) and Semgrep (4 project-local) manifests and positive/negative fixtures are implemented and covered by offline fake-worker/rules tests. No Phase 4 binary is installed/pinned; all nine fail closed as pending (`REVIEW (incomplete)`), and no real Phase 4 engine integration tests exist yet. | Phase 4 analyses cannot contribute findings to a scan until each tool is pinned and human-approved; capability/string/format/source/SBOM results are heuristic evidence (capa capped at MEDIUM; FLOSS/DIE/gitleaks weak signals; gitleaks values redacted; Syft SBOM is evidence only); Grype depends on the separately verified `syft` tool; Semgrep/YARA rules are project-local/VET-reviewed configuration, not upstream-attested vulnerability intelligence | Pin/approve each Phase 4 tool through the re-pin runbook with human-reviewed evidence and add real-engine validation; refresh rule manifests via reviewed hash updates; never fabricate pins/approvals or treat heuristic findings as proof of safety |
-| Phase 4 source/SBOM processing scope | Source scanners run only on package/repository artifacts extracted safely into temporary trees (under archive limits); lockfiles/SBOMs only for osv_scanner/Grype where specified; no package managers/build scripts/tests are ever executed; SBOM JSON validation caps direct SBOM inputs at 16 MiB; temp trees/rules/reports are cleaned up in `finally` | Malicious source archives can still consume extraction CPU/disk up to archive limits, and external scanners may reach the network; findings reflect only the tools' static rules/databases and can miss issues or produce false positives | Accepted Phase 4 limitation; coverage/weighted policy remains Phase 5, OS sandbox remains future hardening |
+| Phase 4 source/SBOM processing scope | Source scanners run only on package/repository artifacts extracted safely into temporary trees (under archive limits); lockfiles/SBOMs only for osv_scanner/Grype where specified; no package managers/build scripts/tests are ever executed; SBOM JSON validation caps direct SBOM inputs at 16 MiB; temp trees/rules/reports are cleaned up in `finally` | Malicious source archives can still consume extraction CPU/disk up to archive limits, and external scanners may reach the network; findings reflect only the tools' static rules/databases and can miss issues or produce false positives | Accepted Phase 4 limitation; coverage/weighted policy is implemented in Phase 5, OS sandbox remains future hardening |
 
 ### 9.3 Non-goals and explicit constraints
 
@@ -2245,16 +2270,16 @@ each area to where it is realized and its actual status.
 | §3.1 Components | §4.1–§4.3 | **Implemented** | CLI, GUI, intake, pipeline, built-in plugins, external tools boundary, external services and artifacts all exist in the listed layers. |
 | §3.2 Plugin contract | §6.3, §6.5, §6.6, `scanners/base.py`, `registry.py` | **Implemented** | Deep-copied findings, forced enum values, empty→INCOMPLETE, exception→INCOMPLETE, no DB handle, namespaced cache, external adapters routed to worker with required+extra tool verification, third-party in-process loading disabled. `applicability` metadata exists but policy does not enforce it yet; Phase 4 adapters enforce applicability themselves and return neutral not-applicable findings. |
 | §3.3 External scanner worker | §6.8, `scanners/worker.py`, `scanners/external.py`, `scanners/engines.py`, `scanners/yara_rules.py`, `scanners/semgrep_rules.py` | **Implemented** boundary with 13 real adapters; **Partial** overall | Protocol, allowlisted environment, temp cwd, timeout, output cap, process-tree termination, cancellation, extra-tool injection and response validation are implemented and tested. Adapters: `defender` (trusted, EICAR tested), `clamav` and `yara` (pinned pending human approval; fake-worker and throwaway real-path verified), `guarddog` (adapter/fake tests, binary unpinned), and Phase 4 `capa`/`floss`/`die`/`semgrep`/`bandit`/`gitleaks`/`osv_scanner`/`syft`/`grype` (adapters/fake-worker + rules/SBOM tests, all nine tools unpinned/pending). YARA/Semgrep preflight verifies manifests/hashes/age; source extraction and SBOM validation are guarded. OS sandboxing is an explicit residual risk. |
-| §3.4 Data flow | §5.1–§5.5, §7.1 | **Implemented** with current coverage limits | The flow CLI/GUI → intake → pipeline → findings → evaluate → report → SQLite/rendering is the actual code path. The plan's “required plugin set, coverage, policy score” step is planned. |
+| §3.4 Data flow | §5.1–§5.5, §7.1 | **Implemented** with current tool-trust limits | The flow CLI/GUI → intake → pipeline → findings → coverage/hash decisions → evaluate → report → SQLite/rendering is the actual code path, including required-plugin coverage and deterministic weighted scoring. |
 | §4.1 Artifact and provenance | §7.1, `core/models.py`, `intake/expectations.py`, `intake/package.py`, `intake/repo.py`, `scanners/artifact.py` | **Implemented** with a model adaptation | `SourceInfo` and `ProvenanceExpectation` are separate typed objects on `Artifact` rather than one combined `Artifact.provenance`. Package and repository artifacts carry typed `PackageSubject`/`RepoSubject` metadata (registry/name/version/integrity/scripts or repo URL/commit/metadata gaps) with the downloaded archive as the inspected artifact. Signature records and archive member fields exist. |
-| §4.2 Report and findings | §7.1–§7.2, `core/models.py` | **Partial** | Implemented: `report_schema_version`, `Report.children`, `PluginRun` tool/signature/exit/timeout/worker/sandbox fields (Defender/ClamAV populate `signature_db_version`), package/repository subject sections in terminal/JSON/HTML/GUI. Not implemented: `policy_version`, `coverage`, `score`, `score_breakdown`, `allowlist_hits`, `blocklist_hits`, `Finding.rule_id`, `Finding.fingerprint`. |
-| §4.3 New tables | §6.10, `storage/db.py` | **Partial** | Present: `schema_meta`, `scans` (with `children_json`), `findings`, `approvals`, `reputation_cache`, `tool_verifications`, `kv`. Not present: `hash_decisions`, `rescan_jobs`, `rescan_runs`, `archive_children`, `schema_migrations`. `kv` has no product use yet. |
-| §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 2; SQLite migrates v1→v2 idempotently; old rows default `children_json='[]'` and `verification_method='authenticode'`. `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
-| §5 Phases | §11.2 | Mixed | Phases 0-3 delivered with the EICAR gate blocked on ClamAV/YARA human approval; Phase 4 adapters/rules/fixtures and offline tests delivered while all nine external tools remain unpinned/pending; later phases partial/planned. |
-| §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Partial** | Delivered: drag/drop + Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, shared local/package/repo workflow, plugin/confidential/archive options, progress/cancel, pending/unavailable notices, package/repo subject, signature, tool and archive-child display, explicit approval dialog using the shared service, launcher/fallback tests. Pending: coverage/score breakdown (Phase 5 core fields). |
+| §4.2 Report and findings | §7.1–§7.2, `core/models.py` | **Implemented** | `report_schema_version` (3), `Report.children`, `PluginRun` tool/signature/exit/timeout/worker/sandbox fields (Defender/ClamAV populate `signature_db_version`), `policy_version`, `coverage`, `score`, `score_breakdown`, `allow_block` (blocklist hit + suppressions), `Finding.rule_id`/`fingerprint`, and package/repository subject sections in terminal/JSON/HTML/GUI. |
+| §4.3 New tables | §6.10, `storage/db.py` | **Partial** | Present: `schema_meta`, `scans` (with `children_json` and Phase 5 policy/coverage/score columns), `findings` (with `rule_id`/`fingerprint`), `approvals`, `blocklist`, `allowlist`, `reputation_cache`, `tool_verifications`, `kv`. Not present: `rescan_jobs`, `rescan_runs`, `archive_children`, `schema_migrations`. `kv` has no product use yet. |
+| §4.4 Compatibility | §6.10, §7.2, `storage/db.py`, `trust/lockfile.py` | **Implemented** | Report JSON is versioned at schema 3; SQLite migrates v1→v2→v3 idempotently; legacy rows keep their original `report_schema_version` (2) and get defaults for new columns; `tools.lock` remains v1 with optional method fields readable backward-compatibly. |
+| §5 Phases | §11.2 | Mixed | Phases 0-5 delivered at the code/test level; Phase 3 two-engine EICAR gate remains blocked on ClamAV/YARA human approval and Phase 4's nine tools remain unpinned/pending; later automation phases partial/planned. |
+| §6.1 Desktop GUI | §5.7, §6.13, `gui/` | **Implemented** with documented boundaries | Delivered: drag/drop + Browse fallback, background scan, verdict/reasons/hash/checks, HTML report action, shared local/package/repo workflow, plugin/confidential/archive options, progress/cancel, pending/unavailable notices, package/repo subject, signature, tool and archive-child display, Phase 5 coverage/policy/score breakdown/allow-block display, explicit approval dialog using the shared service (disabled for `coverage=partial`), launcher/fallback tests. No download/snapshot UI or manifest picker. |
 | §6.2 Security and privacy | §3.3, §8, §9, `docs/trusted-computing-base.md` | **Partial** | Implemented: worker environment isolation, secret redaction, config redaction, shared quarantine/state/DB permission hardening (`core/permissions.py`, `Database.initialize()` re-hardens dedicated state dirs and DB files/sidecars; shared-dir DBs harden only DB files), HTML escaping, SSRF limitation documented, hash-only VT/MalwareBazaar lookups by default, explicit per-scan VT upload opt-in (re-hash exact handle, verified HTTPS upload URL, secrets/capability tokens never logged or cached, failures not cached), per-file/confidential config marker skipping all external lookups and refusing uploads, token redaction (VT/MalwareBazaar/GitHub), hash-pinned `requirements.lock` for runtime/dev/GUI/Hatchling on CPython 3.12/Windows, Phase 4 source-only extraction without executing code/build scripts/tests, gitleaks secret redaction, YARA/Semgrep ruleset manifests verified in core and worker, and extra-tool verification before worker launch. Pending: OS sandbox, Phase 4 nine tool pins/approvals, pinned worker/detached verifiers, interpreter/wheel attestation and backup/restore/standalone permission audit. |
-| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode, permission-hardening and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval and the two POSIX permission tests skipped on Windows; Tk tests skip when Tk cannot start. Phase 4 adapters/rules have offline fake-worker, manifest, fixture and SBOM tests; no real Phase 4 tool integration tests exist because all nine tools are unpinned. CI matrix and golden/deterministic score tests are pending. |
-| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Implemented / in sync** | README, TCB, runbook, tool records, this document and the Chinese guide now reflect Phases 0-4 at the adapter/rule level, opt-in VirusTotal upload, hash-pinned dependencies and state/DB permission hardening (2026-12-29). Pending approval/guarddog/Phase 4 tool-pin notes are explicit. |
+| §6.3 Testing strategy | §12, `tests/` | **Partial** | Fast unit tests use fakes, fixed clocks, synthetic fixtures and fake HTTP/worker runners; Windows Authenticode, permission-hardening and real-engine tests exist and skip off-platform, with ClamAV/YARA real tests skipping only while pins are pending human approval and the two POSIX permission tests skipped on Windows; Tk tests skip when Tk cannot start. Phase 4 adapters/rules have offline fake-worker, manifest, fixture and SBOM tests; no real Phase 4 tool integration tests exist because all nine tools are unpinned. Phase 5 deterministic-verdict, coverage, allow/block, schema migration and golden JSON/HTML report tests are implemented; the Windows/Linux CI matrix remains pending. |
+| §6.4 Documentation | This document, README, TCB, tool records, runbook, Chinese guide | **Implemented / in sync** | README, TCB, runbook, tool records, this document and the Chinese guide reflect Phases 0-5 at the adapter/rule/policy level, opt-in VirusTotal upload, hash-pinned dependencies and state/DB permission hardening (2027-01-01). Pending approval/guarddog/Phase 4 tool-pin notes are explicit. |
 | Phase 6.4 cross-cutting | §10, §12, §13 | **Implemented** for current code | New plugin/adapter/trust/report guidance and documentation sync rules are captured here. |
 
 ### 11.2 Phase status
@@ -2263,24 +2288,27 @@ each area to where it is realized and its actual status.
 | --- | --- | --- | --- |
 | Phase 0: Foundations | **Complete** | Package layout, Typer CLI, models, plugin interface, SQLite v2, config/logging, quarantine, dummy check, tests/Ruff baseline. | Exit tests met. |
 | Phase 1: Trust management and execution boundary | **Complete with documented residual** | Trusted/pending states, `tools.lock` v1, checklist, Defender pin, `tools list`/`verify`, built-in/external trust classes, worker subprocess, generalized methods (`authenticode`, `gpg`, `minisign`, `cosign`, weak `sha256-pin`), re-pin runbook, worker-boundary tests. | OS-level sandbox is not implemented and is recorded as a residual risk in the TCB; worker is process-isolated as the same user. |
-| Phase 2: Intake, provenance and artifact verification | **Complete with documented limits** | HTTPS/manual redirects/size limits/quarantine, expectations CLI + manifest, checksum, Authenticode for artifacts, detached GPG/minisign/cosign, safe ZIP/tar recursion with limits, TOCTOU re-hash, snapshot, CLI `--scan-archives`, child report aggregation, schema v2. | Only ZIP/tar; 7z/RAR/encrypted/corrupt are INCOMPLETE. Detached verifier binaries are not yet pinned/worker-routed. |
+| Phase 2: Intake, provenance and artifact verification | **Complete with documented limits** | HTTPS/manual redirects/size limits/quarantine, expectations CLI + manifest, checksum, Authenticode for artifacts, detached GPG/minisign/cosign, safe ZIP/tar recursion with limits, TOCTOU re-hash, snapshot, CLI `--scan-archives`, child report aggregation, schema v2 (now v3). | Only ZIP/tar; 7z/RAR/encrypted/corrupt are INCOMPLETE. Detached verifier binaries are not yet pinned/worker-routed. |
 | Phase 3A: Local scanning engines | **Implemented; exit gate blocked on human approval** | Shared adapter framework in `scanners/external.py`; real Defender, ClamAV and YARA plugins through the worker; pinned YARA signature-base manifest/rules with preflight/age/hash checks; fake-worker tests for every adapter; real-engine tests for Defender EICAR, known-clean fixture, unavailable/pending scanner; ClamAV/YARA runtime-EICAR tests written. | Defender EICAR passes. ClamAV 1.5.5 and YARA 4.6.0 are pinned as weak `sha256-pin` but pending human approval, so their real tests and the two-engine EICAR gate skip; a throwaway temp-lockfile probe confirmed ClamAV detects EICAR (Defender+ClamAV gate) and YARA clean/marker paths. YARA's pinned signature-base has no EICAR rule. |
 | Phase 3B: Reputation | **Implemented** | VirusTotal and MalwareBazaar hash-only lookups (separate cache TTLs, optional keys never logged/cached), VirusTotal explicit opt-in upload (`--upload-to-virustotal` on `scan`/`download`/`package`/`repo` and GUI **Upload missing files to VirusTotal (opt-in; sends file bytes)** checkbox, default off, no config key: re-hash exact handle, `POST /files` or verified `/files/upload_url`, poll `/analyses/{id}`, validate and cache final report with upload provenance; cached no-record bypassed; upload/poll/timeout/cancel failures LOW INCOMPLETE not cached; confidential never uploads), OSV.dev over parsed lockfiles, generic provider cache (provider/version/config keys + TTL/rate limit/`Retry-After`), explicit lookup refresh (`--refresh-lookups` / GUI checkbox clears cached result rows for selected `external_lookup` providers while preserving throttle/back-off metadata; skipped for confidential scans), per-file confidential skip (all `external_lookup` plugins, inherited by archive children, explicit INCOMPLETE), result complete/incomplete status everywhere. | Public API rate/availability can make scans incomplete by design; external lookups share hash or package metadata unless confidential is set; opt-in uploads send full file bytes to VirusTotal and join its dataset; cached provider answers can be stale within TTL unless refreshed; an accepted upload followed by a failure is recorded but not cached. |
 | Phase 3C: Package and repo provenance | **Implemented except guarddog pin** | `vet package` (PyPI/npm) and `vet repo` (GitHub tarballs), shared intake/verification workflow, typed package/repository subjects, registry SHA-256/SRI integrity + static script evidence, repository age/archived/maintainers metadata with missing-metadata gaps, typosquat heuristic, Scorecard HTTP API, guarddog worker adapter (fake-worker tested), shared CLI/GUI approval service and full no-execution tests. | Real `guarddog` binary is not installed/pinned in `tools.lock`, so that optional plugin fails closed as pending and is outside the recommended package profile. Scorecard uses the public API by design (no pinned CLI); API failure/404 is INCOMPLETE. |
-| Phase 4: Advanced static analysis | **Implemented at adapter/rules/fixtures level; real-tool validation blocked on pins** | Nine opt-in external plugins/adapters (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`) with worker-side parsing/normalization, applicability checks, heuristics/severity caps/redaction/SBOM evidence, guarded source extraction, extra-tool verification (`grype` -> `syft`), Semgrep ruleset preflight/verification, YARA manifest with 10 entries (6 signature-base + 4 project-local `vet/`), Semgrep manifest with 4 project-local rules, positive/negative rule fixtures, 26 YAML config sections, and offline fake-worker/rules/SBOM tests. | All nine external tools (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) remain unpinned in `tools.lock` (no fabricated pins/approvals) and fail closed as pending `REVIEW (incomplete)`; real engine integration tests and real-tool validation are blocked until each binary is pinned/approved; no package-manager/build-script/test execution ever occurs. |
-| Phase 5: Risk engine, policy and reports | **Partial** | Severity normalization, hard rules, separate `complete`, `vet approve`, `vet history`, terminal/JSON/HTML reports with versions/timestamps/reasons, report schema version 2. | No weighted score/policy, allow/blocklists, full-coverage PASS guard (`coverage=partial`), `policy_version`, `score_breakdown`, `rule_id`/`fingerprint`, scoped suppression, deterministic-score golden tests or golden JSON/HTML reports. |
-| Phase 6: Dynamic analysis | **Not started** | None. | Deferred until Phases 0-5 are stable; no VM harness/network capture/fake internet. |
+| Phase 4: Advanced static analysis | **Implemented at adapter/rules/fixtures level; real-tool validation blocked on pins** | Nine opt-in external plugins/adapters (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv_scanner`, `syft`, `grype`) with worker-side parsing/normalization, applicability checks, heuristics/severity caps/redaction/SBOM evidence, guarded source extraction, extra-tool verification (`grype` -> `syft`), Semgrep ruleset preflight/verification, YARA manifest with 10 entries (6 signature-base + 4 project-local `vet/`), Semgrep manifest with 4 project-local rules, positive/negative rule fixtures, 27 YAML config sections, and offline fake-worker/rules/SBOM tests. | All nine external tools (`capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`, `grype`) remain unpinned in `tools.lock` (no fabricated pins/approvals) and fail closed as pending `REVIEW (incomplete)`; real engine integration tests and real-tool validation are blocked until each binary is pinned/approved; no package-manager/build-script/test execution ever occurs. |
+| Phase 5: Risk engine, policy and reports | **Implemented** | Severity normalization, hard rules, separate `complete`, frozen `RiskPolicy` (`policy_version=1.0`), deterministic weighted score and breakdown, `rule_id`/`fingerprint`, coverage guard (`coverage=partial` capped at REVIEW, approval refused), SHA-256 hash allowlist/blocklist with scoped/expiring suppressions, `vet block`/`vet allow`, report schema v3, deterministic-verdict tests, v1/v2 -> v3 migration tests and golden JSON/HTML reports. | External human tool approvals from Phases 3/4 remain (two trusted local engines, nine Phase 4 tools, `guarddog`); Phase 5 itself has no remaining code items. |
+| Phase 6: Dynamic analysis | **Not started** | None. | Deferred until Phases 0-5 are stable and external approval blockers are resolved; no VM harness/network capture/fake internet. |
 | Phase 7: Automation, rescanning and hardening | **Not started / early partial** | Hash-pinned dependency lock (`requirements.lock`), hash-pinned tool/state permissions (`core/permissions.py` + `Database.initialize()`) and optional desktop GUI delivered early. | No Downloads-folder monitor, scanner/signature update scheduling, rescan jobs/runs, notifications, backup/restore, standalone permission audit or CI matrix. |
-| §6.1 GUI | **Partial** | Working scan UI with Phase 1-4 data presentation (including pending notices for the nine Phase 4 adapters), package/repo inputs, options, progress/cancel and explicit approval dialog (see §6.13). | Coverage/score breakdown pending Phase 5 core fields; no download/snapshot GUI or manifest picker. |
+| §6.1 GUI | **Implemented** with documented boundaries | Working scan UI with Phase 1-5 data presentation (including pending notices for the nine Phase 4 adapters and coverage/policy/score/allow-block display), package/repo inputs, options, progress/cancel and explicit approval dialog (see §6.13). | No download/snapshot GUI or manifest picker. |
 
 ### 11.3 Implementation deltas and known stale plan items
 
-- **Coverage rule:** §1/Phase 5 asks for full-coverage PASS semantics; current
-  PASS only reflects the checks that ran. Treat this as a security-relevant
-  open item, not a wording nuance.
-- **`report_schema_version`:** already implemented even though the Phase 5
-  bullet that groups it with `policy_version`/coverage/score is still
-  unchecked. The other three fields are absent.
+- **Coverage rule:** implemented via `RiskPolicy.required_check_profiles` and
+  `risk.required_plugins`. PASS now requires full coverage for the configured
+  profile; diagnostic subsets are `coverage=partial`, capped at `REVIEW` and
+  not approval-eligible. `default` requires `virustotal`, so a clean default
+  VT-only scan can still PASS without local engines — raise
+  `risk.required_plugins` to demand more checks.
+- **Report schema:** v3 adds `policy_version`, `score`, `score_breakdown`,
+  `coverage`, `allow_block`, `Finding.rule_id` and `Finding.fingerprint`;
+  legacy v1/v2 rows and JSON dicts keep their schema version on load.
 - **Provenance model:** the code uses separate `SourceInfo` (where bytes came
   from) and `ProvenanceExpectation` (what the human supplied) instead of one
   `Artifact.provenance` object. This keeps observed source separate from
@@ -2313,7 +2341,7 @@ each area to where it is realized and its actual status.
   `GrypePlugin` also declares `extra_tools={"syft": "syft"}`; the pipeline
   verifies the extra tool before preflight and injects `request["tools"]` only
   when extras exist, and the Grype adapter probes Syft's version even for
-  direct SBOM input. Config has 26 YAML sections (plus internal `source_path`);
+  direct SBOM input. Config has 27 YAML sections (plus internal `source_path`);
   `capa`/`floss`/`bandit`/`osv_scanner`/`syft` default to 180 s, `die`/
   `gitleaks` 120 s, `semgrep` 300 s with `rules_manifest` and
   `max_rule_age_days=365`, and `grype` 240 s.
@@ -2379,9 +2407,9 @@ each area to where it is realized and its actual status.
   a 429 records only `Retry-After` metadata. Upload URLs and API keys are never
   logged or cached; upload config tuning lives under `virustotal.upload_*`.
 - **Signatures in reports/JSON:** `Artifact.signature` and `PackageSubject`/
-  `RepoSubject` are serialized in the existing schema v2 report fields; no
-  schema version bump was needed because the fields are additive and old
-  reports load with defaults.
+  `RepoSubject` are additive report fields; the schema was bumped to v3 for
+  Phase 5 policy/coverage/score/hash-decision fields, while legacy v2 reports
+  load with defaults for the new fields.
 - **Detached signatures:** verification is implemented directly by
   `ArtifactProvenancePlugin` using `trust/signatures.py`, not through the
   worker; `gpg`/`minisign`/`cosign` are resolved from `PATH`.
@@ -2413,7 +2441,7 @@ The dependency order for remaining work stays as the plan's §7: finish the
 Phase 3 human-approval gate (approve ClamAV/YARA pins, run real-engine tests),
 complete Phase 4 real-tool validation by pinning/approving the nine external
 tools (implementation, rules and offline tests are already in place), then
-policy/coverage (Phase 5), and automation (Phase 7), with OS sandboxing,
+automation (Phase 7), with OS sandboxing,
 guarddog pinning, reviewed dependency-lock regeneration / interpreter
 attestation and backup/restore/standalone permission audit as cross-cutting
 hardening.
@@ -2427,13 +2455,11 @@ hardening.
 .\.venv\Scripts\python.exe -m ruff check src tests
 ```
 
-The recorded baseline at this document's date (2026-12-29) is **1470 passed,
-6 skipped, 1 warning** (Windows, CPython 3.12.10) with Ruff clean. The warning
-is intentional in the test suite (invalid-input/expected-warning path), not a
-failed check. Four skips are in `tests/integration/test_real_engines.py`: the
-ClamAV EICAR test, the two YARA real-engine tests and the two-engine EICAR
-gate, because the ClamAV/YARA weak `sha256-pin` entries are pending human
-approval. The other two are the POSIX-only permission tests in
+The recorded baseline at this document's date (2027-01-01) is **1505 passed,
+6 skipped** (Windows, CPython 3.12.10) with Ruff clean. Four skips are in
+`tests/integration/test_real_engines.py`: the ClamAV EICAR test, the two YARA
+real-engine tests and the two-engine EICAR gate, because the ClamAV/YARA weak
+`sha256-pin` entries are pending human approval. The other two are the POSIX-only permission tests in
 `tests/unit/test_permissions.py` skipped on Windows. The real Defender EICAR,
 known-clean fixture and unavailable/pending-scanner tests run and pass, as do
 all fake-worker adapter tests, Phase 4 offline adapter/rule/SBOM tests and the
@@ -2471,31 +2497,38 @@ section for the environment.
   and source extraction/SBOM validation without installing or running any
   Phase 4 binary. No test requires a live network or executes package/repo
   code.
+- Phase 5 tests cover deterministic verdict/score under finding permutations,
+  custom policy versions and score capping, hard rules (blocklist, mandatory
+  signature, incomplete, partial coverage), scoped/expiring allowlist
+  suppressions, `vet block`/`vet allow` CLI commands, v1/v2 -> v3 SQLite
+  migration, and golden JSON/HTML reports in
+  `tests/unit/test_phase5_{policy,storage,reporting,gui}.py` and
+  `tests/integration/test_cli_phase5.py`.
 
 ### 12.3 Test file map
 
 | Area | Unit tests | Integration tests and focus |
 | --- | --- | --- |
-| Models, verdict rules | `test_models.py`, `test_risk.py` | Schema round-trips, severity/status coercion, no-findings REVIEW, reject dominance, completeness/reason formatting |
-| Config, logging, errors | `test_config.py` | YAML/env precedence, path resolution, redaction, validation failures |
+| Models, verdict rules | `test_models.py`, `test_risk.py`, `test_phase5_policy.py` | Schema round-trips, severity/status coercion, no-findings REVIEW, reject dominance, completeness/reason formatting, weighted score, policy version, rule IDs/fingerprints, coverage guard, allow/block hard rules and scoped suppressions, determinism |
+| Config, logging, errors | `test_config.py` | YAML/env precedence, path resolution, redaction, validation failures, `risk.required_plugins` |
 | Hashing, file type | `test_hashing.py`, `test_filetype.py` | Streaming hashes, magic detection, text heuristic, extension mismatch flags |
 | Expectations and manifests | `test_expectations.py` | YAML keys/unknown keys, CLI override, signature-type rules, validation before scan/network |
 | Download, quarantine and state permissions | `test_download.py`, `test_quarantine.py`, `test_permissions.py` | HTTPS/redirects/size caps, error cleanup, URL redaction, duplicate/repair, sidecar rollback, shared `core.permissions` helper (Windows `icacls` inheritance removal/verification, failure → `PermissionHardeningError`; POSIX `0700`/`0600`, two tests skipped on Windows), dedicated `.vet` dir + DB/sidecar hardening, shared-dir leaves parent/unrelated files untouched, hardening failure → `StorageError` |
 | Archive extraction and recursion | `test_archive.py` | Traversal/absolute/drive/ADS/symlink/hardlink/duplicate/encrypted/zip-bomb/depth/size cases, partial tree cleanup, nested aggregation |
-| Pipeline and TOCTOU | `test_pipeline.py`, `test_pipeline_phase2.py` | Plugin selection/order, auto `artifact`, integrity invalidation, snapshot, archive children, signature enrichment, schema v2 |
+| Pipeline and TOCTOU | `test_pipeline.py`, `test_pipeline_phase2.py` | Plugin selection/order, auto `artifact`, integrity invalidation, snapshot, archive children, signature enrichment, schema v3 with coverage/score/hash decisions |
 | Plugin boundary and worker | `test_plugin_boundary.py`, `test_worker.py` | Trust classes, no DB/API-key leakage, untrusted tool never starts worker, timeout/crash/malformed/empty/flood, environment/cwd, protocol validation |
 | Provenance plugin | `test_artifact_provenance.py` | Checksum match/missing/mismatch, Authenticode status mapping/publisher match, detached valid/invalid/identity mismatch/unavailable, signature info details |
 | Tool trust | `test_trust.py`, `test_trust_methods.py`, `test_lockfile.py`, `test_signatures.py` | Strict TOML validation, Authenticode 9-check behavior, generalized methods, weak hash-only labeling, per-check failures/priority, detached verifier status parsing |
-| Storage | `test_storage.py`, `test_storage_migration.py` | Save/get/list/history, cascade, approvals latest, cache TTL, result-only cache clearing preserving throttle metadata and other providers, tool verification audit, v1→v2 migration idempotency, storage error translation |
-| Reporting | `test_reporting.py`, `test_reporting_phase2.py` | Terminal/HTML escaping, sections, children flattening, JSON schema v2 round-trip, approval overlay, no raw HTML injection |
+| Storage | `test_storage.py`, `test_storage_migration.py`, `test_phase5_storage.py` | Save/get/list/history, cascade, approvals latest, cache TTL, result-only cache clearing preserving throttle metadata and other providers, tool verification audit, v1→v2→v3 migration idempotency, blocklist/allowlist tables and expiry filtering, storage error translation |
+| Reporting | `test_reporting.py`, `test_reporting_phase2.py`, `test_phase5_reporting.py` | Terminal/HTML escaping, sections, children flattening, JSON schema v3 round-trip, approval overlay, no raw HTML injection, golden JSON/HTML reports |
 | VirusTotal / external lookups | `test_virustotal.py`, `test_malwarebazaar.py`, `test_osv.py`, `test_lockfiles.py`, `test_provider_cache.py`, `test_package_plugins.py`, `test_repo_plugins.py` | Default-off never uploads; opt-in upload only after confirmed 404: re-hash/size/empty/too-large checks, direct `POST /files` and verified `/files/upload_url` path (`>32 MiB`), untrusted/malformed upload URL rejection, upload HTTP 400/401/403/429/5xx/network/invalid responses, analysis poll timeout/interval/cancel/HTTP/network/malformed/status/stats failures, final report HTTP/network/invalid failures, provenance kept for failures after upload acceptance, no result caching and 429 `Retry-After`-only metadata, cached-negative bypass vs cached-found reuse, confidential no-HTTP even when opted in, secret/upload-URL leak checks, malicious mapping with upload evidence, CLI (`scan`/`download`/`package`/`repo`) and GUI service/window forwarding (default off, confidential clears), plus default hash-only: disabled/missing key, confirmed vs unconfirmed 404 (HTML/wrong/missing error detail never cached), 401/403/429/5xx/network/malformed, cache/TTLs/provider-version/config keys, lookup provenance fields, throttle/`Retry-After`, cached-negative refresh guidance, `--refresh-lookups` CLI/GUI bypass of cached 404 (preserving metadata), severity mapping, OSV lockfile parsing fail-closed, typosquat/provenance/Scorecard mapping, confidential skip, archive children inheritance |
 | Local engine adapters and worker | `test_external_adapters.py`, `test_yara_rules.py`, `test_worker.py` | Fake-worker clean/detected/timeout/crash/malformed/missing/untrusted for Defender/ClamAV/YARA/guarddog; YARA version/version-failure; YARA manifest hash/commit/license/age/empty tests (10 files incl. 4 `vet/`); preflight blocks before worker |
 | Phase 4 adapters, rules and SBOM | `test_phase4_adapters.py`, `test_phase4_rules.py`, `test_semgrep_rules.py` | Fake-worker/manifest tests for capa/FLOSS/DIE/Semgrep/Bandit/gitleaks/osv_scanner/Syft/Grype: pending/untrusted and extra-tool gating, binary/source applicability, malformed/error/timeout/limit paths, capa severity cap, FLOSS/DIE heuristics, gitleaks redaction, Semgrep rules copy/re-hash/temp cleanup, source extraction failures/archive limits, SBOM validation/lockfile not-applicable, Semgrep manifest validation and positive/negative YARA/Semgrep fixtures |
 | Package/repository intake and CLI | `test_package_intake.py`, `test_repo_intake.py` | PyPI SHA-256/npm SRI verify-mismatch-missing, static install scripts (never executed), argument validation before network, GitHub URL parsing, API metadata/commit/contributors, optional tokens never logged, missing metadata recorded, tarball failure cleanup |
 | Shared workflow and approval | `test_workflow_approval.py` | Plugin profile resolution, local/package/repo orchestration, refresh forwarding and pipeline cache clearing/confidential skip, cancellation between plugins/children, confidential skips, shared approval rules (note/SHA/prior scan/REJECT force) |
-| GUI helpers and service | `test_gui_presentation.py` | Drop target selection, badge/title/detail/meta, approval summary, file-type text, reason tone, subject rows, signature/tool/archive helpers, scanner notices; `test_gui_service.py` runs the shared workflow, package/repo, confidential/archive forwarding, cancel event, approval and HTML export |
+| GUI helpers and service | `test_gui_presentation.py`, `test_phase5_gui.py` | Drop target selection, badge/title/detail/meta, approval summary, file-type text, reason tone, subject rows, signature/tool/archive helpers, scanner notices, coverage/score/allow-block rows and approval eligibility; `test_gui_service.py` runs the shared workflow, package/repo, confidential/archive forwarding, cancel event, approval and HTML export |
 | GUI window | — | `test_gui_app.py`: hidden-root drop/browse/scan/render/error/actions, no concurrent scan, HTML open path, fallback behavior, options forwarding (including Refresh cached lookups and the opt-in Upload missing files to VirusTotal checkbox, default off), package/repo buttons, cancel, pending-tool/tool rows/subject/signature/archive rendering, approval dialog (note/confirmation/force/errors) |
-| CLI commands | — | `test_cli_scan.py`, `test_cli_download.py`, `test_cli_package_repo.py`, `test_cli_reports.py` (report + history), `test_cli_approve.py`, `test_cli_provenance.py`, `test_cli_gui.py`, `test_cli_tools.py` |
+| CLI commands | — | `test_cli_scan.py`, `test_cli_download.py`, `test_cli_package_repo.py`, `test_cli_reports.py` (report + history), `test_cli_approve.py`, `test_cli_provenance.py`, `test_cli_gui.py`, `test_cli_tools.py`, `test_cli_phase5.py` (block/allow, coverage refusal, deterministic scans, expiry) |
 | Windows-specific / real engines | — | `test_windows_authenticode.py` (PowerShell inspector and live Defender pin verification), `test_real_engines.py` (real Defender EICAR, ClamAV/YARA tests when pins are trusted, known-clean System32 `whoami.exe`, two-engine EICAR gate, unavailable/pending scanner => REVIEW/incomplete; skipped off Windows or when pin untrusted/absent) |
 
 ### 12.4 Gaps and what to test when changing code
@@ -2507,11 +2540,11 @@ verified the real paths); the two-engine EICAR gate (same blocker); real
 guarddog execution (binary unpinned); real Phase 4 engine integration tests for
 `capa`, `floss`, `die`, `semgrep`, `bandit`, `gitleaks`, `osv-scanner`, `syft`
 and `grype` (all nine tools unpinned/pending; offline fake-worker/rule tests
-only); real malicious-sample detections; deterministic weighted-score/golden
-report tests, CI on Windows and Linux, backup/restore and a standalone
-permission-audit command, interpreter/wheel attestation, and GUI scenarios for
-coverage/score once Phase 5 core fields exist.
-`tests/integration/test_real_engines.py` has 4 skips on 2026-12-29 for these
+only); real malicious-sample detections; CI on Windows and Linux,
+backup/restore and a standalone permission-audit command, and
+interpreter/wheel attestation. Phase 5 deterministic weighted-score, coverage,
+hash-decision, migration and golden JSON/HTML report tests are covered.
+`tests/integration/test_real_engines.py` has 4 skips on 2027-01-01 for these
 approval/pin reasons, and `tests/unit/test_permissions.py` has 2 POSIX-only
 skips on Windows; none are treated as PASS or as failed checks.
 
@@ -2528,10 +2561,10 @@ unstarted and that leaked environment variables/DB paths are absent.
 
 | Document | Audience | Role | Authority / sync state |
 | --- | --- | --- | --- |
-| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-4 at adapter/rule level, opt-in VirusTotal upload, hash-pinned `requirements.lock` and state/DB permission hardening (plus pending-approval/unpinned notes for Phase 3/4 tools); user-facing entry point |
-| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, design and operations guide | **Synchronized 2026-12-29** with Phases 0-4 at adapter/rule level, VT opt-in upload, package/repo, generalized tools, schema v2, permissions, dependency lock and Phase 4 pending tool-pin notes; see §1.3 / §13.2 |
-| [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; updated for Phase 3 and Phase 4 with explicit Partial notes for human-approval/pin blockers and pending Phase 4 tool validation. |
-| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-4 adapter/rule level including opt-in VirusTotal upload (2026-12-29); update with behavior/schema changes |
+| [`README.md`](../README.md) | Users, operators, contributors | Project status, install, commands, quick start, safety notes, development, further reading | Current with Phases 0-5 at adapter/rule/policy level, opt-in VirusTotal upload, hash-pinned `requirements.lock` and state/DB permission hardening (plus pending-approval/unpinned notes for Phase 3/4 tools); user-facing entry point |
+| [`docs/系统设计与使用指南.md`](%E7%B3%BB%E7%BB%9F%E8%AE%BE%E8%AE%A1%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) | Chinese-speaking users/operators | Detailed usage, concepts, command reference, FAQ, design and operations guide | **Synchronized 2027-01-01** with Phases 0-5 at adapter/rule/policy level, VT opt-in upload, package/repo, generalized tools, schema v3, permissions, dependency lock and Phase 3/4 pending tool-pin notes; see §1.3 / §13.2 |
+| [`vet_build_plan_and_checklist_new.md`](../vet_build_plan_and_checklist_new.md) | Maintainers | Requirements, invariants, architecture direction, phases, checklist, definition of done | Active requirements authority; Phase 5 checked off with explicit human-approval/pin blockers for Phases 3/4. |
+| [`docs/architecture_design.md`](architecture_design.md) | Maintainers, reviewers, advanced users | This document: implementation-side architecture, flows, failure model, traceability | Current at Phases 0-5 adapter/rule/policy level including opt-in VirusTotal upload (2027-01-01); update with behavior/schema changes |
 | [`docs/trusted-computing-base.md`](trusted-computing-base.md) | Security reviewers, maintainers | TCB components, trust assumptions, boundaries, residual risks | Canonical security companion; updated for Phase 3 engines, Phase 4 adapters/rules, YARA/Semgrep manifests, external services, pending pins, guarddog/Scorecard gaps |
 | [`docs/tool-repin-runbook.md`](tool-repin-runbook.md) | Maintainers/operators | Re-pin procedure when a scanner updates | Current; includes pending ClamAV/YARA notes and unsigned-tool `sha256-pin` procedure |
 | [`docs/tool-verification/microsoft-defender.md`](tool-verification/microsoft-defender.md) | Maintainers/auditors | Hand-verification evidence for the pinned Defender build | Update when the pin changes |
@@ -2551,16 +2584,16 @@ unstarted and that leaked environment variables/DB paths are absent.
 The Chinese guide was rewritten/synchronized on 2026-12-29. This table maps
 each section to its English counterpart and records what it now covers.
 
-| Guide section (Chinese) | Topic | Current counterpart in this document | Sync note (2026-12-29) |
+| Guide section (Chinese) | Topic | Current counterpart in this document | Sync note (2027-01-01) |
 | --- | --- | --- | --- |
 | 1 (TL;DR) | One-page overview | §1.4, §2.1, §2.4 | Covers PASS caveat, opt-in VT upload, fail-closed behavior, Phase 4 adapters/rules with nine pending tools, and the current baseline |
 | 2 (定位与核心原则) | Product positioning and principles | §2.1–§2.4, §9 | Implemented-status matrix for Phases 0-4 at adapter/rule level, pending ClamAV/YARA approval, unpinned guarddog and nine pending Phase 4 tools |
 | 3 (总体架构与数据流) | Layered architecture, `scan`/`download`/package/repo flows | §3, §4, §5 | Includes worker boundary and `extra_tools`/`request["tools"]`, provenance, archives, auto `artifact` plugin, TOCTOU/snapshot, package/repository flows, Phase 4 source extraction/SBOM evidence and Phase 4 configuration paths |
-| 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §6.4, §7.1–§7.2 | Schema v2, `children`, expectations/signature, `PluginRun` worker fields and package/repository subjects |
+| 4 (核心数据模型与裁决规则) | Models and verdict rules | §2.3, §2.4, §6.4, §7.1–§7.2 | Schema v3, `policy_version`, weighted score/breakdown, coverage guard, hash allow/block lists, `children`, expectations/signature, `PluginRun` worker fields and package/repository subjects |
 | 5 (插件系统与 VirusTotal) | Plugin protocol and VT | §6.3, §6.5, §6.6, §10 | All 23 plugins alphabetically, execution classes/worker, `extra_tools`, Phase 4 plugin applicability/heuristics/redaction/SBOM evidence, encrypted VT upload opt-in/confidential/refresh, package/repo/reputation checks |
 | 6 (信任管理) | `tools.lock` and verification | §6.7, §3.3 | Generalized verification methods, trusted Defender, pending weak ClamAV/YARA pins, unpinned guarddog, nine unpinned Phase 4 tools, YARA 10-file/Semgrep 4-file manifests and worker gating |
 | 7 (下载、隔离与来源记录) | URL policy, quarantine, provenance | §5.2, §6.2.4–§6.2.5 | Current; includes shared permission helper, SQLite state hardening and the note that scanning a quarantine file directly does not read the download sidecar |
-| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | All 26 config sections/keys and environment variables, Phase 4 engine/manifest settings, archive/VT-upload settings, schema v2 files and `.vet` permissions |
+| 8 (配置、环境变量与数据目录) | Config/env/paths | §6.1, §7.4 | All 27 config sections/keys and environment variables, Phase 4 engine/manifest settings, `risk.required_plugins`, archive/VT-upload settings, schema v3 files and `.vet` permissions |
 | 9 (安装与快速上手) | Install/quick start/GUI | §6.12, §6.13 | Hash-pinned `requirements.lock` install, current CLI flags, `vet package`/`vet repo`, GUI package/repo/options/cancel/approval dialog |
 | 10 (推荐的真实软件验证流程) | Recommended verification workflow | §5.3, §5.6, §9 | Workflow plus coverage/limit caveats, pending ClamAV/YARA pins, nine pending Phase 4 tools and opt-in upload privacy |
 | 11 (命令参考) | CLI reference | §6.12 | All commands and flags including provenance, `--snapshot`, `--scan-archives`, `--confidential`, `--refresh-lookups`, `--upload-to-virustotal`, `package`/`repo`, all 23 `--plugin` names and `--force` |

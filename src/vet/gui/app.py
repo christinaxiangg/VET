@@ -22,13 +22,17 @@ from vet import VET_VERSION
 from vet.core.errors import VetError
 from vet.core.models import CheckStatus, Finding, Severity, Verdict
 from vet.gui.presentation import (
+    approval_eligible,
     approval_summary,
     archive_children,
     choose_drop_target,
+    coverage_rows,
+    decision_lines,
     file_type_text,
     reason_tone,
     scanner_notices,
     scanner_run_text,
+    score_rows,
     signature_text,
     subject_rows,
     verdict_badge_text,
@@ -1475,6 +1479,80 @@ class VetApp:
                 165,
             ).pack(side="left", fill="x", expand=True, padx=(px(7), 0))
 
+        # --- risk policy, coverage and score breakdown ----------------------
+        policy_card = coverage_rows(report)
+        score_card = score_rows(report)
+        decisions_card = decision_lines(report)
+        if policy_card or decisions_card:
+            policy_body = self._card(frame, padding=(20, 14), accent=WARN, pady=(0, 8))
+            tk.Label(
+                policy_body,
+                text="Risk policy and coverage",
+                font="VetHeading",
+                bg=CARD,
+                fg=TEXT,
+            ).pack(anchor="w", pady=(0, px(4)))
+            policy_grid = tk.Frame(policy_body, bg=CARD)
+            policy_grid.pack(fill="x")
+            policy_grid.grid_columnconfigure(1, weight=1)
+            for row_index, (label_text, value) in enumerate(policy_card):
+                tk.Label(
+                    policy_grid,
+                    text=label_text,
+                    font="VetSmallBold",
+                    bg=CARD,
+                    fg=MUTED,
+                    anchor="nw",
+                    width=22,
+                ).grid(row=row_index, column=0, sticky="nw", pady=px(2))
+                self._wrap(
+                    tk.Label(
+                        policy_grid,
+                        text=value,
+                        font="VetBody",
+                        bg=CARD,
+                        fg=TEXT,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    170,
+                ).grid(row=row_index, column=1, sticky="ew", pady=px(2))
+            if score_card:
+                tk.Label(
+                    policy_body,
+                    text="Score breakdown",
+                    font="VetSmallBold",
+                    bg=CARD,
+                    fg=MUTED,
+                    anchor="w",
+                ).pack(anchor="w", pady=(px(8), px(2)))
+                for label_text, value in score_card:
+                    self._wrap(
+                        tk.Label(
+                            policy_body,
+                            text=f"{label_text}: {value}",
+                            font="VetSmall",
+                            bg=CARD,
+                            fg=TEXT,
+                            anchor="w",
+                            justify="left",
+                        ),
+                        165,
+                    ).pack(fill="x")
+            for line in decisions_card:
+                self._wrap(
+                    tk.Label(
+                        policy_body,
+                        text=line,
+                        font="VetSmall",
+                        bg=CARD,
+                        fg=WARN if line.startswith("BLOCKLIST") else TEXT,
+                        anchor="w",
+                        justify="left",
+                    ),
+                    165,
+                ).pack(fill="x", pady=px(2))
+
         # --- actions -------------------------------------------------------
         actions = tk.Frame(frame, bg=BG)
         actions.pack(fill="x", pady=(0, px(10)))
@@ -1490,6 +1568,8 @@ class VetApp:
             actions, "Approve this SHA-256…", self.open_approval_dialog
         )
         self.approve_button.pack(side="left", padx=(px(8), 0))
+        if not approval_eligible(report):
+            self.approve_button.configure(state="disabled")
         tk.Label(
             actions,
             text="Saved to scan history",

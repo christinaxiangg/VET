@@ -330,20 +330,22 @@ Add these concepts before or alongside the phases that need them. Bump `SCHEMA_V
 
 ### Phase 5: Risk engine, policy and reports
 
-**Current state:** Hard verdict rules, severity normalization, clean-vs-incomplete states, approvals, history and terminal/JSON/HTML reports are implemented. There is no numeric weighted score, no hash allowlist/blocklist, no policy version in reports and no coverage/limited-scan guard. `PluginRun.signature_db_version` is plumbed through storage and reports; the Defender and ClamAV plugins now populate it from their local scanner metadata. Reports also show package/repository subject details, tool/worker metadata and archive children.
+**Current state (2027-01-01):** Implemented. Frozen `RiskPolicy` (`policy_version=1.0`), deterministic hard rules and capped weighted score, per-finding `rule_id`/`fingerprint` and score breakdown, required-check coverage guard (`coverage=partial` capped at REVIEW and not approval-eligible), SHA-256-keyed allowlist/blocklist with scoped/expiring suppressions, `vet block` / `vet allow` commands, report schema v3 in JSON/HTML/SQLite (v1/v2 -> v3 migration), GUI coverage/score presentation, deterministic-verdict tests and golden JSON/HTML reports. `PluginRun.signature_db_version` is plumbed through storage and reports; Defender and ClamAV populate it from local scanner metadata. Reports also show package/repository subject details, tool/worker metadata and archive children.
 
 - [x] Normalize all findings to a common severity scale.
-- [ ] Implement the weighted score plus the hard rules from the verdict table. Partial: hard rules exist; numeric score does not.
+- [x] Implement the weighted score plus the hard rules from the verdict table.
 - [x] Report clean scans and incomplete scans as different states.
-- [ ] Add the hash allowlist and blocklist, keyed by SHA-256.
+- [x] Add the hash allowlist and blocklist, keyed by SHA-256.
 - [x] Add `vet approve <sha256> --note` that records the decision with a timestamp.
 - [x] Add `vet history`.
 - [x] Produce terminal, JSON and HTML reports with scanner versions, signature-database versions, timestamps and an explanation of the verdict.
-- [ ] Add `policy_version`, score breakdown, coverage and report schema version to reports and storage.
-- [ ] Enforce full-coverage PASS: diagnostic subset scans are `coverage=partial`, capped at REVIEW and not approval-eligible.
-- [ ] Add deterministic-verdict tests: same artifact, plugin/tool/signature-database/config versions produce the same verdict and score.
-- [ ] Add allow/block CLI commands and tests: blocklist always REJECT; allowlist never overrides REJECT or incomplete; scoped suppression is visible in the report.
-- [ ] Add report schema migration tests and golden JSON/HTML reports.
+- [x] Add `policy_version`, score breakdown, coverage and report schema version to reports and storage.
+- [x] Enforce full-coverage PASS: diagnostic subset scans are `coverage=partial`, capped at REVIEW and not approval-eligible.
+- [x] Add deterministic-verdict tests: same artifact, plugin/tool/signature-database/config versions produce the same verdict and score.
+- [x] Add allow/block CLI commands and tests: blocklist always REJECT; allowlist never overrides REJECT or incomplete; scoped suppression is visible in the report.
+- [x] Add report schema migration tests and golden JSON/HTML reports.
+
+**Exit test (2027-01-01): Met at the policy/pipeline level.** `1505 passed, 6 skipped`, Ruff clean; deterministic verdict/score, coverage guard, hash decisions, schema v3 migration and golden reports are tested. External-tool human approvals (ClamAV/YARA pins, nine Phase 4 tools, `guarddog`) and real Phase 4 engine validation remain open blockers tracked below; they do not weaken the Phase 5 fail-closed behavior.
 
 **Technical notes:**
 
@@ -410,7 +412,7 @@ The GUI is already implemented with Tkinter, optional `tkinterdnd2` drag-and-dro
 - [x] Drag a file onto a desktop window or browse to it; scan without a command line.
 - [x] Keep verdict, storage and rendering in the core; GUI never writes SQLite or approves automatically.
 - [x] Show verdict, findings, reasons, hashes and an HTML report action.
-- [ ] Show provenance, signature status, coverage, score breakdown and archive child results once the core provides them. **Partial.** Implemented: package/repository subject rows (registry, name/version, integrity, scripts; repo URL/commit/metadata gaps), artifact signature summary, archive child results, scanner/tool rows and explicit unavailable/pending-tool notices. Not yet available in the core: coverage and score breakdown (Phase 5).
+- [x] Show provenance, signature status, coverage, score breakdown and archive child results once the core provides them. Implemented: package/repository subject rows (registry, name/version, integrity, scripts; repo URL/commit/metadata gaps), artifact signature summary, archive child results, scanner/tool rows, explicit unavailable/pending-tool notices, and Phase 5 coverage/policy version/score breakdown/allow-block decisions with the approval button disabled for `coverage=partial` scans.
 - [x] Add an explicit human approval action with a required note and confirmation; it must call the same approval service as the CLI and never auto-approve.
 - [x] Add progress/cancel for long scans and clear messaging when a scanner is unavailable or a tool is pending.
 - [x] Keep the Browse fallback when drag-and-drop is unavailable; test both paths and the launcher.
@@ -468,3 +470,5 @@ The first usable version is complete when all of the following are true:
 - Phase 5 gate is met: hard rules and weighted score are deterministic, coverage is enforced, allow/blocklists are hash-keyed, and reports explain the verdict with versions and policy metadata.
 - The GUI and CLI use the same pipeline and produce the same verdict for the same inputs.
 - No artifact is executed or installed during inspection; nothing is uploaded by default. The single exception is the explicit per-scan VirusTotal upload opt-in (`--upload-to-virustotal` / GUI checkbox, default off, never for confidential scans), and its failures are INCOMPLETE and not cached. Approval is tied to the exact SHA-256 and never changes the verdict.
+
+**Status (2027-01-01):** the Phase 5 gate above is met by the implemented policy, coverage and hash-decision code and tests; the first usable version as a whole still awaits the human tool approvals recorded under Phases 3 and 4 (two trusted local engines for EICAR, plus the nine Phase 4 pins and `guarddog`).

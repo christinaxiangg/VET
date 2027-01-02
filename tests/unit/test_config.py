@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from helpers import write_config
+from helpers import REPO_ROOT, write_config
 from vet.core.config import Config, VirusTotalConfig, find_config_path, load_config
 from vet.core.errors import ConfigError
 
@@ -154,6 +154,32 @@ def test_redacted_hides_api_key():
 def test_download_max_bytes():
     cfg = Config()
     assert cfg.download.max_bytes == 512 * 1024 * 1024
+
+
+def test_risk_required_plugins_config(tmp_path):
+    assert Config().risk.required_plugins is None
+    assert load_config(REPO_ROOT / "config" / "default.yaml").risk.required_plugins is None
+
+    path = tmp_path / "risk.yaml"
+    path.write_text("risk:\n  required_plugins: [virustotal, yara]\n", encoding="utf-8")
+    cfg = load_config(path)
+    assert cfg.risk.required_plugins == ("virustotal", "yara")
+    assert cfg.redacted()["risk"]["required_plugins"] == ["virustotal", "yara"]
+
+    path.write_text("risk:\n  required_plugins: []\n", encoding="utf-8")
+    assert load_config(path).risk.required_plugins == ()
+
+    path.write_text("risk:\n  required_plugins: null\n", encoding="utf-8")
+    assert load_config(path).risk.required_plugins is None
+
+    for content, message in (
+        ("risk:\n  required_plugins: virustotal\n", "must be null"),
+        ("risk:\n  required_plugins: [unknown_check]\n", "Unknown plugin"),
+        ("risk:\n  required_plugins: ['']\n", "non-empty strings"),
+    ):
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigError, match=message):
+            load_config(path)
 
 
 def test_partial_config_uses_builtin_path_defaults(tmp_path):

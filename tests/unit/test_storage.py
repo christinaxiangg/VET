@@ -36,9 +36,11 @@ def test_initialize_creates_database_and_schema(tmp_path):
         "reputation_cache",
         "tool_verifications",
         "kv",
+        "blocklist",
+        "allowlist",
         "schema_meta",
     } <= tables
-    assert version == ("2",)
+    assert version == ("3",)
 
 
 def test_save_and_get_report_roundtrip(tmp_path):
